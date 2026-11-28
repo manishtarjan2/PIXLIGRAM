@@ -1,0 +1,115 @@
+import { db } from './db';
+import { v4 as uuidv4 } from 'uuid';
+import { MediaService } from './media';
+
+export interface CheckoutResult {
+  orderId: string;
+  amount: number;
+  currency: string;
+  gateway: string;
+  status: string;
+}
+
+export class PaymentService {
+  // Configurable default download price in INR (SRS Section 5.5, BR-06)
+  static DEFAULT_PHOTO_PRICE = 3.0;
+
+  // Create order for Event Package
+  static createPackageOrder(photographerId: string, eventId: string, packageId: string) {
+    const pkg = db.prepare('SELECT * FROM packages WHERE id = ?').get(packageId) as any;
+    if (!pkg) throw new Error('Invalid package selected');
+
+    const orderId = `ord_pkg_${uuidv4().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO orders (id, buyer_id, event_id, order_type, amount, currency, status, gateway)
+      VALUES (?, ?, ?, 'event_package', ?, 'INR', 'pending', 'razorpay_mock')
+    `).run(orderId, photographerId, eventId, pkg.price);
+
+    return {
+      orderId,
+      amount: pkg.price,
+      currency: 'INR',
+      packageName: pkg.name
+    };
+  }
+
+  // Create order for Photo Download (₹3 default)
+  static createDownloadOrder(mediaId: string, buyerId: string = 'guest') {
+    const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(mediaId) as any;
+    if (!media) throw new Error('Media asset not found');
+
+    const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
+    const price = media.download_price || this.DEFAULT_PHOTO_PRICE;
+
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO orders (id, buyer_id, event_id, order_type, amount, currency, status, gateway)
+        VALUES (?, ?, ?, 'photo_download', ?, 'INR', 'pending', 'razorpay_mock')
+      `).run(orderId, buyerId, media.event_id, price);
+
+      const orderItemId = `item_${uuidv4().slice(0, 8)}`;
+      db.prepare(`
+        INSERT INTO order_items (id, order_id, media_asset_id, unit_price)
+        VALUES (?, ?, ?, ?)
+      `).run(orderItemId, orderId, mediaId, price);
+    })();
+
+    return {
+      orderId,
+      amount: price,
+      currency: 'INR',
+      mediaId
+    };
+  }
+
+  // Handle Idempotent Webhook or Server-to-Server Payment Confirmation (SRS 5.5, BR-07)
+  static verifyAndFulfillPayment(orderId: string, gatewayPaymentId: string) {
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
+    if (!order) throw new Error('Order not found');
+
+    if (order.status === 'paid') {
+      return { success: true, message: 'Order already fulfilled (Idempotent)', order };
+    }
+
+    db.transaction(() => {
+      // 1. Mark Order Paid
+      db.prepare(`
+        UPDATE orders 
+        SET status = 'paid', gateway_reference = ?
+        WHERE id = ?
+      `).run(gatewayPaymentId, orderId);
+
+      // 2. If it's a package purchase, advance event status
+      if (order.order_type === 'event_package') {
+        db.prepare(`
+          UPDATE events 
+          SET status = CASE WHEN status = 'awaiting_payment' THEN 'uploading' ELSE status END
+          WHERE id = ?
+        `).run(order.event_id);
+      }
+
+      // 3. If it's a photo download, generate Entitlement & Download Token
+      if (order.order_type === 'photo_download') {
+        const item = db.prepare('SELECT * FROM order_items WHERE order_id = ?').get(orderId) as any;
+        if (item) {
+          const entitlementId = `ent_${uuidv4().slice(0, 8)}`;
+          const token = MediaService.generateDownloadToken(entitlementId, item.media_asset_id);
+          const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(); // 2 hours
+
+          db.prepare(`
+            INSERT INTO download_entitlements (id, order_item_id, media_asset_id, token, download_count, expires_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+          `).run(entitlementId, item.id, item.media_asset_id, token, expiresAt);
+        }
+      }
+
+      // Log Audit
+      db.prepare(`
+        INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, reason)
+        VALUES (?, ?, 'PAYMENT_VERIFIED', 'ORDER', ?, ?)
+      `).run(`log_${Date.now()}`, order.buyer_id || 'system', orderId, `Paid ${order.amount} ${order.currency}`);
+    })();
+
+    return { success: true, orderId, status: 'paid' };
+  }
+}
