@@ -3058,12 +3058,15 @@ app.get('/api/v1/downloads/:token', async (req: Request, res: Response) => {
 
 app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
+  await ensureAppReady();
   if (!isMongoConnected()) await connectMongoDB();
   try {
-    await Promise.all([
-      syncLatestFromMongoIfNewer(false),
-      reconcileEventMediaFromMongo(undefined, false),
-      reconcileGuestSharesFromMongo()
+    await Promise.race([
+      Promise.all([
+        syncLatestFromMongoIfNewer(false),
+        reconcileGuestSharesFromMongo()
+      ]),
+      new Promise(resolve => setTimeout(resolve, 2500))
     ]);
   } catch { }
 
@@ -3152,14 +3155,21 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
     LIMIT 100
   `).all();
 
-  // Live MongoDB Atlas storage metrics
+  // Live MongoDB Atlas storage metrics (fast O(1) $collStats — never scans binary chunk buffers)
+  const socialStorageAgg = db.prepare(`
+    SELECT
+      (SELECT COALESCE(SUM(size), 0) FROM social_posts) +
+      (SELECT COALESCE(SUM(size), 0) FROM social_moments) as totalBytes
+  `).get() as any;
+
   let mongoStats: any = {
     connected: isMongoConnected(),
     quotaMB: 512,
     eventsBlobsCount: 0,
-    eventsMB: 0,
+    eventsMB: Number(((totalMedia?.totalBytes || 0) / (1024 * 1024)).toFixed(2)),
     socialBlobsCount: 0,
-    socialMB: 0,
+    socialMB: Number(((socialStorageAgg?.totalBytes || 0) / (1024 * 1024)).toFixed(2)),
+    blobsMB: 0,
     chunksCount: 0,
     chunksMB: 0,
     snapshotKB: 0,
@@ -3169,37 +3179,33 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
 
   if (isMongoConnected()) {
     try {
-      const [blobAgg, chunkAgg, snapDoc, tombCount] = await Promise.all([
-        MediaBlobModel.aggregate([
-          { $group: { _id: '$scope', count: { $sum: 1 }, bytes: { $sum: '$size' } } }
+      const [blobColStats, chunkColStats, snapColStats, tombColStats, blobScopeCounts] = await Promise.race([
+        Promise.all([
+          MediaBlobModel.aggregate([{ $collStats: { storageStats: {} } }]).catch(() => []),
+          MediaChunkModel.aggregate([{ $collStats: { storageStats: {} } }]).catch(() => []),
+          SqliteSnapshotModel.aggregate([{ $collStats: { storageStats: {} } }]).catch(() => []),
+          SocialTombstoneModel.aggregate([{ $collStats: { storageStats: {} } }]).catch(() => []),
+          MediaBlobModel.aggregate([{ $group: { _id: '$scope', count: { $sum: 1 } } }]).catch(() => [])
         ]),
-        MediaChunkModel.aggregate([
-          { $group: { _id: null, count: { $sum: 1 }, bytes: { $sum: { $binarySize: '$data' } } } }
-        ]),
-        SqliteSnapshotModel.findById('primary').select({ size: { $binarySize: '$data' }, updatedAt: 1 }).lean<{ size?: number; updatedAt?: Date }>(),
-        SocialTombstoneModel.countDocuments()
+        new Promise<any[]>((_, rej) => setTimeout(() => rej(new Error('mongoStats timeout')), 3000))
       ]);
 
-      let eventsBytes = 0;
-      let socialBytes = 0;
-      for (const b of blobAgg || []) {
+      for (const b of blobScopeCounts || []) {
         if (b._id === 'social') {
           mongoStats.socialBlobsCount = b.count || 0;
-          socialBytes = b.bytes || 0;
         } else {
           mongoStats.eventsBlobsCount += b.count || 0;
-          eventsBytes += b.bytes || 0;
         }
       }
-      const chunksBytes = chunkAgg?.[0]?.bytes || 0;
-      const snapBytes = snapDoc?.size || 0;
-      mongoStats.eventsMB = Number((eventsBytes / (1024 * 1024)).toFixed(2));
-      mongoStats.socialMB = Number((socialBytes / (1024 * 1024)).toFixed(2));
-      mongoStats.chunksCount = chunkAgg?.[0]?.count || 0;
+      const blobsBytes = blobColStats?.[0]?.storageStats?.size || 0;
+      const chunksBytes = chunkColStats?.[0]?.storageStats?.size || 0;
+      const snapBytes = snapColStats?.[0]?.storageStats?.size || 0;
+      mongoStats.blobsMB = Number((blobsBytes / (1024 * 1024)).toFixed(2));
+      mongoStats.chunksCount = chunkColStats?.[0]?.storageStats?.count || 0;
       mongoStats.chunksMB = Number((chunksBytes / (1024 * 1024)).toFixed(2));
       mongoStats.snapshotKB = Number((snapBytes / 1024).toFixed(1));
-      mongoStats.tombstonesCount = tombCount || 0;
-      mongoStats.totalUsedMB = Number(((eventsBytes + socialBytes + chunksBytes + snapBytes) / (1024 * 1024)).toFixed(2));
+      mongoStats.tombstonesCount = tombColStats?.[0]?.storageStats?.count || 0;
+      mongoStats.totalUsedMB = Number(((blobsBytes + chunksBytes + snapBytes) / (1024 * 1024)).toFixed(2));
     } catch (mErr: any) {
       console.warn('Admin mongoStats warning:', mErr?.message || mErr);
     }
@@ -3243,6 +3249,50 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
     payouts,
     guestShares
   });
+});
+
+// Admin provision new user / studio / customer / crew account
+app.post('/api/v1/admin/users', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '').trim();
+  const role = String(req.body?.role || 'customer').trim();
+  const mobile = String(req.body?.mobile || '').trim();
+  const studioName = String(req.body?.studioName || '').trim();
+  const verificationStatus = String(req.body?.verificationStatus || 'verified').trim();
+
+  if (!name || !email || password.length < 4) {
+    return res.status(400).json({ error: 'Name, email, and password (min 4 chars) are required' });
+  }
+  if (!['admin', 'photographer', 'customer', 'uploader'].includes(role)) {
+    return res.status(400).json({ error: 'Invalid role selected' });
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND role = ?').get(email, role);
+  if (existing) {
+    return res.status(409).json({ error: `A ${role} account with ${email} already exists` });
+  }
+
+  const prefix = role === 'photographer' ? 'usr_ph_' : role === 'customer' ? 'usr_cust_' : role === 'uploader' ? 'usr_up_' : 'usr_adm_';
+  const newId = `${prefix}${uuidv4().slice(0, 8)}`;
+  const hash = bcrypt.hashSync(password, 10);
+
+  db.transaction(() => {
+    db.prepare(`
+      INSERT INTO users (id, name, email, mobile, password_hash, role, status)
+      VALUES (?, ?, ?, ?, ?, ?, 'active')
+    `).run(newId, name, email, mobile || null, hash, role);
+
+    if (role === 'photographer') {
+      db.prepare(`
+        INSERT INTO photographer_profiles (user_id, studio_name, verification_status, business_details)
+        VALUES (?, ?, ?, 'Provisioned by Platform Admin')
+      `).run(newId, studioName || `${name} Studio`, ['verified', 'pending', 'rejected'].includes(verificationStatus) ? verificationStatus : 'verified');
+    }
+  })();
+
+  logAdminAudit(req.user!.id, 'USER_CREATED_BY_ADMIN', 'USER', newId, `Created ${role} account ${name} (${email})`);
+  await flushDbSync();
+  res.status(201).json({ success: true, id: newId });
 });
 
 // Admin toggle user status (Suspend/Activate)
