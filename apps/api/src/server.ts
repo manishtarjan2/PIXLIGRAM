@@ -11,9 +11,9 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import qrcode from 'qrcode';
 
-import { initDatabase, db, saveDb } from './db';
+import { initDatabase, db, saveDb, flushDbSync, getDb } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
-import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault } from './media';
+import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile } from './media';
 import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
@@ -38,6 +38,23 @@ for (const dir of [MEDIA_SCOPE_DIRS.social.thumbnails, MEDIA_SCOPE_DIRS.events.t
 for (const dir of [MEDIA_SCOPE_DIRS.social.previews, MEDIA_SCOPE_DIRS.events.previews, STORAGE_DIRS.previews]) {
   app.use('/storage/previews', cors(), express.static(dir, staticOpts));
   app.use('/api/v1/storage/previews', cors(), express.static(dir, staticOpts));
+}
+
+// Cloud fallback for serverless storage when container disk cache misses
+for (const bucket of ['thumbnails', 'previews'] as const) {
+  const fallbackHandler = async (req: Request, res: Response, next: any) => {
+    const rawFile = req.params.file;
+    const file = Array.isArray(rawFile) ? rawFile[0] : rawFile;
+    if (!file) return next();
+    const restored = await ensureStorageFile(bucket, file, 'social');
+    if (restored && fs.existsSync(restored)) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      return res.sendFile(restored);
+    }
+    return next();
+  };
+  app.get(`/storage/${bucket}/:file`, cors(), fallbackHandler);
+  app.get(`/api/v1/storage/${bucket}/:file`, cors(), fallbackHandler);
 }
 
 // Multer upload config (supports up to 2GB per video/RAW file)
@@ -66,8 +83,8 @@ app.get('/api/v1/system/security-status', (req: Request, res: Response) => {
 });
 
 async function start() {
-  await initDatabase();
   await connectMongoDB();
+  await initDatabase();
   seedDemoEventAndMedia();
   await generateDemoMediaAssets();
 
@@ -155,12 +172,14 @@ async function start() {
     `).run('usr_uploader_1', uploaderHash);
   }
 
-  const server = app.listen(PORT, () => {
-    console.log(`🚀 PIXNEX Backend API running on http://localhost:${PORT}`);
-  });
-  // Disable request timeout for large 4K wedding video uploads
-  server.requestTimeout = 0;
-  server.timeout = 0;
+  if (!process.env.VERCEL) {
+    const server = app.listen(PORT, () => {
+      console.log(`🚀 PIXNEX Backend API running on http://localhost:${PORT}`);
+    });
+    // Disable request timeout for large 4K wedding video uploads
+    server.requestTimeout = 0;
+    server.timeout = 0;
+  }
 
   // Organize any legacy flat uploads into separated events/ and social/ folders
   try {
@@ -170,32 +189,51 @@ async function start() {
   }
 
   // Backfill compressed streaming MP4 previews for any existing videos missing stream_preview_key
-  try {
-    const uncompressedVideos = db.prepare(`
-      SELECT id, object_key FROM media_assets
-      WHERE type = 'video' AND (stream_preview_key IS NULL OR stream_preview_key = '')
-    `).all() as any[];
-    for (const v of uncompressedVideos) {
-      const origPath = resolveStorageFile('originals', v.object_key, 'events');
-      if (!origPath) continue;
-      const base = path.basename(v.object_key, path.extname(v.object_key)).replace(/_vid$/, '');
-      const streamKey = `${base}_stream.mp4`;
-      MediaService.enqueueVideoPreviewCompression(origPath, streamKey, (readyKey) => {
-        try {
-          db.prepare('UPDATE media_assets SET stream_preview_key = ? WHERE id = ?').run(readyKey, v.id);
-        } catch { }
-      }, 'events');
-    }
-  } catch { }
+  if (!process.env.VERCEL) {
+    try {
+      const uncompressedVideos = db.prepare(`
+        SELECT id, object_key FROM media_assets
+        WHERE type = 'video' AND (stream_preview_key IS NULL OR stream_preview_key = '')
+      `).all() as any[];
+      for (const v of uncompressedVideos) {
+        const origPath = resolveStorageFile('originals', v.object_key, 'events');
+        if (!origPath) continue;
+        const base = path.basename(v.object_key, path.extname(v.object_key)).replace(/_vid$/, '');
+        const streamKey = `${base}_stream.mp4`;
+        MediaService.enqueueVideoPreviewCompression(origPath, streamKey, (readyKey) => {
+          try {
+            db.prepare('UPDATE media_assets SET stream_preview_key = ? WHERE id = ?').run(readyKey, v.id);
+          } catch { }
+        }, 'events');
+      }
+    } catch { }
+  }
+
+  await flushDbSync();
 }
 
-start().catch(console.error);
+let readyPromise: Promise<void> | null = null;
+export function ensureAppReady(): Promise<void> {
+  if (!readyPromise) {
+    readyPromise = start().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  return readyPromise;
+}
+
+if (!process.env.VERCEL) {
+  ensureAppReady().catch(console.error);
+}
 
 // Health check
-app.get('/api/v1/health', (_req: Request, res: Response) => {
+app.get('/api/v1/health', async (_req: Request, res: Response) => {
+  await ensureAppReady();
   res.json({
     status: 'ok',
     brand: 'PixLix',
+    database: getDb() ? 'connected' : 'disconnected',
     mongodb: isMongoConnected() ? 'connected' : 'disconnected',
     timestamp: new Date().toISOString()
   });
@@ -1549,7 +1587,7 @@ function isCustomerAuthorizedForEvent(user: any, eventId: string): boolean {
   return false;
 }
 
-app.get('/api/v1/media/:mediaId/stream', authMiddleware, (req: Request, res: Response) => {
+app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, res: Response) => {
   const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
@@ -1565,12 +1603,16 @@ app.get('/api/v1/media/:mediaId/stream', authMiddleware, (req: Request, res: Res
     return res.status(403).json({ error: 'Not authorized to stream this media' });
   }
 
+  await ensureStorageFile('originals', media.object_key, 'events');
+  if (media.stream_preview_key) {
+    await ensureStorageFile('previews', media.stream_preview_key, 'events');
+  }
   const { filePath, mimeType } = resolveStreamFile(media);
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
 // Customer & Studio can download their own original media for free (Master Access)
-app.get('/api/v1/customer/media/:mediaId/original', (req: Request, res: Response) => {
+app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Response) => {
   const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
@@ -1586,7 +1628,7 @@ app.get('/api/v1/customer/media/:mediaId/original', (req: Request, res: Response
     }
   }
 
-  const filePath = resolveStorageFileOrDefault('originals', media.object_key, 'events');
+  const filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
   return MediaService.streamFileWithRange(req, res, filePath, media.mime_type, media.original_filename);
 });
 
@@ -2040,7 +2082,7 @@ app.get('/api/v1/guest/access/:token', (req: Request, res: Response) => {
 });
 
 // Stream video/media preview for an authorized Guest Share token (with Range support)
-app.get('/api/v1/guest/access/:token/media/:mediaId/stream', (req: Request, res: Response) => {
+app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request, res: Response) => {
   const share = db.prepare(`
     SELECT gs.*, e.status as event_status
     FROM guest_shares gs
@@ -2065,6 +2107,10 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', (req: Request, res:
     return res.status(403).json({ error: 'Photo viewing is disabled for this guest invite' });
   }
 
+  await ensureStorageFile('originals', media.object_key, 'events');
+  if (media.stream_preview_key) {
+    await ensureStorageFile('previews', media.stream_preview_key, 'events');
+  }
   const { filePath, mimeType } = resolveStreamFile(media);
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
@@ -3185,7 +3231,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
 });
 
 // Stream Social Post Media (HTTP 206 Range, supports ?index=N for multi-picture/collage posts)
-app.get('/api/v1/social/posts/:id/stream', (req: Request, res: Response) => {
+app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) => {
   const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -3193,6 +3239,10 @@ app.get('/api/v1/social/posts/:id/stream', (req: Request, res: Response) => {
   const { rawItems } = parseSocialMediaPayload(post);
   const target = rawItems[idx] || rawItems[0] || post;
 
+  await ensureStorageFile('originals', target.object_key, 'social');
+  if (target.stream_preview_key) {
+    await ensureStorageFile('previews', target.stream_preview_key, 'social');
+  }
   const { filePath, mimeType } = resolveStreamFile({
     type: target.type || post.media_type,
     object_key: target.object_key,
@@ -3203,7 +3253,7 @@ app.get('/api/v1/social/posts/:id/stream', (req: Request, res: Response) => {
 });
 
 // Download Original Quality Social Post Media (Lossless Original, supports ?index=N)
-app.get('/api/v1/social/posts/:id/download', (req: Request, res: Response) => {
+app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response) => {
   const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -3214,7 +3264,7 @@ app.get('/api/v1/social/posts/:id/download', (req: Request, res: Response) => {
   const ext = path.extname(target.object_key) || (target.type === 'video' ? '.mp4' : '.jpg');
   const suffix = idx > 0 ? `_${idx + 1}` : '';
   const filename = `PixLix_${post.id}${suffix}${ext}`;
-  const filePath = resolveStorageFileOrDefault('originals', target.object_key, 'social');
+  const filePath = (await ensureStorageFile('originals', target.object_key, 'social')) || resolveStorageFileOrDefault('originals', target.object_key, 'social');
   return MediaService.streamFileWithRange(req, res, filePath, target.mime_type || post.mime_type, filename);
 });
 
@@ -4825,10 +4875,14 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
 });
 
 // Stream Moment Media
-app.get('/api/v1/social/moments/:id/stream', (req: Request, res: Response) => {
+app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response) => {
   const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
+  await ensureStorageFile('originals', m.object_key, 'social');
+  if (m.stream_preview_key) {
+    await ensureStorageFile('previews', m.stream_preview_key, 'social');
+  }
   const { filePath, mimeType } = resolveStreamFile({
     type: m.media_type,
     object_key: m.object_key,
@@ -5355,5 +5409,8 @@ app.use((err: any, _req: Request, res: Response, _next: any) => {
   const status = err?.status || (err?.name === 'MulterError' ? 400 : 500);
   res.status(status).json({ error: err?.message || 'Unexpected server error' });
 });
+
+export { app };
+export default app;
 
 

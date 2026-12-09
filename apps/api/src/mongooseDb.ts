@@ -5,10 +5,12 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 // Ensure SRV records resolve cleanly on Windows environments
-try {
-  dns.setServers(['8.8.8.8', '1.1.1.1']);
-} catch (e) {
-  // Ignore if not permitted
+if (process.platform === 'win32') {
+  try {
+    dns.setServers(['8.8.8.8', '1.1.1.1']);
+  } catch (e) {
+    // Ignore if not permitted
+  }
 }
 
 // 1. SCHEMAS & MODELS
@@ -123,6 +125,23 @@ const AuditLogSchema = new Schema({
   timestamp: { type: Date, default: Date.now }
 });
 
+const SqliteSnapshotSchema = new Schema({
+  _id: { type: String, required: true },
+  data: { type: Buffer, required: true },
+  sizeBytes: { type: Number, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+
+const MediaBlobSchema = new Schema({
+  _id: { type: String, required: true },
+  scope: { type: String, required: true },
+  bucket: { type: String, required: true },
+  key: { type: String, required: true },
+  contentType: { type: String, default: 'application/octet-stream' },
+  data: { type: Buffer, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -132,28 +151,147 @@ export const GuestShareModel = mongoose.models.GuestShare || mongoose.model('Gue
 export const OrderModel = mongoose.models.Order || mongoose.model('Order', OrderSchema);
 export const DownloadEntitlementModel = mongoose.models.DownloadEntitlement || mongoose.model('DownloadEntitlement', DownloadEntitlementSchema);
 export const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', AuditLogSchema);
+export const SqliteSnapshotModel = mongoose.models.SqliteSnapshot || mongoose.model('SqliteSnapshot', SqliteSnapshotSchema, 'app_sqlite_snapshots');
+export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('MediaBlob', MediaBlobSchema, 'app_media_blobs');
 
 let isConnected = false;
+let connectPromise: Promise<boolean> | null = null;
 
 export async function connectMongoDB(): Promise<boolean> {
+  if (isConnected && mongoose.connection.readyState === 1) {
+    return true;
+  }
+  if (connectPromise) {
+    return connectPromise;
+  }
+
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     console.log('ℹ️  No MONGODB_URI configured in environment.');
     return false;
   }
 
-  try {
-    console.log('🔌 Connecting to MongoDB Atlas...');
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 6000 });
-    isConnected = true;
-    console.log('🍃 MongoDB Atlas connected successfully to database:', mongoose.connection.name);
-    return true;
-  } catch (err: any) {
-    console.error('⚠️  MongoDB Atlas Connection Notice:', err.message);
-    return false;
-  }
+  connectPromise = (async () => {
+    try {
+      console.log('🔌 Connecting to MongoDB Atlas...');
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
+      isConnected = true;
+      console.log('🍃 MongoDB Atlas connected successfully to database:', mongoose.connection.name);
+      return true;
+    } catch (err: any) {
+      console.error('⚠️  MongoDB Atlas Connection Notice:', err.message);
+      isConnected = false;
+      return false;
+    } finally {
+      connectPromise = null;
+    }
+  })();
+
+  return connectPromise;
 }
 
 export function isMongoConnected(): boolean {
   return isConnected && mongoose.connection.readyState === 1;
+}
+
+export async function loadSqliteSnapshotFromMongo(): Promise<Buffer | null> {
+  if (!isMongoConnected()) return null;
+  try {
+    const doc = await SqliteSnapshotModel.findById('primary').lean<{ data?: any } | null>();
+    if (!doc?.data) return null;
+    if (Buffer.isBuffer(doc.data)) return doc.data;
+    if (doc.data?.buffer) return Buffer.from(doc.data.buffer);
+    return Buffer.from(doc.data);
+  } catch (err: any) {
+    console.warn('MongoDB SQLite snapshot load warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function saveSqliteSnapshotToMongo(buffer: Buffer): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await SqliteSnapshotModel.findByIdAndUpdate(
+      'primary',
+      {
+        $set: {
+          data: buffer,
+          sizeBytes: buffer.length,
+          updatedAt: new Date()
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SQLite snapshot save warning:', err?.message || err);
+  }
+}
+
+const MAX_MONGO_MEDIA_BYTES = 12 * 1024 * 1024; // stay safely under MongoDB 16MB BSON doc limit
+
+export async function saveMediaBlobToMongo(
+  scope: string,
+  bucket: string,
+  key: string,
+  buffer: Buffer,
+  contentType = 'application/octet-stream'
+): Promise<void> {
+  if (!isMongoConnected() || !buffer || buffer.length === 0 || buffer.length > MAX_MONGO_MEDIA_BYTES) {
+    return;
+  }
+  const cleanKey = key.replace(/^.*[\\/]/, '');
+  const id = `${scope}/${bucket}/${cleanKey}`;
+  try {
+    await MediaBlobModel.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          scope,
+          bucket,
+          key: cleanKey,
+          contentType,
+          data: buffer,
+          updatedAt: new Date()
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB media blob save warning:', err?.message || err);
+  }
+}
+
+export async function loadMediaBlobFromMongo(
+  bucket: string,
+  key: string,
+  preferredScope = 'events'
+): Promise<{ data: Buffer; scope: string; contentType: string } | null> {
+  if (!isMongoConnected()) return null;
+  const cleanKey = key.replace(/^.*[\\/]/, '');
+  const scopes = preferredScope === 'social' ? ['social', 'events'] : ['events', 'social'];
+  try {
+    for (const sc of scopes) {
+      const doc = await MediaBlobModel.findById(`${sc}/${bucket}/${cleanKey}`).lean<{
+        data?: any;
+        scope?: string;
+        contentType?: string;
+      } | null>();
+      if (doc?.data) {
+        const buf = Buffer.isBuffer(doc.data)
+          ? doc.data
+          : doc.data?.buffer
+            ? Buffer.from(doc.data.buffer)
+            : Buffer.from(doc.data);
+        return {
+          data: buf,
+          scope: doc.scope || sc,
+          contentType: doc.contentType || 'application/octet-stream'
+        };
+      }
+    }
+    return null;
+  } catch (err: any) {
+    console.warn('MongoDB media blob load warning:', err?.message || err);
+    return null;
+  }
 }

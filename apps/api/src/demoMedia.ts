@@ -75,9 +75,13 @@ export async function generateDemoMediaAssets() {
         </svg>
       `;
 
-      await sharp(Buffer.from(svgOriginal)).jpeg({ quality: 90 }).toFile(destOrig);
-      await sharp(Buffer.from(svgPreview)).webp({ quality: 75 }).toFile(destPreview);
-      await sharp(destPreview).resize({ width: 400 }).webp({ quality: 70 }).toFile(destThumb);
+      try {
+        await sharp(Buffer.from(svgOriginal)).jpeg({ quality: 90 }).toFile(destOrig);
+        await sharp(Buffer.from(svgPreview)).webp({ quality: 75 }).toFile(destPreview);
+        await sharp(destPreview).resize({ width: 400 }).webp({ quality: 70 }).toFile(destThumb);
+      } catch (err) {
+        console.warn(`Demo media sharp generation skipped for ${item.name}:`, err);
+      }
     }
 
     const origStat = fs.existsSync(destOrig) ? fs.statSync(destOrig) : { size: 2450000 };

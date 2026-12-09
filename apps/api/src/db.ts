@@ -1,15 +1,46 @@
 import initSqlJs, { Database } from 'sql.js';
 import path from 'path';
 import fs from 'fs';
+import {
+  isMongoConnected,
+  loadSqliteSnapshotFromMongo,
+  saveSqliteSnapshotToMongo
+} from './mongooseDb';
 
-const dbDir = path.join(__dirname, '../../data');
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+const isVercel = Boolean(process.env.VERCEL);
+const dbDir = isVercel ? '/tmp/pixlix-data' : path.join(__dirname, '../../data');
+try {
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
+} catch (err) {
+  console.warn('dbDir init warning:', err);
 }
 const dbPath = path.join(dbDir, 'pixnex.sqlite');
 
 let sqlDb: Database;
 let inTransaction = false;
+let pendingSyncChain: Promise<void> = Promise.resolve();
+let needsCloudSync = false;
+
+function queueMongoSync(buffer: Buffer) {
+  if (!isMongoConnected()) {
+    needsCloudSync = true;
+    return;
+  }
+  needsCloudSync = false;
+  pendingSyncChain = pendingSyncChain
+    .then(() => saveSqliteSnapshotToMongo(buffer))
+    .catch(err => console.warn('MongoDB sync queue warning:', err));
+}
+
+export async function flushDbSync(): Promise<void> {
+  if (needsCloudSync && sqlDb && isMongoConnected()) {
+    const buffer = Buffer.from(sqlDb.export());
+    queueMongoSync(buffer);
+  }
+  await pendingSyncChain;
+}
 
 export function getDb() {
   return sqlDb;
@@ -21,6 +52,7 @@ export function saveDb() {
       const data = sqlDb.export();
       const buffer = Buffer.from(data);
       fs.writeFileSync(dbPath, buffer);
+      queueMongoSync(buffer);
     } catch (err) {
       console.warn('saveDb warning:', err);
     }
@@ -83,12 +115,46 @@ export const db = {
 };
 
 export async function initDatabase() {
-  const SQL = await initSqlJs();
-  if (fs.existsSync(dbPath)) {
-    const fileBuffer = fs.readFileSync(dbPath);
-    sqlDb = new SQL.Database(fileBuffer);
+  let wasmBinary: Buffer | undefined;
+  try {
+    const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+    if (fs.existsSync(wasmPath)) {
+      wasmBinary = fs.readFileSync(wasmPath);
+    }
+  } catch {
+    wasmBinary = undefined;
+  }
+
+  const SQL = await initSqlJs(
+    wasmBinary
+      ? ({ wasmBinary: wasmBinary.buffer.slice(wasmBinary.byteOffset, wasmBinary.byteOffset + wasmBinary.byteLength) } as any)
+      : undefined
+  );
+
+  const mongoSnapshot = await loadSqliteSnapshotFromMongo();
+
+  if (isVercel) {
+    if (mongoSnapshot && mongoSnapshot.length > 0) {
+      sqlDb = new SQL.Database(mongoSnapshot);
+      fs.writeFileSync(dbPath, mongoSnapshot);
+      console.log(`🍃 Loaded SQLite database from MongoDB Atlas (${mongoSnapshot.length} bytes)`);
+    } else if (fs.existsSync(dbPath)) {
+      const fileBuffer = fs.readFileSync(dbPath);
+      sqlDb = new SQL.Database(fileBuffer);
+    } else {
+      sqlDb = new SQL.Database();
+    }
   } else {
-    sqlDb = new SQL.Database();
+    if (fs.existsSync(dbPath)) {
+      const fileBuffer = fs.readFileSync(dbPath);
+      sqlDb = new SQL.Database(fileBuffer);
+    } else if (mongoSnapshot && mongoSnapshot.length > 0) {
+      sqlDb = new SQL.Database(mongoSnapshot);
+      fs.writeFileSync(dbPath, mongoSnapshot);
+      console.log(`🍃 Restored local SQLite database from MongoDB Atlas (${mongoSnapshot.length} bytes)`);
+    } else {
+      sqlDb = new SQL.Database();
+    }
   }
 
   sqlDb.exec(`

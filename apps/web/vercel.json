@@ -6,6 +6,14 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/:path*",
+      "destination": "https://pixligram-api.vercel.app/api/:path*"
+    },
+    {
+      "source": "/storage/:path*",
+      "destination": "https://pixligram-api.vercel.app/storage/:path*"
+    },
+    {
       "source": "/guest/:path*",
       "destination": "/index.html"
     },

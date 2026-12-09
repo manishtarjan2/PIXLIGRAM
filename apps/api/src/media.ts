@@ -4,6 +4,11 @@ import sharp from 'sharp';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { Request, Response } from 'express';
+import {
+  isMongoConnected,
+  loadMediaBlobFromMongo,
+  saveMediaBlobToMongo
+} from './mongooseDb';
 
 // Resolve bundled ffmpeg binary safely (optional fallback if missing)
 let FFMPEG_BIN: string | null = null;
@@ -24,8 +29,10 @@ let videoTranscodeQueue: Promise<void> = Promise.resolve();
 sharp.concurrency(0);
 sharp.cache(false);
 
-// Resolve unified uploads folder at d:\PixLix\uploads
-export const UPLOAD_ROOT = path.resolve(__dirname, '../../../uploads');
+// Resolve unified uploads folder (writable /tmp on Vercel serverless, d:\PixLix\uploads locally)
+export const UPLOAD_ROOT = process.env.VERCEL
+  ? '/tmp/pixlix-uploads'
+  : path.resolve(__dirname, '../../../uploads');
 
 export type MediaScope = 'events' | 'social';
 export type StorageBucket = 'tmp' | 'originals' | 'thumbnails' | 'previews';
@@ -53,8 +60,12 @@ export const STORAGE_DIRS: Record<StorageBucket, string> = buildScopedDirs(UPLOA
   ...Object.values(MEDIA_SCOPE_DIRS.social),
   STORAGE_DIRS.tmp
 ].forEach(dir => {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  } catch (err) {
+    console.warn('media dir init warning:', err);
   }
 });
 
@@ -96,6 +107,43 @@ export function resolveStorageFileOrDefault(
   preferredScope: MediaScope = 'events'
 ): string {
   return resolveStorageFile(bucket, key, preferredScope) || path.join(MEDIA_SCOPE_DIRS[preferredScope][bucket], key);
+}
+
+export async function ensureStorageFile(
+  bucket: StorageBucket,
+  key?: string | null,
+  preferredScope: MediaScope = 'events'
+): Promise<string | null> {
+  const existing = resolveStorageFile(bucket, key, preferredScope);
+  if (existing) return existing;
+  if (!key || !isMongoConnected()) return null;
+
+  const cleanKey = path.basename(String(key));
+  const blob = await loadMediaBlobFromMongo(bucket, cleanKey, preferredScope);
+  if (!blob) return null;
+
+  const targetScope: MediaScope = blob.scope === 'social' ? 'social' : 'events';
+  const targetDir = MEDIA_SCOPE_DIRS[targetScope][bucket];
+  try {
+    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+    const targetPath = path.join(targetDir, cleanKey);
+    await fs.promises.writeFile(targetPath, blob.data);
+    return targetPath;
+  } catch (err) {
+    console.warn('ensureStorageFile write warning:', err);
+    return null;
+  }
+}
+
+async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
+  if (!isMongoConnected()) return;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size > 0 && stat.size <= 12 * 1024 * 1024) {
+      const buf = await fs.promises.readFile(filePath);
+      await saveMediaBlobToMongo(scope, bucket, key, buf, mime || MediaService.getMimeType(filePath));
+    }
+  } catch { }
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -227,6 +275,15 @@ export class MediaService {
       fs.promises.stat(destThumb),
       fs.promises.stat(destPreview)
     ]);
+
+    const syncTasks = Promise.all([
+      syncFileToMongo(scope, 'originals', origKey, destOrig),
+      syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+      syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp')
+    ]);
+    if (process.env.VERCEL) {
+      await syncTasks;
+    }
 
     return {
       objectKey: origKey,

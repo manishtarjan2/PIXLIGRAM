@@ -2,6 +2,9 @@
   "name": "pixnex-api",
   "version": "1.0.0",
   "description": "PIXNEX Backend API and Services",
+  "engines": {
+    "node": "22.x"
+  },
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
