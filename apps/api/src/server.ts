@@ -4685,8 +4685,40 @@ app.patch('/api/v1/social/posts/:id', (req: Request, res: Response) => {
   res.json(formatSocialPost(updated, tokenUser?.id || rawOwner, tokenUser?.id || rawOwner));
 });
 
+// Collect all MongoDB blob/chunk removals for a social post or moment (including multi-item collages)
+function collectSocialBlobRemovals(media: {
+  object_key?: string | null;
+  thumbnail_key?: string | null;
+  preview_key?: string | null;
+  stream_preview_key?: string | null;
+  media_items?: string | null;
+}): Array<{ scope: string; bucket: string; key?: string | null }> {
+  const removals: Array<{ scope: string; bucket: string; key?: string | null }> = [
+    { scope: 'social', bucket: 'originals', key: media.object_key },
+    { scope: 'social', bucket: 'thumbnails', key: media.thumbnail_key },
+    { scope: 'social', bucket: 'previews', key: media.preview_key },
+    { scope: 'social', bucket: 'previews', key: media.stream_preview_key }
+  ];
+  if (media.media_items) {
+    try {
+      const items = JSON.parse(media.media_items);
+      if (Array.isArray(items)) {
+        for (const it of items) {
+          removals.push(
+            { scope: 'social', bucket: 'originals', key: it?.object_key },
+            { scope: 'social', bucket: 'thumbnails', key: it?.thumbnail_key },
+            { scope: 'social', bucket: 'previews', key: it?.preview_key },
+            { scope: 'social', bucket: 'previews', key: it?.stream_preview_key }
+          );
+        }
+      }
+    } catch { }
+  }
+  return removals;
+}
+
 // Delete a Social Post (Strict Owner or Admin Only)
-app.delete('/api/v1/social/posts/:id', (req: Request, res: Response) => {
+app.delete('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
   const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -4718,7 +4750,16 @@ app.delete('/api/v1/social/posts/:id', (req: Request, res: Response) => {
     db.prepare('DELETE FROM social_posts WHERE id = ?').run(post.id);
   })();
 
-  res.json({ success: true });
+  if (!isMongoConnected()) await connectMongoDB();
+  const socialRemovals = collectSocialBlobRemovals(post);
+  await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
+  const previewChunks = socialRemovals
+    .filter(r => r.bucket === 'previews' && r.key)
+    .map(r => String(r.key));
+  if (previewChunks.length > 0) await deleteMediaChunksFromMongo(previewChunks);
+  await flushDbSync();
+
+  res.json({ success: true, deletedId: post.id });
 });
 
 // Toggle Follow / Unfollow a Creator Profile
@@ -6195,7 +6236,7 @@ app.post('/api/v1/social/moments/:id/view', (req: Request, res: Response) => {
 });
 
 // Delete Own Moment (Strict Owner or Admin)
-app.delete('/api/v1/social/moments/:id', (req: Request, res: Response) => {
+app.delete('/api/v1/social/moments/:id', async (req: Request, res: Response) => {
   const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
@@ -6219,7 +6260,17 @@ app.delete('/api/v1/social/moments/:id', (req: Request, res: Response) => {
     db.prepare('DELETE FROM social_moment_views WHERE moment_id = ?').run(m.id);
     db.prepare('DELETE FROM social_moments WHERE id = ?').run(m.id);
   })();
-  res.json({ success: true });
+
+  if (!isMongoConnected()) await connectMongoDB();
+  const socialRemovals = collectSocialBlobRemovals(m);
+  await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
+  const previewChunks = socialRemovals
+    .filter(r => r.bucket === 'previews' && r.key)
+    .map(r => String(r.key));
+  if (previewChunks.length > 0) await deleteMediaChunksFromMongo(previewChunks);
+  await flushDbSync();
+
+  res.json({ success: true, deletedId: m.id });
 });
 
 // Respond to a Fusion Collaboration Invite (Accept / Decline)

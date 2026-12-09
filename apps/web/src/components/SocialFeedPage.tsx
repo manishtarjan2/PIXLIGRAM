@@ -1734,7 +1734,25 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const res = await fetch(url, { method: 'DELETE', headers });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not delete moment');
-      setMomentViewer(null);
+
+      // Immediately update local moment groups & localStorage cache (and advance or close smoothly)
+      setMomentGroups(prev => {
+        const nextGroups = prev
+          .map(g => ({ ...g, items: (g.items || []).filter((it: any) => it.id !== momentItem.id) }))
+          .filter(g => g.items.length > 0);
+        writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, nextGroups.slice(0, 30));
+
+        setMomentViewer(curr => {
+          if (!curr) return null;
+          if (nextGroups.length === 0) return null;
+          const nextGroupIdx = Math.min(curr.groupIndex, nextGroups.length - 1);
+          const nextItems = nextGroups[nextGroupIdx]?.items || [];
+          if (nextItems.length === 0) return null;
+          return { groupIndex: nextGroupIdx, itemIndex: Math.min(curr.itemIndex, nextItems.length - 1) };
+        });
+        return nextGroups;
+      });
+
       await loadMoments();
       showToast('Moment deleted.');
     } catch (err: any) {
@@ -3522,7 +3540,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   };
 
   const handleDeletePost = async (post: any) => {
-    if (!window.confirm('Delete this post permanently?')) return;
+    const isReel = post?.type === 'video';
+    if (!window.confirm(`Delete this ${isReel ? 'Vybe reel' : 'post'} permanently?`)) return;
     try {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -3534,11 +3553,27 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not delete post');
 
-      setPosts(prev => prev.filter(p => p.id !== post.id));
-      if (profileData?.posts) {
-        openProfile(profileData.profileKey, profileTab);
+      setPosts(prev => {
+        const nextPosts = prev.filter(p => p.id !== post.id);
+        writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
+        return nextPosts;
+      });
+      if (lightboxPost?.id === post.id) {
+        setLightboxPost(null);
       }
-      showToast('Post removed.');
+      setProfileData((prev: any) => {
+        if (!prev) return prev;
+        const nextList = Array.isArray(prev.posts) ? prev.posts.filter((p: any) => p.id !== post.id) : prev.posts;
+        return {
+          ...prev,
+          posts: nextList,
+          videoPosts: Array.isArray(prev.videoPosts) ? prev.videoPosts.filter((p: any) => p.id !== post.id) : prev.videoPosts,
+          savedPosts: Array.isArray(prev.savedPosts) ? prev.savedPosts.filter((p: any) => p.id !== post.id) : prev.savedPosts,
+          repostedPosts: Array.isArray(prev.repostedPosts) ? prev.repostedPosts.filter((p: any) => p.id !== post.id) : prev.repostedPosts,
+          postsCount: Array.isArray(nextList) ? nextList.length : Math.max(0, (prev.postsCount || 1) - 1)
+        };
+      });
+      showToast(isReel ? 'Vybe reel deleted permanently.' : 'Post deleted permanently.');
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -4762,47 +4797,64 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                               }
 
                               return (
-                                <button
+                                <div
                                   key={p.id}
-                                  type="button"
-                                  onClick={() => (p.type === 'video' ? openPostInVybe(p.id) : setLightboxPost(p))}
                                   className={`relative ${tileCls} overflow-hidden bg-slate-900 border border-slate-800/80 group`}
                                 >
-                                  {mediaSrc ? (
-                                    <img
-                                      src={mediaSrc}
-                                      alt={p.caption || profileData.displayName}
-                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                                    />
-                                  ) : (
-                                    <div className="w-full h-full flex items-center justify-center text-slate-500">
-                                      <Camera className="w-6 h-6" />
-                                    </div>
-                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => (p.type === 'video' ? openPostInVybe(p.id) : setLightboxPost(p))}
+                                    className="w-full h-full block"
+                                  >
+                                    {mediaSrc ? (
+                                      <img
+                                        src={mediaSrc}
+                                        alt={p.caption || profileData.displayName}
+                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                      />
+                                    ) : (
+                                      <div className="w-full h-full flex items-center justify-center text-slate-500">
+                                        <Camera className="w-6 h-6" />
+                                      </div>
+                                    )}
+                                  </button>
                                   {isPinned && (
-                                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-amber-400/95 text-slate-950 text-[9px] font-black inline-flex items-center gap-0.5 shadow">
+                                    <span className="pointer-events-none absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-amber-400/95 text-slate-950 text-[9px] font-black inline-flex items-center gap-0.5 shadow">
                                       <Pin className="w-2.5 h-2.5" /> Pinned
                                     </span>
                                   )}
                                   {p.fusionPartners?.length > 0 && (
-                                    <span className={`absolute ${isPinned ? 'bottom-1.5 left-1.5' : 'top-1.5 left-1.5'} px-1.5 py-0.5 rounded-md bg-gradient-to-r from-cyan-500/90 to-fuchsia-500/90 text-white text-[9px] font-black inline-flex items-center gap-0.5 shadow`}>
+                                    <span className={`pointer-events-none absolute ${isPinned ? 'bottom-1.5 left-1.5' : 'top-1.5 left-1.5'} px-1.5 py-0.5 rounded-md bg-gradient-to-r from-cyan-500/90 to-fuchsia-500/90 text-white text-[9px] font-black inline-flex items-center gap-0.5 shadow`}>
                                       <FusionIcon className="w-2.5 h-2.5" /> Fusion
                                     </span>
                                   )}
                                   {p.type === 'video' ? (
-                                    <span className="absolute top-1.5 right-1.5 p-1 rounded-md bg-black/75 text-white">
+                                    <span className="pointer-events-none absolute top-1.5 right-1.5 p-1 rounded-md bg-black/75 text-white">
                                       <Film className="w-3.5 h-3.5" />
                                     </span>
                                   ) : Array.isArray(p.mediaItems) && p.mediaItems.length > 1 && (
-                                    <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/75 text-white text-[9px] font-black inline-flex items-center gap-0.5">
+                                    <span className="pointer-events-none absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/75 text-white text-[9px] font-black inline-flex items-center gap-0.5">
                                       <Layers className="w-3 h-3" /> {p.mediaItems.length}
                                     </span>
                                   )}
-                                  <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3 text-xs font-bold text-white">
+                                  <div className="pointer-events-none absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3 text-xs font-bold text-white">
                                     <span className="inline-flex items-center gap-1"><Heart className="w-4 h-4 fill-white" /> {p.likes_count || 0}</span>
                                     <span className="inline-flex items-center gap-1"><MessageCircle className="w-4 h-4 fill-white" /> {p.comments_count || 0}</span>
                                   </div>
-                                </button>
+                                  {profileMediaFilter !== 'saved' && profileMediaFilter !== 'reposts' && canDeletePost(p) && (
+                                    <button
+                                      type="button"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        handleDeletePost(p);
+                                      }}
+                                      className="absolute bottom-1.5 right-1.5 z-10 p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/35 opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
+                                      title={p.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
                               );
                             })}
                           </div>
@@ -7830,6 +7882,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onSharePost={handleSharePost}
         onUseAudioFromPost={handleUseAudioFromPost}
         onToggleSave={handleToggleSave}
+        canDeletePost={canDeletePost}
+        onDeletePost={handleDeletePost}
         onRateFitCheck={handleRateFitCheck}
         onDeleteComment={handleDeleteComment}
         onToggleCommentLike={handleToggleCommentLike}

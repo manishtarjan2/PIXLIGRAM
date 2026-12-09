@@ -2,7 +2,7 @@ import React from 'react';
 import {
   Bookmark, ChevronLeft, ChevronRight, Download, ExternalLink, Heart,
   LayoutGrid, MapPin, MessageCircle, Music, Repeat2, Share2, Shirt,
-  UserCheck, UserPlus, Volume2, X
+  Trash2, UserCheck, UserPlus, Volume2, X
 } from 'lucide-react';
 import { formatTimeAgo, getStoryLookCss } from './socialConstants';
 import { VisualEffectsAndStickersLayer } from './VisualOverlays';
@@ -38,6 +38,8 @@ interface PostDetailModalProps {
   onSharePost: (post: any) => void;
   onUseAudioFromPost: (post: any) => void;
   onToggleSave: (post: any) => void;
+  canDeletePost?: (post: any) => boolean;
+  onDeletePost?: (post: any) => void;
   onRateFitCheck: (postId: string, score: number) => void;
   onDeleteComment: (postId: string, commentId: string) => void;
   onToggleCommentLike: (postId: string, commentId: string) => void;
@@ -82,6 +84,8 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   onSharePost,
   onUseAudioFromPost,
   onToggleSave,
+  canDeletePost,
+  onDeletePost,
   onRateFitCheck,
   onDeleteComment,
   onToggleCommentLike,
@@ -279,6 +283,16 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             ) : (
               <><UserPlus className="w-3 h-3" /> Follow</>
             )}
+          </button>
+        )}
+        {canDeletePost?.(modalPost) && onDeletePost && (
+          <button
+            type="button"
+            onClick={() => onDeletePost(modalPost)}
+            className="p-1.5 rounded-full bg-rose-950/70 border border-rose-500/35 text-rose-300 hover:bg-rose-600 hover:text-white transition-colors"
+            title={modalPost.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
+          >
+            <Trash2 className="w-4 h-4" />
           </button>
         )}
         <button
