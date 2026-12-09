@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { Request, Response } from 'express';
 import {
+  connectMongoDB,
   isMongoConnected,
   loadMediaBlobFromMongo,
   saveMediaBlobToMongo
@@ -116,7 +117,11 @@ export async function ensureStorageFile(
 ): Promise<string | null> {
   const existing = resolveStorageFile(bucket, key, preferredScope);
   if (existing) return existing;
-  if (!key || !isMongoConnected()) return null;
+  if (!key) return null;
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
+  if (!isMongoConnected()) return null;
 
   const cleanKey = path.basename(String(key));
   const blob = await loadMediaBlobFromMongo(bucket, cleanKey, preferredScope);
@@ -136,6 +141,9 @@ export async function ensureStorageFile(
 }
 
 async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
   if (!isMongoConnected()) return;
   try {
     const stat = await fs.promises.stat(filePath);

@@ -9,9 +9,11 @@ import {
   Phone, PhoneOff, PhoneIncoming, Video, VideoOff, Mic, MicOff, Shirt, Flame, Wallet, IndianRupee, Star, ExternalLink, ShoppingBag, Layers, LayoutGrid
 } from 'lucide-react';
 import {
+  compressImageForUpload,
   extractVideoMetadataAndPoster,
   formatDuration,
   formatFileSize,
+  isRemoteVercelHost,
   isVideoFilename
 } from '../utils/mediaUpload';
 
@@ -1072,8 +1074,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const myName = (authorName || currentUser?.name || 'PixLix Member').trim();
       let res: Response;
       if (attachFile) {
+        const isImgAttach = String(attachFile.type || '').startsWith('image/');
+        const finalAttach = isImgAttach && isRemoteVercelHost()
+          ? await compressImageForUpload(attachFile, { maxEdge: 1920, targetMaxBytes: 1.4 * 1024 * 1024, quality: 0.86 })
+          : attachFile;
         const fd = new FormData();
-        fd.append('file', attachFile);
+        fd.append('file', finalAttach);
         fd.append('senderKey', myProfileKey);
         fd.append('senderName', myName);
         fd.append('recipientKey', activeChatPartnerKey);
@@ -2699,7 +2705,21 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
     try {
       const formData = new FormData();
-      const uploadList = composerMode === 'moment' || composerMode === 'vybe' ? [composerFiles[0]] : composerFiles;
+      const rawUploadList = composerMode === 'moment' || composerMode === 'vybe' ? [composerFiles[0]] : composerFiles;
+      const isRemoteHost = isRemoteVercelHost();
+      const photoCount = rawUploadList.filter(f => !isVideoFilename(f.name, f.type)).length;
+      const perPhotoBudget = isRemoteHost
+        ? Math.max(280 * 1024, Math.min(1.4 * 1024 * 1024, Math.floor((3.2 * 1024 * 1024) / Math.max(1, photoCount))))
+        : 10 * 1024 * 1024;
+      const uploadList: File[] = [];
+      for (const f of rawUploadList) {
+        if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoBudget) {
+          setUploadStatusText(`Optimizing ${f.name} for upload...`);
+          uploadList.push(await compressImageForUpload(f, { maxEdge: 1920, targetMaxBytes: perPhotoBudget, quality: 0.86 }));
+        } else {
+          uploadList.push(f);
+        }
+      }
       if (uploadList.length === 1) {
         formData.append('file', uploadList[0]);
       } else {
@@ -3250,8 +3270,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     if (!file) return;
     setUploadingAvatar(true);
     try {
+      const optimizedAvatar = await compressImageForUpload(file, {
+        maxEdge: 1024,
+        targetMaxBytes: 420 * 1024,
+        quality: 0.88
+      });
       const formData = new FormData();
-      formData.append('avatar', file);
+      formData.append('avatar', optimizedAvatar);
       if (!currentUser?.id) formData.append('profileKey', myProfileKey);
       formData.append('displayName', (editDisplayName || authorName || currentUser?.name || 'PixLix Member').trim());
 
@@ -3262,10 +3287,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         headers,
         body: formData
       });
-      const updated = await res.json();
-      if (!res.ok) throw new Error(updated.error || 'Avatar upload failed');
+      const rawText = await res.text();
+      let updated: any = {};
+      try {
+        updated = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(res.status === 413 ? 'Profile photo is too large (max 4.5 MB).' : `Avatar upload failed (HTTP ${res.status})`);
+      }
+      if (!res.ok) throw new Error(updated.error || `Avatar upload failed (HTTP ${res.status})`);
       setProfileData((prev: any) => (prev ? { ...prev, ...updated } : updated));
-      loadPosts();
+      loadFeedBootstrap(feedScope);
       loadProfilesList();
       showToast('Profile photo updated!');
     } catch (err: any) {

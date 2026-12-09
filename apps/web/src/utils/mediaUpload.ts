@@ -28,6 +28,76 @@ export function formatFileSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function isRemoteVercelHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return !['localhost', '127.0.0.1'].includes(window.location.hostname);
+}
+
+export async function compressImageForUpload(
+  file: File,
+  options: { maxEdge?: number; targetMaxBytes?: number; quality?: number } = {}
+): Promise<File> {
+  if (isVideoFilename(file.name, file.type)) return file;
+  if (file.type === 'image/gif') return file;
+
+  const maxEdge = options.maxEdge ?? 2048;
+  const targetMaxBytes = options.targetMaxBytes ?? 1.5 * 1024 * 1024;
+  const initialQuality = options.quality ?? 0.88;
+
+  if (file.size <= targetMaxBytes) {
+    return file;
+  }
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = async () => {
+      try {
+        const srcW = img.naturalWidth || img.width || 1920;
+        const srcH = img.naturalHeight || img.height || 1080;
+        const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+        const dstW = Math.max(1, Math.round(srcW * scale));
+        const dstH = Math.max(1, Math.round(srcH * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = dstW;
+        canvas.height = dstH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          return resolve(file);
+        }
+        ctx.drawImage(img, 0, 0, dstW, dstH);
+
+        const toJpegBlob = (q: number) =>
+          new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', q));
+
+        let q = initialQuality;
+        let outBlob = await toJpegBlob(q);
+        while (outBlob && outBlob.size > targetMaxBytes && q > 0.56) {
+          q = Number((q - 0.1).toFixed(2));
+          outBlob = await toJpegBlob(q);
+        }
+
+        URL.revokeObjectURL(objectUrl);
+        if (!outBlob || outBlob.size >= file.size) {
+          return resolve(file);
+        }
+        const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+        resolve(new File([outBlob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() }));
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
+}
+
 export interface VideoMetaResult {
   width: number;
   height: number;
@@ -149,12 +219,33 @@ export async function uploadMediaQueue(params: {
   onProgress: (state: UploadProgressState) => void;
   signal?: AbortSignal;
 }): Promise<UploadQueueResult> {
-  const { eventId, token, files, folder, onProgress, signal } = params;
+  const { eventId, token, files: rawFiles, folder, onProgress, signal } = params;
+  const isRemoteHost = isRemoteVercelHost();
+
+  const files: File[] = [];
+  for (let i = 0; i < rawFiles.length; i++) {
+    const f = rawFiles[i];
+    if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > 2.8 * 1024 * 1024) {
+      onProgress({
+        percent: 0,
+        loadedBytes: 0,
+        totalBytes: rawFiles.reduce((s, x) => s + (x.size || 0), 0) || 1,
+        speedMBps: 0,
+        currentFileLabel: `Optimizing ${f.name} for cloud upload...`,
+        completedFiles: 0,
+        totalFiles: rawFiles.length,
+        phase: 'preparing'
+      });
+      files.push(await compressImageForUpload(f, { maxEdge: 2560, targetMaxBytes: 2.8 * 1024 * 1024, quality: 0.9 }));
+    } else {
+      files.push(f);
+    }
+  }
+
   const totalFiles = files.length;
   const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
 
   // Group into smart batches: respect Vercel serverless ~4.5MB limit in deployed origins
-  const isRemoteHost = typeof window !== 'undefined' && !['localhost', '127.0.0.1'].includes(window.location.hostname);
   const maxBatchBytes = isRemoteHost ? 3.2 * 1024 * 1024 : 25 * 1024 * 1024;
   const maxBatchCount = isRemoteHost ? 4 : 5;
   const batches: File[][] = [];
@@ -274,7 +365,11 @@ export async function uploadMediaQueue(params: {
             reject(new Error(data.error || `Server error (${xhr.status})`));
           }
         } catch {
-          reject(new Error(`Upload failed with status ${xhr.status}`));
+          if (xhr.status === 413) {
+            reject(new Error('File exceeds cloud 4.5 MB request limit. Try smaller photos or videos.'));
+          } else {
+            reject(new Error(`Upload failed with status ${xhr.status}`));
+          }
         }
       };
 

@@ -3697,12 +3697,26 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
   if (target.stream_preview_key) {
     await ensureStorageFile('previews', target.stream_preview_key, 'social');
   }
-  const { filePath, mimeType } = resolveStreamFile({
+  let { filePath, mimeType } = resolveStreamFile({
     type: target.type || post.media_type,
     object_key: target.object_key,
     mime_type: target.mime_type,
     stream_preview_key: target.stream_preview_key
   }, 'social');
+  if (!fs.existsSync(filePath) && (target.preview_key || post.preview_key)) {
+    const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
+    if (fallbackPreview) {
+      filePath = fallbackPreview;
+      mimeType = 'image/webp';
+    }
+  }
+  if (!fs.existsSync(filePath) && (target.thumbnail_key || post.thumbnail_key)) {
+    const fallbackThumb = await ensureStorageFile('thumbnails', target.thumbnail_key || post.thumbnail_key, 'social');
+    if (fallbackThumb) {
+      filePath = fallbackThumb;
+      mimeType = 'image/webp';
+    }
+  }
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
@@ -3717,9 +3731,18 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
 
   const ext = path.extname(target.object_key) || (target.type === 'video' ? '.mp4' : '.jpg');
   const suffix = idx > 0 ? `_${idx + 1}` : '';
-  const filename = `PixLix_${post.id}${suffix}${ext}`;
-  const filePath = (await ensureStorageFile('originals', target.object_key, 'social')) || resolveStorageFileOrDefault('originals', target.object_key, 'social');
-  return MediaService.streamFileWithRange(req, res, filePath, target.mime_type || post.mime_type, filename);
+  let filename = `PixLix_${post.id}${suffix}${ext}`;
+  let filePath = (await ensureStorageFile('originals', target.object_key, 'social')) || resolveStorageFileOrDefault('originals', target.object_key, 'social');
+  let mimeType = target.mime_type || post.mime_type;
+  if (!fs.existsSync(filePath) && (target.preview_key || post.preview_key)) {
+    const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
+    if (fallbackPreview) {
+      filePath = fallbackPreview;
+      mimeType = 'image/webp';
+      filename = `PixLix_${post.id}${suffix}_HD.webp`;
+    }
+  }
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType, filename);
 });
 
 // Stream Extracted Audio Track (.m4a) for "Use Audio" & Sound Preview
@@ -4400,7 +4423,7 @@ app.post('/api/v1/social/profile/avatar', upload.single('avatar'), async (req: R
     const updated = resolveSocialProfileSummary(profileKey, profileKey);
     res.json({
       ...updated,
-      posts: updated.posts.map(p => formatSocialPost(p, profileKey, profileKey))
+      posts: formatSocialPostsBatch(updated.posts, profileKey, profileKey)
     });
   } catch (err: any) {
     fs.unlink(file.path, () => { });
