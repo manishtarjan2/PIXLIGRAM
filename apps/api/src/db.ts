@@ -74,7 +74,7 @@ export const db = {
       } catch (err) {
         try {
           sqlDb.exec('ROLLBACK;');
-        } catch (_) {}
+        } catch (_) { }
         inTransaction = false;
         throw err;
       }
@@ -95,12 +95,13 @@ export async function initDatabase() {
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      email TEXT UNIQUE NOT NULL,
+      email TEXT NOT NULL,
       mobile TEXT,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'active',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(email, role)
     );
 
     CREATE TABLE IF NOT EXISTS photographer_profiles (
@@ -159,6 +160,7 @@ export async function initDatabase() {
       height INTEGER,
       thumbnail_key TEXT,
       preview_key TEXT,
+      stream_preview_key TEXT,
       folder_name TEXT NOT NULL DEFAULT 'All',
       processing_status TEXT NOT NULL DEFAULT 'ready',
       download_price REAL NOT NULL DEFAULT 3.0,
@@ -219,6 +221,231 @@ export async function initDatabase() {
       timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS social_posts (
+      id TEXT PRIMARY KEY,
+      author_id TEXT,
+      owner_key TEXT,
+      author_name TEXT NOT NULL,
+      author_role TEXT NOT NULL DEFAULT 'member',
+      location TEXT,
+      event_tag TEXT,
+      caption TEXT,
+      media_type TEXT NOT NULL DEFAULT 'photo',
+      object_key TEXT NOT NULL,
+      thumbnail_key TEXT,
+      preview_key TEXT,
+      stream_preview_key TEXT,
+      mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      width INTEGER DEFAULT 1080,
+      height INTEGER DEFAULT 1080,
+      duration REAL DEFAULT 0,
+      likes_count INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_likes (
+      post_id TEXT NOT NULL,
+      voter_key TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (post_id, voter_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_comments (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      parent_id TEXT,
+      author_key TEXT,
+      author_name TEXT NOT NULL,
+      author_role TEXT NOT NULL DEFAULT 'member',
+      body TEXT NOT NULL,
+      likes_count INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_comment_likes (
+      comment_id TEXT NOT NULL,
+      voter_key TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (comment_id, voter_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_messages (
+      id TEXT PRIMARY KEY,
+      sender_key TEXT NOT NULL,
+      recipient_key TEXT NOT NULL,
+      sender_name TEXT NOT NULL,
+      recipient_name TEXT NOT NULL,
+      body TEXT NOT NULL,
+      shared_post_id TEXT,
+      liked_by_recipient INTEGER NOT NULL DEFAULT 0,
+      chat_mode TEXT NOT NULL DEFAULT 'normal',
+      expires_at DATETIME,
+      edited_at DATETIME,
+      hidden_by_sender INTEGER NOT NULL DEFAULT 0,
+      hidden_by_recipient INTEGER NOT NULL DEFAULT 0,
+      attachment_meta TEXT,
+      location_meta TEXT,
+      read_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_chat_threads (
+      thread_key TEXT PRIMARY KEY,
+      chat_mode TEXT NOT NULL DEFAULT 'normal',
+      updated_by TEXT,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS customer_event_links (
+      customer_user_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      linked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (customer_user_id, event_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS customer_event_invites (
+      id TEXT PRIMARY KEY,
+      event_id TEXT NOT NULL,
+      studio_user_id TEXT NOT NULL,
+      customer_user_id TEXT NOT NULL,
+      customer_username TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(event_id, customer_user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS ping_calls (
+      id TEXT PRIMARY KEY,
+      caller_key TEXT NOT NULL,
+      callee_key TEXT NOT NULL,
+      call_type TEXT NOT NULL DEFAULT 'audio',
+      status TEXT NOT NULL DEFAULT 'ringing',
+      offer_sdp TEXT,
+      answer_sdp TEXT,
+      caller_ice TEXT,
+      callee_ice TEXT,
+      caller_name TEXT,
+      callee_name TEXT,
+      started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      answered_at DATETIME,
+      ended_at DATETIME,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_profiles (
+      profile_key TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      username TEXT,
+      role TEXT NOT NULL DEFAULT 'member',
+      bio TEXT,
+      location TEXT,
+      avatar_key TEXT,
+      post_order TEXT,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_follows (
+      follower_key TEXT NOT NULL,
+      following_key TEXT NOT NULL,
+      follower_name TEXT,
+      following_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (follower_key, following_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_moments (
+      id TEXT PRIMARY KEY,
+      author_id TEXT,
+      owner_key TEXT,
+      author_name TEXT NOT NULL,
+      author_role TEXT NOT NULL DEFAULT 'member',
+      caption TEXT,
+      story_meta TEXT,
+      media_type TEXT NOT NULL DEFAULT 'photo',
+      object_key TEXT NOT NULL,
+      thumbnail_key TEXT,
+      preview_key TEXT,
+      stream_preview_key TEXT,
+      mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      duration REAL DEFAULT 0,
+      expires_at DATETIME NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_moment_views (
+      moment_id TEXT NOT NULL,
+      viewer_key TEXT NOT NULL,
+      viewed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (moment_id, viewer_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_notification_reads (
+      viewer_key TEXT PRIMARY KEY,
+      last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS social_saves (
+      post_id TEXT NOT NULL,
+      saver_key TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (post_id, saver_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_reposts (
+      post_id TEXT NOT NULL,
+      reposter_key TEXT NOT NULL,
+      reposter_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (post_id, reposter_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS social_fusions (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      inviter_key TEXT NOT NULL,
+      collaborator_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(post_id, collaborator_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS fit_check_ratings (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      rater_key TEXT NOT NULL,
+      score INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(post_id, rater_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS fit_check_tips (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      creator_key TEXT NOT NULL,
+      tipper_key TEXT NOT NULL,
+      tipper_name TEXT,
+      amount_inr INTEGER NOT NULL,
+      super_rating INTEGER NOT NULL DEFAULT 10,
+      message TEXT,
+      payment_ref TEXT,
+      status TEXT NOT NULL DEFAULT 'completed',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS creator_wallet_payouts (
+      id TEXT PRIMARY KEY,
+      creator_key TEXT NOT NULL,
+      amount_inr INTEGER NOT NULL,
+      upi_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'requested',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- High-Performance Indices for sub-millisecond query responses
     CREATE INDEX IF NOT EXISTS idx_media_event_id ON media_assets (event_id);
     CREATE INDEX IF NOT EXISTS idx_media_folder ON media_assets (event_id, folder_name);
@@ -228,6 +455,22 @@ export async function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
     CREATE INDEX IF NOT EXISTS idx_orders_event_id ON orders (event_id);
     CREATE INDEX IF NOT EXISTS idx_download_entitlements_token ON download_entitlements (token);
+    CREATE INDEX IF NOT EXISTS idx_social_posts_created ON social_posts (created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_social_comments_post ON social_comments (post_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_customer_event_links_user ON customer_event_links (customer_user_id);
+    CREATE INDEX IF NOT EXISTS idx_customer_event_invites_user ON customer_event_invites (customer_user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_ping_calls_callee ON ping_calls (callee_key, status, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_social_follows_follower ON social_follows (follower_key);
+    CREATE INDEX IF NOT EXISTS idx_social_follows_following ON social_follows (following_key);
+    CREATE INDEX IF NOT EXISTS idx_social_messages_sender ON social_messages (sender_key, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_social_messages_recipient ON social_messages (recipient_key, read_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_social_moments_expires ON social_moments (expires_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_social_fusions_post ON social_fusions (post_id);
+    CREATE INDEX IF NOT EXISTS idx_social_fusions_collab ON social_fusions (collaborator_key, status);
+    CREATE INDEX IF NOT EXISTS idx_fit_check_ratings_post ON fit_check_ratings (post_id);
+    CREATE INDEX IF NOT EXISTS idx_fit_check_tips_creator ON fit_check_tips (creator_key, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_fit_check_tips_post ON fit_check_tips (post_id);
+    CREATE INDEX IF NOT EXISTS idx_wallet_payouts_creator ON creator_wallet_payouts (creator_key, created_at DESC);
   `);
 
   // Seed standard packages if not present
@@ -247,6 +490,101 @@ export async function initDatabase() {
     sqlDb.exec("ALTER TABLE media_assets ADD COLUMN folder_name TEXT DEFAULT 'All'");
   } catch (e) {
     // Column already exists or table freshly created
+  }
+  try {
+    sqlDb.exec("ALTER TABLE media_assets ADD COLUMN duration REAL DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE events ADD COLUMN custom_password_set INTEGER DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE media_assets ADD COLUMN stream_preview_key TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_comments ADD COLUMN author_key TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_comments ADD COLUMN parent_id TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_comments ADD COLUMN likes_count INTEGER NOT NULL DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_profiles ADD COLUMN avatar_key TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN shared_post_id TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN liked_by_recipient INTEGER NOT NULL DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'normal'");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN expires_at DATETIME");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN edited_at DATETIME");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN hidden_by_sender INTEGER NOT NULL DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN hidden_by_recipient INTEGER NOT NULL DEFAULT 0");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN attachment_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_messages ADD COLUMN location_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_moments ADD COLUMN story_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_profiles ADD COLUMN post_order TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_posts ADD COLUMN fit_check_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_posts ADD COLUMN media_items TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_posts ADD COLUMN audio_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE social_posts ADD COLUMN visual_meta TEXT");
+  } catch (e) { }
+
+  // Allow independent accounts per role (e.g. Studio vs Customer with same or different emails)
+  try {
+    const schemaRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() as { sql?: string } | null;
+    if (schemaRow?.sql && !schemaRow.sql.includes('UNIQUE(email, role)')) {
+      db.transaction(() => {
+        sqlDb.exec(`
+          CREATE TABLE users_migrated (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            mobile TEXT,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(email, role)
+          );
+          INSERT INTO users_migrated (id, name, email, mobile, password_hash, role, status, created_at)
+          SELECT id, name, email, mobile, password_hash, role, status, created_at FROM users;
+          DROP TABLE users;
+          ALTER TABLE users_migrated RENAME TO users;
+          CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
+        `);
+      })();
+    }
+  } catch (e) {
+    console.warn('users table role-unique migration warning:', e);
   }
 
   saveDb();

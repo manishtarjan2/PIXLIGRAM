@@ -11,9 +11,9 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import qrcode from 'qrcode';
 
-import { initDatabase, db } from './db';
-import { authMiddleware, requireRole, generateToken } from './auth';
-import { MediaService, STORAGE_DIRS } from './media';
+import { initDatabase, db, saveDb } from './db';
+import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
+import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault } from './media';
 import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
@@ -29,30 +29,21 @@ app.use(compression());
 app.use(express.json());
 
 // Ultra-fast HTTP static serving with 7-day client-side caching for previews and thumbnails
-// Reduces data transfer to 0 KB on repeat views and enables instant rendering
-app.use('/storage/thumbnails', cors(), express.static(STORAGE_DIRS.thumbnails, {
-  maxAge: '7d',
-  immutable: true
-}));
-app.use('/storage/previews', cors(), express.static(STORAGE_DIRS.previews, {
-  maxAge: '7d',
-  immutable: true
-}));
+// Searches separated social & events storage folders (+ legacy flat fallback) seamlessly
+const staticOpts = { maxAge: '7d', immutable: true };
+for (const dir of [MEDIA_SCOPE_DIRS.social.thumbnails, MEDIA_SCOPE_DIRS.events.thumbnails, STORAGE_DIRS.thumbnails]) {
+  app.use('/storage/thumbnails', cors(), express.static(dir, staticOpts));
+  app.use('/api/v1/storage/thumbnails', cors(), express.static(dir, staticOpts));
+}
+for (const dir of [MEDIA_SCOPE_DIRS.social.previews, MEDIA_SCOPE_DIRS.events.previews, STORAGE_DIRS.previews]) {
+  app.use('/storage/previews', cors(), express.static(dir, staticOpts));
+  app.use('/api/v1/storage/previews', cors(), express.static(dir, staticOpts));
+}
 
-// Also alias under /api/v1/storage so Vite always proxies it directly
-app.use('/api/v1/storage/thumbnails', cors(), express.static(STORAGE_DIRS.thumbnails, {
-  maxAge: '7d',
-  immutable: true
-}));
-app.use('/api/v1/storage/previews', cors(), express.static(STORAGE_DIRS.previews, {
-  maxAge: '7d',
-  immutable: true
-}));
-
-// Multer upload config
+// Multer upload config (supports up to 2GB per video/RAW file)
 const upload = multer({
   dest: STORAGE_DIRS.tmp,
-  limits: { fileSize: 100 * 1024 * 1024 } // 100MB limit
+  limits: { fileSize: 2 * 1024 * 1024 * 1024, files: 60 }
 });
 
 // Security & Encryption audit status endpoint (SRS 9, 10)
@@ -80,13 +71,64 @@ async function start() {
   seedDemoEventAndMedia();
   await generateDemoMediaAssets();
 
-  // Seed Initial Admin & Users if not present
-  const admin = db.prepare('SELECT * FROM users WHERE email = ?').get('admin@pixnex.com');
-  if (!admin) {
+  // Remove anonymous own_* dummy profiles & automated test accounts while keeping real accounts intact
+  const tryExec = (sql: string, params: any[] = []) => {
+    try {
+      db.prepare(sql).run(...params);
+    } catch { }
+  };
+  try {
+    tryExec(`UPDATE social_posts SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
+    tryExec(`UPDATE social_moments SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
+    tryExec(`DELETE FROM social_posts WHERE author_id IS NULL AND (owner_key LIKE 'own_%' OR author_name = 'jjkk')`);
+    tryExec(`DELETE FROM social_moments WHERE author_id IS NULL AND owner_key LIKE 'own_%'`);
+
+    const dummyUsers = db.prepare(`
+      SELECT id FROM users WHERE
+        email LIKE 'verify_cust_%@example.com' OR
+        email LIKE 'sep_cust_%@example.com' OR
+        email LIKE 'sep_studio_%@example.com' OR
+        email LIKE 'dual_%@example.com' OR
+        email LIKE 'iso_%@example.com' OR
+        email LIKE 'insta_%@example.com' OR
+        email LIKE 'mom_%@example.com'
+    `).all() as { id: string }[];
+    const dummyIds = dummyUsers.map(u => u.id);
+
+    tryExec(`DELETE FROM social_profiles WHERE profile_key LIKE 'own_%' OR profile_key LIKE 'voter_%' OR profile_key LIKE 'usr_msg_a_%'`);
+    tryExec(`DELETE FROM social_follows WHERE follower_key LIKE 'own_%' OR following_key LIKE 'own_%' OR follower_key LIKE 'usr_msg_a_%' OR following_key LIKE 'usr_msg_a_%'`);
+    tryExec(`DELETE FROM social_messages WHERE sender_key LIKE 'own_%' OR recipient_key LIKE 'own_%' OR sender_key LIKE 'usr_msg_a_%' OR recipient_key LIKE 'usr_msg_a_%'`);
+    tryExec(`DELETE FROM social_notification_reads WHERE viewer_key LIKE 'own_%' OR viewer_key LIKE 'usr_msg_a_%'`);
+    tryExec(`DELETE FROM social_fusions WHERE collaborator_key LIKE 'own_%' OR inviter_key LIKE 'own_%' OR collaborator_key LIKE 'usr_msg_a_%' OR inviter_key LIKE 'usr_msg_a_%'`);
+
+    for (const did of dummyIds) {
+      tryExec(`DELETE FROM social_profiles WHERE profile_key = ?`, [did]);
+      tryExec(`DELETE FROM social_follows WHERE follower_key = ? OR following_key = ?`, [did, did]);
+      tryExec(`DELETE FROM social_messages WHERE sender_key = ? OR recipient_key = ?`, [did, did]);
+      tryExec(`DELETE FROM social_notification_reads WHERE viewer_key = ?`, [did]);
+      tryExec(`DELETE FROM social_fusions WHERE collaborator_key = ? OR inviter_key = ?`, [did, did]);
+      tryExec(`DELETE FROM social_likes WHERE voter_key = ?`, [did]);
+      tryExec(`DELETE FROM social_saves WHERE saver_key = ?`, [did]);
+      tryExec(`DELETE FROM social_reposts WHERE reposter_key = ?`, [did]);
+      tryExec(`DELETE FROM social_comments WHERE author_key = ?`, [did]);
+      tryExec(`DELETE FROM photographer_profiles WHERE user_id = ?`, [did]);
+      tryExec(`DELETE FROM users WHERE id = ?`, [did]);
+    }
+    saveDb();
+  } catch (cleanErr) {
+    console.warn('Cleanup dummy social accounts warning:', cleanErr);
+  }
+
+  // Seed / migrate Initial Admin & Users to admin@pixligram.com
+  const existingLegacyAdmin = db.prepare("SELECT * FROM users WHERE (email = ? OR id = ?) AND role = 'admin'").get('admin@pixnex.com', 'usr_admin_1') as any;
+  const admin = db.prepare("SELECT * FROM users WHERE email = ? AND role = 'admin'").get('admin@pixligram.com');
+  if (!admin && existingLegacyAdmin) {
+    db.prepare("UPDATE users SET email = ? WHERE id = ?").run('admin@pixligram.com', existingLegacyAdmin.id);
+  } else if (!admin) {
     const adminHash = bcrypt.hashSync('admin123', 10);
     db.prepare(`
       INSERT INTO users (id, name, email, password_hash, role)
-      VALUES (?, 'Platform Admin', 'admin@pixnex.com', ?, 'admin')
+      VALUES (?, 'Platform Admin', 'admin@pixligram.com', ?, 'admin')
     `).run('usr_admin_1', adminHash);
   }
 
@@ -113,9 +155,38 @@ async function start() {
     `).run('usr_uploader_1', uploaderHash);
   }
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`🚀 PIXNEX Backend API running on http://localhost:${PORT}`);
   });
+  // Disable request timeout for large 4K wedding video uploads
+  server.requestTimeout = 0;
+  server.timeout = 0;
+
+  // Organize any legacy flat uploads into separated events/ and social/ folders
+  try {
+    migrateSeparatedStorageFolders();
+  } catch (err) {
+    console.warn('Separated storage migration skipped:', err);
+  }
+
+  // Backfill compressed streaming MP4 previews for any existing videos missing stream_preview_key
+  try {
+    const uncompressedVideos = db.prepare(`
+      SELECT id, object_key FROM media_assets
+      WHERE type = 'video' AND (stream_preview_key IS NULL OR stream_preview_key = '')
+    `).all() as any[];
+    for (const v of uncompressedVideos) {
+      const origPath = resolveStorageFile('originals', v.object_key, 'events');
+      if (!origPath) continue;
+      const base = path.basename(v.object_key, path.extname(v.object_key)).replace(/_vid$/, '');
+      const streamKey = `${base}_stream.mp4`;
+      MediaService.enqueueVideoPreviewCompression(origPath, streamKey, (readyKey) => {
+        try {
+          db.prepare('UPDATE media_assets SET stream_preview_key = ? WHERE id = ?').run(readyKey, v.id);
+        } catch { }
+      }, 'events');
+    }
+  } catch { }
 }
 
 start().catch(console.error);
@@ -132,6 +203,14 @@ app.get('/api/v1/health', (_req: Request, res: Response) => {
 
 // 1. AUTHENTICATION & IDENTITY (SRS 5.1)
 
+function roleDisplayLabel(role: string): string {
+  if (role === 'photographer') return 'Studio';
+  if (role === 'customer') return 'Customer';
+  if (role === 'uploader') return 'Camera Crew';
+  if (role === 'admin') return 'Admin';
+  return role;
+}
+
 // Dispatch 6-digit OTP verification email via inbuilt SMTP
 app.post('/api/v1/auth/send-otp', async (req: Request, res: Response) => {
   const { email, purpose } = req.body;
@@ -139,8 +218,16 @@ app.post('/api/v1/auth/send-otp', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Valid email address is required' });
   }
 
+  const cleanEmail = email.trim().toLowerCase();
+  if ((purpose || '').toLowerCase().includes('studio')) {
+    const existingStudio = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'photographer'").get(cleanEmail) as any;
+    if (existingStudio) {
+      return res.status(409).json({ error: 'A Studio account with this email already exists. Please sign in.' });
+    }
+  }
+
   try {
-    const result = await MailService.sendVerificationOtp(email.trim().toLowerCase(), purpose || 'Studio Registration');
+    const result = await MailService.sendVerificationOtp(cleanEmail, purpose || 'Studio Registration');
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to dispatch email' });
@@ -162,15 +249,112 @@ app.post('/api/v1/auth/verify-otp', (req: Request, res: Response) => {
   res.json({ success: true, message: 'Email address verified successfully!' });
 });
 
+// Forgot Password: Send 6-digit OTP to registered user email
+app.post('/api/v1/auth/forgot-password', async (req: Request, res: Response) => {
+  const cleanEmail = String(req.body.email || '').trim().toLowerCase();
+  const expectedRole = req.body.expectedRole ? String(req.body.expectedRole).trim() : null;
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return res.status(400).json({ error: 'Please enter a valid account email address' });
+  }
+
+  const user = expectedRole
+    ? db.prepare('SELECT id, name, role, status FROM users WHERE LOWER(email) = ? AND role = ?').get(cleanEmail, expectedRole) as any
+    : db.prepare('SELECT id, name, role, status FROM users WHERE LOWER(email) = ?').get(cleanEmail) as any;
+  if (!user) {
+    if (expectedRole) {
+      const other = db.prepare('SELECT role FROM users WHERE LOWER(email) = ?').get(cleanEmail) as any;
+      if (other) {
+        return res.status(403).json({
+          error: `No ${roleDisplayLabel(expectedRole)} account found for this email (it only exists as a ${roleDisplayLabel(other.role)} account).`
+        });
+      }
+    }
+    return res.status(404).json({ error: 'No account found with this email address' });
+  }
+  if (user.status === 'suspended') {
+    return res.status(403).json({ error: 'This account is suspended. Please contact support.' });
+  }
+
+  try {
+    const result = await MailService.sendVerificationOtp(cleanEmail, 'Password Reset');
+    res.json({
+      success: true,
+      previewUrl: result.previewUrl,
+      message: `Password reset code sent to ${cleanEmail}`
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to send reset code' });
+  }
+});
+
+// Reset Password: Verify 6-digit OTP and set new password
+app.post('/api/v1/auth/reset-password', (req: Request, res: Response) => {
+  const cleanEmail = String(req.body.email || '').trim().toLowerCase();
+  const otp = String(req.body.otp || '').trim();
+  const newPassword = String(req.body.newPassword || '');
+  const expectedRole = req.body.expectedRole ? String(req.body.expectedRole).trim() : null;
+
+  if (!cleanEmail || !otp || !newPassword) {
+    return res.status(400).json({ error: 'Email, 6-digit code, and new password are required' });
+  }
+  if (newPassword.length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  }
+
+  const user = expectedRole
+    ? db.prepare('SELECT id, role FROM users WHERE LOWER(email) = ? AND role = ?').get(cleanEmail, expectedRole) as any
+    : db.prepare('SELECT id, role FROM users WHERE LOWER(email) = ?').get(cleanEmail) as any;
+  if (!user) {
+    return res.status(404).json({ error: 'Account not found' });
+  }
+
+  const verifyRes = MailService.verifyOtp(cleanEmail, otp);
+  if (!verifyRes.success) {
+    return res.status(400).json({ error: verifyRes.error });
+  }
+
+  const hash = bcrypt.hashSync(newPassword, 10);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
+
+  if (user.role === 'customer') {
+    db.prepare('UPDATE events SET customer_password_hash = ?, custom_password_set = 1 WHERE customer_user_id = ?').run(hash, user.id);
+  }
+
+  db.prepare(`
+    INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, reason)
+    VALUES (?, ?, 'PASSWORD_RESET', 'USER', ?, 'Password reset via email OTP')
+  `).run(`log_${Date.now()}`, user.id, user.id);
+
+  res.json({ success: true, message: 'Password reset successfully! You can now sign in.' });
+});
+
 app.post('/api/v1/auth/login', (req: Request, res: Response) => {
-  const { email, password } = req.body;
+  const { email, password, expectedRole } = req.body;
   if (!email || !password) {
     return res.status(400).json({ error: 'Email and password required' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as any;
+  const cleanEmail = String(email).trim().toLowerCase();
+  const roleFilter = expectedRole ? String(expectedRole).trim() : null;
+
+  let user: any = null;
+  if (roleFilter) {
+    user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ? AND role = ?').get(cleanEmail, roleFilter) as any;
+    if (!user) {
+      const other = db.prepare('SELECT role FROM users WHERE LOWER(email) = ?').get(cleanEmail) as any;
+      if (other) {
+        return res.status(403).json({
+          error: `No ${roleDisplayLabel(roleFilter)} account found for this email (this email has a ${roleDisplayLabel(other.role)} account). Studio and Customer accounts are separate — please sign in at ${roleDisplayLabel(other.role)} or register a ${roleDisplayLabel(roleFilter)} account.`
+        });
+      }
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+  } else {
+    user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail) as any;
+  }
+
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid credentials' });
+    return res.status(401).json({ error: 'Invalid email or password' });
   }
 
   if (user.status === 'suspended') {
@@ -184,14 +368,113 @@ app.post('/api/v1/auth/login', (req: Request, res: Response) => {
     role: user.role
   });
 
+  let studioProfile: any = null;
+  let customerEvent: any = null;
+  if (user.role === 'photographer') {
+    studioProfile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(user.id);
+  } else if (user.role === 'customer') {
+    const evt = db.prepare('SELECT * FROM events WHERE customer_user_id = ? ORDER BY created_at DESC LIMIT 1').get(user.id) as any;
+    if (evt && evt.status !== 'suspended') {
+      customerEvent = {
+        id: evt.id,
+        publicCode: evt.public_event_code,
+        title: evt.title,
+        eventDate: evt.event_date,
+        venue: evt.venue,
+        status: evt.status
+      };
+    }
+  }
+
+  const finalToken = customerEvent
+    ? generateToken({ id: user.id, name: user.name, email: user.email, role: user.role, eventId: customerEvent.id })
+    : token;
+
   res.json({
-    token,
+    token: finalToken,
     user: {
       id: user.id,
       name: user.name,
       email: user.email,
-      role: user.role
+      role: user.role,
+      studioName: studioProfile?.studio_name || null,
+      businessDetails: studioProfile?.business_details || null,
+      event: customerEvent
+    },
+    event: customerEvent
+  });
+});
+
+app.post('/api/v1/auth/register-customer', (req: Request, res: Response) => {
+  const name = (req.body.name || '').trim();
+  const email = (req.body.email || '').trim().toLowerCase();
+  const mobile = (req.body.mobile || '').trim();
+  const password = req.body.password;
+  let rawCode = (req.body.eventCode || '').trim().toUpperCase();
+
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: 'Full Name, Email, and Password are required' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  }
+
+  const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'customer'").get(email) as any;
+  if (existing) {
+    return res.status(409).json({ error: 'A Customer account with this email already exists. Please sign in.' });
+  }
+
+  let linkedEvent: any = null;
+  if (rawCode) {
+    if (/^\d{6}$/.test(rawCode)) rawCode = `PX-${rawCode}`;
+    else if (/^PX\d{6}$/.test(rawCode)) rawCode = `PX-${rawCode.slice(2)}`;
+
+    const evt = db.prepare('SELECT * FROM events WHERE UPPER(public_event_code) = ?').get(rawCode) as any;
+    if (!evt) {
+      return res.status(404).json({ error: `Event code "${req.body.eventCode}" not found. Leave blank to register without an event.` });
     }
+    if (evt.status === 'suspended') {
+      return res.status(403).json({ error: 'This event gallery is currently suspended.' });
+    }
+    linkedEvent = evt;
+  }
+
+  const userId = `usr_cust_${uuidv4().slice(0, 8)}`;
+  const hash = bcrypt.hashSync(password, 10);
+
+  db.prepare(`
+    INSERT INTO users (id, name, email, mobile, password_hash, role)
+    VALUES (?, ?, ?, ?, ?, 'customer')
+  `).run(userId, name, email, mobile || null, hash);
+
+  const eventPayload = linkedEvent ? {
+    id: linkedEvent.id,
+    publicCode: linkedEvent.public_event_code,
+    title: linkedEvent.title,
+    eventDate: linkedEvent.event_date,
+    venue: linkedEvent.venue,
+    status: linkedEvent.status
+  } : null;
+
+  const token = generateToken({
+    id: userId,
+    name,
+    email,
+    role: 'customer',
+    ...(linkedEvent ? { eventId: linkedEvent.id } : {})
+  });
+
+  res.status(201).json({
+    token,
+    user: {
+      id: userId,
+      name,
+      email,
+      mobile: mobile || null,
+      role: 'customer',
+      event: eventPayload
+    },
+    event: eventPayload
   });
 });
 
@@ -207,9 +490,9 @@ app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => 
     return res.status(400).json({ error: 'Studio Name, Owner Name, Email, and Password are required' });
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'photographer'").get(email) as any;
   if (existing) {
-    return res.status(409).json({ error: 'Email already registered' });
+    return res.status(409).json({ error: 'A Studio account with this email already exists. Please sign in.' });
   }
 
   if (req.body.otp) {
@@ -258,12 +541,16 @@ app.get('/api/v1/packages', (req: Request, res: Response) => {
 // Photographer dashboard stats & event management (SRS 4.3)
 app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
   const photographerId = req.user!.id;
+  const profile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(photographerId) as any;
   const events = db.prepare('SELECT id, status FROM events WHERE photographer_id = ?').all(photographerId);
   const totalEvents = events.length;
   const publishedEvents = events.filter((e: any) => e.status === 'published').length;
 
   const storage = db.prepare(`
-    SELECT COUNT(*) as mediaCount, COALESCE(SUM(size), 0) as totalBytes
+    SELECT COUNT(*) as mediaCount,
+           COALESCE(SUM(CASE WHEN ma.type = 'photo' THEN 1 ELSE 0 END), 0) as photoCount,
+           COALESCE(SUM(CASE WHEN ma.type = 'video' THEN 1 ELSE 0 END), 0) as videoCount,
+           COALESCE(SUM(ma.size), 0) as totalBytes
     FROM media_assets ma
     JOIN events e ON ma.event_id = e.id
     WHERE e.photographer_id = ?
@@ -279,17 +566,20 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
   `).get(photographerId) as any;
 
   const uploaders = db.prepare(`
-    SELECT u.id, u.name, u.email, COUNT(ua.event_id) as assignedCount
+    SELECT u.id, u.name, u.email,
+           (SELECT COUNT(*) FROM uploader_assignments ua JOIN events ev ON ua.event_id = ev.id WHERE ua.uploader_user_id = u.id AND ev.photographer_id = ?) as assignedCount
     FROM users u
-    LEFT JOIN uploader_assignments ua ON u.id = ua.uploader_user_id
     WHERE u.role = 'uploader'
-    GROUP BY u.id
-  `).all();
+  `).all(photographerId);
 
   res.json({
+    studioName: profile?.studio_name || `${req.user!.name} Studio`,
+    businessDetails: profile?.business_details || 'Professional Event Photography & Cinema',
     totalEvents,
     publishedEvents,
     totalMediaCount: storage?.mediaCount || 0,
+    photoCount: storage?.photoCount || 0,
+    videoCount: storage?.videoCount || 0,
     storageUsedGB: ((storage?.totalBytes || 0) / (1024 * 1024 * 1024)).toFixed(2),
     earningsINR: revenue?.downloadRevenue || 0,
     paidDownloadsCount: revenue?.paidDownloads || 0,
@@ -297,52 +587,149 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
   });
 });
 
+function findUserByUsernameHandle(rawHandle: string): { id: string; name: string; email: string; role: string; username: string } | null {
+  const clean = String(rawHandle || '').trim();
+  if (!clean) return null;
+  const normalized = clean.toLowerCase();
+  const withAt = normalized.startsWith('@') ? normalized : `@${normalized}`;
+
+  const direct = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, u.status, sp.username
+    FROM social_profiles sp
+    JOIN users u ON u.id = sp.profile_key
+    WHERE LOWER(sp.username) = ?
+    LIMIT 1
+  `).get(withAt) as any;
+  if (direct && direct.status !== 'suspended') {
+    return {
+      id: direct.id,
+      name: direct.name,
+      email: direct.email,
+      role: direct.role,
+      username: direct.username
+    };
+  }
+
+  const allUsers = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, u.status, sp.username
+    FROM users u
+    LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+    WHERE u.status != 'suspended'
+  `).all() as any[];
+
+  const matched = allUsers.find(u => {
+    const resolved = (u.username || buildUniqueHandleFromName(u.name, u.id)).toLowerCase();
+    return resolved === withAt;
+  });
+  if (!matched) return null;
+  return {
+    id: matched.id,
+    name: matched.name,
+    email: matched.email,
+    role: matched.role,
+    username: matched.username || buildUniqueHandleFromName(matched.name, matched.id)
+  };
+}
+
+function attachEventInviteMeta(ev: any) {
+  if (!ev) return ev;
+  let inviteRow: any = null;
+  try {
+    inviteRow = db.prepare(`
+      SELECT customer_user_id, customer_username, status
+      FROM customer_event_invites
+      WHERE event_id = ?
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `).get(ev.id);
+  } catch { }
+  let linkedUserRow: any = null;
+  if (ev.customer_user_id) {
+    try {
+      linkedUserRow = db.prepare(`
+        SELECT u.id, u.name, sp.username
+        FROM users u
+        LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+        WHERE u.id = ?
+      `).get(ev.customer_user_id);
+    } catch { }
+  }
+  return {
+    ...ev,
+    coverUrl: ev.cover_thumbnail_key ? `/api/v1/storage/thumbnails/${ev.cover_thumbnail_key}` : null,
+    invited_customer_id: inviteRow?.customer_user_id || ev.customer_user_id || null,
+    invited_customer_username: inviteRow?.customer_username || linkedUserRow?.username || (linkedUserRow ? buildUniqueHandleFromName(linkedUserRow.name, linkedUserRow.id) : null),
+    invite_status: inviteRow?.status || (ev.customer_user_id ? 'accepted' : null)
+  };
+}
+
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
-      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
+      (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
     FROM events e
     LEFT JOIN packages p ON e.package_id = p.id
     WHERE e.photographer_id = ?
     ORDER BY e.created_at DESC
-  `).all(req.user!.id);
+  `).all(req.user!.id) as any[];
 
-  res.json(events);
+  res.json(events.map(ev => attachEventInviteMeta(ev)));
 });
 
 app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographer'), (req: Request, res: Response) => {
-  const { title, event_date, type, venue, customer_name, customer_email, customer_password, package_id } = req.body;
+  const { title, event_date, type, venue, customer_name, customer_email, customer_username, customer_password, package_id } = req.body;
   if (!title || !event_date || !package_id) {
     return res.status(400).json({ error: 'Title, date, and package are required' });
+  }
+
+  let invitedUser: ReturnType<typeof findUserByUsernameHandle> = null;
+  if (customer_username && String(customer_username).trim()) {
+    invitedUser = findUserByUsernameHandle(String(customer_username));
+    if (!invitedUser) {
+      return res.status(404).json({ error: `No registered account found with username "${String(customer_username).trim()}". Verify the @username first.` });
+    }
   }
 
   const eventId = `evt_${uuidv4().slice(0, 8)}`;
   const publicCode = `PX-${Math.floor(100000 + Math.random() * 900000)}`;
 
   // Hash customer master password if supplied
-  const custPassword = customer_password || 'pixnex123';
+  const custPassword = (customer_password || '').trim() || 'happywedding123';
+  const customPasswordSet = custPassword !== 'happywedding123' ? 1 : 0;
   const custHash = bcrypt.hashSync(custPassword, 10);
 
   // Create customer account or link
   let customerUserId = null;
   if (customer_email) {
-    let existingCust = db.prepare('SELECT id FROM users WHERE email = ?').get(customer_email) as any;
+    const cleanCustEmail = customer_email.trim().toLowerCase();
+    let existingCust = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'customer'").get(cleanCustEmail) as any;
     if (!existingCust) {
       customerUserId = `usr_cust_${uuidv4().slice(0, 8)}`;
       db.prepare(`
         INSERT INTO users (id, name, email, password_hash, role)
         VALUES (?, ?, ?, ?, 'customer')
-      `).run(customerUserId, customer_name || 'Event Customer', customer_email, custHash);
+      `).run(customerUserId, (customer_name || 'Event Customer').trim(), cleanCustEmail, custHash);
     } else {
       customerUserId = existingCust.id;
     }
   }
 
   db.prepare(`
-    INSERT INTO events (id, public_event_code, photographer_id, customer_user_id, title, event_date, type, venue, package_id, status, customer_password_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?)
-  `).run(eventId, publicCode, req.user!.id, customerUserId, title, event_date, type || 'Wedding', venue || '', package_id, custHash);
+    INSERT INTO events (id, public_event_code, photographer_id, customer_user_id, title, event_date, type, venue, package_id, status, customer_password_hash, custom_password_set)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)
+  `).run(eventId, publicCode, req.user!.id, customerUserId, title.trim(), event_date, type || 'Wedding', (venue || '').trim(), package_id, custHash, customPasswordSet);
+
+  if (invitedUser) {
+    const invId = `evinv_${uuidv4().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO customer_event_invites (id, event_id, studio_user_id, customer_user_id, customer_username, status)
+      VALUES (?, ?, ?, ?, ?, 'pending')
+    `).run(invId, eventId, req.user!.id, invitedUser.id, invitedUser.username);
+  }
 
   // Automatically create pending hosting package order (SRS 6.1)
   const order = PaymentService.createPackageOrder(req.user!.id, eventId, package_id);
@@ -351,7 +738,8 @@ app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographe
     eventId,
     publicCode,
     order,
-    customerPasswordUsed: custPassword
+    customerPasswordUsed: custPassword,
+    invitedUsername: invitedUser?.username || null
   });
 });
 
@@ -375,7 +763,15 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
     return res.status(403).json({ error: 'Not authorized to modify this event' });
   }
 
-  const { title, event_date, venue, type, package_id, status, customer_password } = req.body;
+  const { title, event_date, venue, type, package_id, status, customer_password, customer_username } = req.body;
+
+  let invitedUser: ReturnType<typeof findUserByUsernameHandle> = null;
+  if (customer_username !== undefined && String(customer_username).trim()) {
+    invitedUser = findUserByUsernameHandle(String(customer_username));
+    if (!invitedUser) {
+      return res.status(404).json({ error: `No registered account found with username "${String(customer_username).trim()}". Verify the @username first.` });
+    }
+  }
 
   const updateFields: string[] = [];
   const updateParams: any[] = [];
@@ -408,26 +804,303 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
     const custHash = bcrypt.hashSync(customer_password.trim(), 10);
     updateFields.push('customer_password_hash = ?');
     updateParams.push(custHash);
+    updateFields.push('custom_password_set = ?');
+    updateParams.push(customer_password.trim() === 'happywedding123' ? 0 : 1);
   }
 
-  if (updateFields.length === 0) {
+  if (updateFields.length === 0 && customer_username === undefined) {
     return res.status(400).json({ error: 'No fields provided to update' });
   }
 
-  updateParams.push(eventId);
+  if (updateFields.length > 0) {
+    updateParams.push(eventId);
+    db.prepare(`UPDATE events SET ${updateFields.join(', ')} WHERE id = ?`).run(...updateParams);
+  }
 
-  db.prepare(`UPDATE events SET ${updateFields.join(', ')} WHERE id = ?`).run(...updateParams);
+  if (customer_username !== undefined) {
+    if (invitedUser) {
+      const existingInv = db.prepare('SELECT id, status FROM customer_event_invites WHERE event_id = ? AND customer_user_id = ?').get(eventId, invitedUser.id) as any;
+      if (existingInv) {
+        if (existingInv.status !== 'accepted') {
+          db.prepare(`
+            UPDATE customer_event_invites
+            SET status = 'pending', customer_username = ?, studio_user_id = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+          `).run(invitedUser.username, event.photographer_id, existingInv.id);
+        }
+      } else {
+        db.prepare(`DELETE FROM customer_event_invites WHERE event_id = ? AND status = 'pending'`).run(eventId);
+        const invId = `evinv_${uuidv4().slice(0, 8)}`;
+        db.prepare(`
+          INSERT INTO customer_event_invites (id, event_id, studio_user_id, customer_user_id, customer_username, status)
+          VALUES (?, ?, ?, ?, ?, 'pending')
+        `).run(invId, eventId, event.photographer_id, invitedUser.id, invitedUser.username);
+      }
+    } else {
+      db.prepare(`DELETE FROM customer_event_invites WHERE event_id = ? AND status != 'accepted'`).run(eventId);
+    }
+  }
 
   const updatedEvent = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
-      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
+      (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
     FROM events e
     LEFT JOIN packages p ON e.package_id = p.id
     WHERE e.id = ?
-  `).get(eventId);
+  `).get(eventId) as any;
 
-  res.json({ success: true, event: updatedEvent });
+  res.json({
+    success: true,
+    event: attachEventInviteMeta(updatedEvent)
+  });
+});
+
+function moveFileIfInLegacyStorage(
+  bucket: 'originals' | 'thumbnails' | 'previews',
+  key: string | null | undefined,
+  scope: MediaScope
+): boolean {
+  if (!key) return false;
+  const cleanKey = path.basename(String(key));
+  if (!cleanKey) return false;
+  const src = path.join(STORAGE_DIRS[bucket], cleanKey);
+  if (!fs.existsSync(src)) return false;
+  const dest = path.join(MEDIA_SCOPE_DIRS[scope][bucket], cleanKey);
+  try {
+    if (!fs.existsSync(dest)) {
+      fs.renameSync(src, dest);
+    } else {
+      fs.unlinkSync(src);
+    }
+    return true;
+  } catch {
+    try {
+      fs.copyFileSync(src, dest);
+      fs.unlinkSync(src);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function migrateSeparatedStorageFolders() {
+  let movedCount = 0;
+
+  // 1. Move Events media_assets files -> uploads/events/{originals,thumbnails,previews}
+  const eventAssets = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM media_assets').all() as any[];
+  for (const row of eventAssets) {
+    if (moveFileIfInLegacyStorage('originals', row.object_key, 'events')) movedCount++;
+    if (moveFileIfInLegacyStorage('thumbnails', row.thumbnail_key, 'events')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', row.preview_key, 'events')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', row.stream_preview_key, 'events')) movedCount++;
+  }
+
+  // 2. Move Social posts (including multi-media collage items & extracted audio) -> uploads/social/
+  const socialPosts = db.prepare('SELECT id, object_key, thumbnail_key, preview_key, stream_preview_key, media_items FROM social_posts').all() as any[];
+  for (const post of socialPosts) {
+    if (moveFileIfInLegacyStorage('originals', post.object_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('thumbnails', post.thumbnail_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', post.preview_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', post.stream_preview_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', `${post.id}_audio.m4a`, 'social')) movedCount++;
+
+    if (post.media_items) {
+      try {
+        const parsed = JSON.parse(post.media_items);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+        for (const item of list) {
+          if (!item) continue;
+          if (moveFileIfInLegacyStorage('originals', item.object_key, 'social')) movedCount++;
+          if (moveFileIfInLegacyStorage('thumbnails', item.thumbnail_key, 'social')) movedCount++;
+          if (moveFileIfInLegacyStorage('previews', item.preview_key, 'social')) movedCount++;
+          if (moveFileIfInLegacyStorage('previews', item.stream_preview_key, 'social')) movedCount++;
+        }
+      } catch { }
+    }
+  }
+
+  // 3. Move Social moments (24h stories) -> uploads/social/
+  const moments = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM social_moments').all() as any[];
+  for (const m of moments) {
+    if (moveFileIfInLegacyStorage('originals', m.object_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('thumbnails', m.thumbnail_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', m.preview_key, 'social')) movedCount++;
+    if (moveFileIfInLegacyStorage('previews', m.stream_preview_key, 'social')) movedCount++;
+  }
+
+  // 4. Move Social profile avatars -> uploads/social/thumbnails
+  const profiles = db.prepare('SELECT avatar_key FROM social_profiles WHERE avatar_key IS NOT NULL').all() as any[];
+  for (const p of profiles) {
+    if (moveFileIfInLegacyStorage('thumbnails', p.avatar_key, 'social')) movedCount++;
+  }
+
+  // 5. Move any cached built-in music tracks & orphaned social audio previews -> uploads/social/previews
+  if (fs.existsSync(STORAGE_DIRS.previews)) {
+    for (const fname of fs.readdirSync(STORAGE_DIRS.previews)) {
+      if (fname.startsWith('builtin_track_') || fname.endsWith('_audio.m4a')) {
+        if (moveFileIfInLegacyStorage('previews', fname, 'social')) movedCount++;
+      } else if (fname.startsWith('demo_')) {
+        if (moveFileIfInLegacyStorage('previews', fname, 'events')) movedCount++;
+      }
+    }
+  }
+  if (fs.existsSync(STORAGE_DIRS.thumbnails)) {
+    for (const fname of fs.readdirSync(STORAGE_DIRS.thumbnails)) {
+      if (fname.startsWith('demo_')) {
+        if (moveFileIfInLegacyStorage('thumbnails', fname, 'events')) movedCount++;
+      }
+    }
+  }
+  if (fs.existsSync(STORAGE_DIRS.originals)) {
+    for (const fname of fs.readdirSync(STORAGE_DIRS.originals)) {
+      if (fname.startsWith('demo_')) {
+        if (moveFileIfInLegacyStorage('originals', fname, 'events')) movedCount++;
+      }
+    }
+  }
+
+  if (movedCount > 0) {
+    console.log(`📁 Separated ${movedCount} media files into uploads/events and uploads/social`);
+  }
+}
+
+function cleanupMediaFiles(media: {
+  id?: string | null;
+  object_key?: string | null;
+  thumbnail_key?: string | null;
+  preview_key?: string | null;
+  stream_preview_key?: string | null;
+  media_items?: string | null;
+}, scope: MediaScope = 'events') {
+  const unlinkSingle = (item: {
+    object_key?: string | null;
+    thumbnail_key?: string | null;
+    preview_key?: string | null;
+    stream_preview_key?: string | null;
+  }) => {
+    try {
+      const targets = [
+        resolveStorageFile('originals', item.object_key, scope),
+        resolveStorageFile('thumbnails', item.thumbnail_key, scope),
+        resolveStorageFile('previews', item.preview_key, scope),
+        resolveStorageFile('previews', item.stream_preview_key, scope)
+      ];
+      for (const filePath of targets) {
+        if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      }
+    } catch (err) {
+      console.error('File cleanup error:', err);
+    }
+  };
+  unlinkSingle(media);
+  if (scope === 'social' && media.id) {
+    const audioFile = resolveStorageFile('previews', `${media.id}_audio.m4a`, 'social');
+    if (audioFile && fs.existsSync(audioFile)) {
+      try { fs.unlinkSync(audioFile); } catch { }
+    }
+  }
+  if (media.media_items) {
+    try {
+      const parsed = JSON.parse(media.media_items);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const extra of list) {
+        if (extra && extra.object_key !== media.object_key) {
+          unlinkSingle(extra);
+        }
+      }
+    } catch { }
+  }
+}
+
+function getPreviewFileSize(media: {
+  type?: string;
+  preview_key?: string | null;
+  stream_preview_key?: string | null;
+}, scope: MediaScope = 'events'): number | null {
+  try {
+    const key = media.type === 'video' ? media.stream_preview_key : media.preview_key;
+    const filePath = resolveStorageFile('previews', key, scope);
+    if (!filePath) return null;
+    return fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+}
+
+function resolveStreamFile(media: {
+  type?: string;
+  object_key: string;
+  mime_type: string;
+  stream_preview_key?: string | null;
+}, scope: MediaScope = 'events') {
+  if (media.type === 'video' && media.stream_preview_key) {
+    const compressedPath = resolveStorageFile('previews', media.stream_preview_key, scope);
+    if (compressedPath) {
+      return { filePath: compressedPath, mimeType: 'video/mp4' };
+    }
+  }
+  return {
+    filePath: resolveStorageFileOrDefault('originals', media.object_key, scope),
+    mimeType: media.mime_type
+  };
+}
+
+// Delete Entire Event & Media Assets (Studio & Admin)
+app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const eventId = req.params.id;
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
+    return res.status(403).json({ error: 'Not authorized to delete this event' });
+  }
+
+  const assets = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId) as any[];
+  for (const media of assets) {
+    cleanupMediaFiles(media);
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM media_assets WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM uploader_assignments WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM guest_shares WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM customer_event_links WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
+  })();
+
+  res.json({ success: true, message: 'Event and all stored media deleted successfully' });
+});
+
+// Update Single Media Item (Rename or Move Folder)
+app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const { eventId, mediaId } = req.params;
+  const { folderName, originalFilename } = req.body;
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
+    return res.status(403).json({ error: 'Not authorized' });
+  }
+
+  const updates: string[] = [];
+  const params: any[] = [];
+  if (folderName !== undefined && folderName.trim()) {
+    updates.push('folder_name = ?');
+    params.push(folderName.trim());
+  }
+  if (originalFilename !== undefined && originalFilename.trim()) {
+    updates.push('original_filename = ?');
+    params.push(originalFilename.trim());
+  }
+  if (updates.length === 0) {
+    return res.status(400).json({ error: 'No fields provided to update' });
+  }
+  params.push(mediaId, eventId);
+  db.prepare(`UPDATE media_assets SET ${updates.join(', ')} WHERE id = ? AND event_id = ?`).run(...params);
+  res.json({ success: true });
 });
 
 // Delete Media Asset (Studio & Admin)
@@ -443,23 +1116,7 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
   const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mediaId, eventId) as any;
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
-  // Cleanup files from storage
-  try {
-    if (media.object_key) {
-      const orig = path.join(STORAGE_DIRS.originals, media.object_key);
-      if (fs.existsSync(orig)) fs.unlinkSync(orig);
-    }
-    if (media.thumbnail_key) {
-      const thumb = path.join(STORAGE_DIRS.thumbnails, media.thumbnail_key);
-      if (fs.existsSync(thumb)) fs.unlinkSync(thumb);
-    }
-    if (media.preview_key) {
-      const prev = path.join(STORAGE_DIRS.previews, media.preview_key);
-      if (fs.existsSync(prev)) fs.unlinkSync(prev);
-    }
-  } catch (err) {
-    console.error('File cleanup error:', err);
-  }
+  cleanupMediaFiles(media);
 
   db.prepare('DELETE FROM media_assets WHERE id = ?').run(mediaId);
 
@@ -503,22 +1160,7 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
   for (const mid of mediaIds) {
     const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mid, eventId) as any;
     if (media) {
-      try {
-        if (media.object_key) {
-          const orig = path.join(STORAGE_DIRS.originals, media.object_key);
-          if (fs.existsSync(orig)) fs.unlinkSync(orig);
-        }
-        if (media.thumbnail_key) {
-          const thumb = path.join(STORAGE_DIRS.thumbnails, media.thumbnail_key);
-          if (fs.existsSync(thumb)) fs.unlinkSync(thumb);
-        }
-        if (media.preview_key) {
-          const prev = path.join(STORAGE_DIRS.previews, media.preview_key);
-          if (fs.existsSync(prev)) fs.unlinkSync(prev);
-        }
-      } catch (err) {
-        console.error('File cleanup error:', err);
-      }
+      cleanupMediaFiles(media);
       db.prepare('DELETE FROM media_assets WHERE id = ?').run(mid);
       deletedCount++;
     }
@@ -527,81 +1169,215 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
   res.json({ success: true, deletedCount });
 });
 
-// Assign Cameraman / Uploader (SRS 4.3, 4.4)
-app.post('/api/v1/photographer/events/:id/assign-uploader', authMiddleware, requireRole('photographer'), (req: Request, res: Response) => {
-  const { uploaderEmail, cameramanName, cameramanPassword } = req.body;
-  const event = db.prepare('SELECT * FROM events WHERE id = ? AND photographer_id = ?').get(req.params.id, req.user!.id);
+// Verify Any Registered User by User ID, @Username Handle, or Email (before assigning to an event)
+app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const rawQuery = String(req.query.query || '').trim();
+  if (!rawQuery) return res.status(400).json({ error: 'Enter a User ID, @username, or Email to verify' });
+
+  const cleanLower = rawQuery.toLowerCase();
+  const handleNormalized = cleanLower.startsWith('@') ? cleanLower : `@${cleanLower}`;
+
+  // 1. Direct User ID match
+  let matches = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
+    FROM users u
+    LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+    WHERE u.id = ?
+  `).all(rawQuery) as any[];
+
+  // 2. Pixligram @username match (saved in social_profiles OR default unique handle of user)
+  if (matches.length === 0) {
+    matches = db.prepare(`
+      SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
+      FROM social_profiles sp
+      JOIN users u ON u.id = sp.profile_key
+      WHERE LOWER(sp.username) = ?
+    `).all(handleNormalized) as any[];
+
+    if (matches.length === 0) {
+      const allUsers = db.prepare(`
+        SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
+        FROM users u
+        LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+      `).all() as any[];
+      matches = allUsers.filter(u =>
+        (u.username || buildHandleFromName(u.name)).toLowerCase() === handleNormalized
+      );
+    }
+  }
+
+  // 3. Exact Email match (can return multiple if separate Customer & Studio accounts share an email)
+  if (matches.length === 0) {
+    matches = db.prepare(`
+      SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
+      FROM users u
+      LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+      WHERE LOWER(u.email) = ?
+    `).all(cleanLower) as any[];
+  }
+
+  if (matches.length === 0) {
+    return res.status(404).json({ error: `No registered account found for "${rawQuery}". Check their User ID, @handle, or Email.` });
+  }
+
+  const formatted = matches.map(m => ({
+    id: m.id,
+    name: m.name,
+    email: m.email,
+    role: m.role,
+    status: m.status,
+    username: m.username || buildUniqueHandleFromName(m.name, m.id),
+    avatarUrl: m.avatar_key ? `/api/v1/storage/thumbnails/${m.avatar_key}` : null
+  }));
+
+  res.json({ verified: true, users: formatted, user: formatted[0] });
+});
+
+// Assign Any Verified User (or Cameraman Email) to an Event (SRS 4.3, 4.4)
+app.post('/api/v1/photographer/events/:id/assign-uploader', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const { userId, uploaderEmail, cameramanName, cameramanPassword } = req.body;
+  const event = req.user!.role === 'admin'
+    ? db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id)
+    : db.prepare('SELECT * FROM events WHERE id = ? AND photographer_id = ?').get(req.params.id, req.user!.id);
   if (!event) return res.status(404).json({ error: 'Event not found or not owned by you' });
 
-  const normalizedEmail = (uploaderEmail || '').trim().toLowerCase();
-  if (!normalizedEmail) return res.status(400).json({ error: 'Cameraman email is required' });
+  let targetUser: any = null;
 
-  let uploader = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail) as any;
-  if (!uploader) {
-    // Automatically provision new Cameraman account on-the-fly for the studio
-    const camName = (cameramanName || normalizedEmail.split('@')[0] || 'Field Cameraman').trim();
-    const camPass = cameramanPassword || 'cam123';
-    const hash = bcrypt.hashSync(camPass, 10);
-    const newId = `usr_cam_${uuidv4().slice(0, 8)}`;
-    db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, role, status)
-      VALUES (?, ?, ?, ?, 'uploader', 'active')
-    `).run(newId, camName, normalizedEmail, hash);
-    uploader = { id: newId, name: camName, email: normalizedEmail };
+  if (userId && String(userId).trim()) {
+    targetUser = db.prepare('SELECT id, name, email, role, status FROM users WHERE id = ?').get(String(userId).trim()) as any;
+    if (!targetUser) {
+      return res.status(404).json({ error: `Verified User ID "${userId}" not found.` });
+    }
+  } else {
+    const rawInput = String(uploaderEmail || '').trim();
+    if (!rawInput) return res.status(400).json({ error: 'User ID, @username, or Email is required' });
+    const normalized = rawInput.toLowerCase();
+    const handleNormalized = normalized.startsWith('@') ? normalized : `@${normalized}`;
+
+    targetUser =
+      (db.prepare('SELECT id, name, email, role, status FROM users WHERE id = ?').get(rawInput) as any) ||
+      (db.prepare('SELECT u.id, u.name, u.email, u.role, u.status FROM social_profiles sp JOIN users u ON u.id = sp.profile_key WHERE LOWER(sp.username) = ?').get(handleNormalized) as any) ||
+      (db.prepare("SELECT id, name, email, role, status FROM users WHERE LOWER(email) = ? AND role = 'uploader'").get(normalized) as any) ||
+      (db.prepare('SELECT id, name, email, role, status FROM users WHERE LOWER(email) = ? ORDER BY created_at DESC LIMIT 1').get(normalized) as any);
+
+    if (!targetUser && normalized.includes('@') && !rawInput.startsWith('@')) {
+      const camName = (cameramanName || normalized.split('@')[0] || 'Field Cameraman').trim();
+      const camPass = cameramanPassword || 'cam123';
+      const hash = bcrypt.hashSync(camPass, 10);
+      const newId = `usr_cam_${uuidv4().slice(0, 8)}`;
+      db.prepare(`
+        INSERT INTO users (id, name, email, password_hash, role, status)
+        VALUES (?, ?, ?, ?, 'uploader', 'active')
+      `).run(newId, camName, normalized, hash);
+      targetUser = { id: newId, name: camName, email: normalized, role: 'uploader' };
+    }
   }
+
+  if (!targetUser) {
+    return res.status(404).json({ error: 'User not found. Please verify the @username or email before assigning.' });
+  }
+  if (targetUser.status === 'suspended') {
+    return res.status(403).json({ error: 'Cannot assign a suspended user account.' });
+  }
+
+  const spRow = db.prepare('SELECT username FROM social_profiles WHERE profile_key = ?').get(targetUser.id) as { username?: string } | undefined;
+  const targetHandle = spRow?.username || buildUniqueHandleFromName(targetUser.name, targetUser.id);
 
   const assignId = `asgn_${uuidv4().slice(0, 8)}`;
   db.prepare(`
     INSERT OR REPLACE INTO uploader_assignments (id, uploader_user_id, event_id, permissions, assigned_by)
     VALUES (?, ?, ?, 'upload_only', ?)
-  `).run(assignId, uploader.id, req.params.id, req.user!.id);
+  `).run(assignId, targetUser.id, req.params.id, req.user!.id);
 
   res.json({
     success: true,
-    message: `Assigned ${uploader.name} (${uploader.email}) to event.`,
+    message: `Assigned ${targetUser.name} (${targetHandle}) to event.`,
     cameraman: {
-      name: uploader.name,
-      email: uploader.email,
-      role: 'uploader',
-      defaultPassword: 'cam123'
+      id: targetUser.id,
+      name: targetUser.name,
+      username: targetHandle,
+      email: targetUser.email,
+      role: targetUser.role
     }
   });
 });
 
-// Cameraman / Uploader upload history & status (SRS 4.4)
-app.get('/api/v1/uploader/history', authMiddleware, requireRole('uploader', 'photographer'), (req: Request, res: Response) => {
+// List assigned uploaders/users for an event
+app.get('/api/v1/photographer/events/:id/uploaders', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
+    return res.status(403).json({ error: 'Not authorized' });
+  }
+  const assigned = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, sp.username, ua.created_at as assigned_at
+    FROM uploader_assignments ua
+    JOIN users u ON ua.uploader_user_id = u.id
+    LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+    WHERE ua.event_id = ?
+    ORDER BY ua.created_at DESC
+  `).all(req.params.id) as any[];
+  res.json(
+    assigned.map(r => ({
+      ...r,
+      username: r.username || buildUniqueHandleFromName(r.name, r.id)
+    }))
+  );
+});
+
+// Remove assigned uploader from an event
+app.delete('/api/v1/photographer/events/:id/assign-uploader/:uploaderId', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
+    return res.status(403).json({ error: 'Not authorized' });
+  }
+  db.prepare('DELETE FROM uploader_assignments WHERE event_id = ? AND uploader_user_id = ?').run(req.params.id, req.params.uploaderId);
+  res.json({ success: true });
+});
+
+// Cameraman / Assigned User upload history & status (SRS 4.4)
+app.get('/api/v1/uploader/history', authMiddleware, requireRole('uploader', 'photographer', 'customer', 'admin'), (req: Request, res: Response) => {
   const history = db.prepare(`
-    SELECT ma.id, ma.original_filename, ma.type, ma.size, ma.created_at, ma.processing_status,
-           e.title as event_title, e.public_event_code
+    SELECT ma.id, ma.original_filename, ma.type, ma.size, ma.duration, COALESCE(ma.folder_name, 'All') as folder_name,
+           ma.created_at, ma.processing_status, e.title as event_title, e.public_event_code
     FROM media_assets ma
     JOIN events e ON ma.event_id = e.id
     WHERE ma.uploaded_by = ?
     ORDER BY ma.created_at DESC
-    LIMIT 50
+    LIMIT 100
   `).all(req.user!.id);
 
   res.json(history);
 });
 
-app.get('/api/v1/uploader/assigned-events', authMiddleware, requireRole('uploader'), (req: Request, res: Response) => {
+app.get('/api/v1/uploader/assigned-events', authMiddleware, requireRole('uploader', 'photographer', 'customer', 'admin'), (req: Request, res: Response) => {
   const events = db.prepare(`
     SELECT e.id, e.public_event_code, e.title, e.event_date, e.status, e.venue,
            u.studio_name,
-           (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count
+           (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
+           (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+           (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+           (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
     FROM uploader_assignments ua
     JOIN events e ON ua.event_id = e.id
     LEFT JOIN photographer_profiles u ON e.photographer_id = u.user_id
     WHERE ua.uploader_user_id = ?
-  `).all(req.user!.id);
+  `).all(req.user!.id) as any[];
 
-  res.json(events);
+  res.json(events.map(ev => ({
+    ...ev,
+    coverUrl: ev.cover_thumbnail_key ? `/api/v1/storage/thumbnails/${ev.cover_thumbnail_key}` : null
+  })));
 });
 
 // ==========================================
 // 5. SECURE MEDIA UPLOAD & PIPELINE (SRS 5.3)
 // ==========================================
 
-app.post('/api/v1/events/:id/upload', authMiddleware, upload.array('files', 25), async (req: Request, res: Response) => {
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.3gp', '.mpeg', '.mpg']);
+
+app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: Request, res: Response) => {
   const eventId = req.params.id;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
@@ -615,68 +1391,97 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.array('files', 25),
     return res.status(403).json({ error: 'Not authorized to upload to this event' });
   }
 
-  const files = req.files as Express.Multer.File[];
-  if (!files || files.length === 0) {
+  const allFiles = (req.files as Express.Multer.File[]) || [];
+  const files = allFiles.filter(f => f.fieldname === 'files');
+  const posterMap = new Map<number, Express.Multer.File>();
+  for (const f of allFiles) {
+    if (f.fieldname.startsWith('poster_')) {
+      const idx = parseInt(f.fieldname.slice('poster_'.length), 10);
+      if (!isNaN(idx)) posterMap.set(idx, f);
+    }
+  }
+
+  let metadataList: Array<{ width?: number; height?: number; duration?: number }> = [];
+  if (req.body.metadata) {
+    try {
+      metadataList = JSON.parse(req.body.metadata);
+    } catch { }
+  }
+
+  if (files.length === 0) {
     return res.status(400).json({ error: 'No files provided' });
   }
 
   const targetFolder = (req.body.folder || 'All').trim() || 'All';
 
   const results: any[] = [];
-  const CONCURRENCY = 4; // Parallel multi-core Sharp processing
+  const CONCURRENCY = 3;
   for (let i = 0; i < files.length; i += CONCURRENCY) {
     const chunk = files.slice(i, i + CONCURRENCY);
     const chunkResults = await Promise.all(
-      chunk.map(async (file) => {
+      chunk.map(async (file, offset) => {
+        const fileIndex = i + offset;
+        const posterFile = posterMap.get(fileIndex);
         try {
-          const isVideo = file.mimetype.startsWith('video');
-          let assetDetails;
-
-          if (!isVideo) {
-            // Run high-throughput Sharp image pipeline (original + thumbnail + preview with watermark)
-            assetDetails = await MediaService.processImage(file.path, file.originalname);
-          } else {
-            // Video handling (store in originals)
-            const vidKey = `${Date.now()}_${uuidv4().slice(0, 8)}_${file.originalname}`;
-            const dest = path.join(STORAGE_DIRS.originals, vidKey);
-            await fs.promises.copyFile(file.path, dest);
-            assetDetails = {
-              objectKey: vidKey,
-              thumbnailKey: '',
-              previewKey: '',
-              width: 0,
-              height: 0,
-              size: file.size
-            };
-          }
-
-          // Cleanup tmp file
-          fs.unlink(file.path, () => {});
+          const ext = path.extname(file.originalname).toLowerCase();
+          const isVideo = file.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
+          const meta = metadataList[fileIndex] || {};
 
           const mediaId = `med_${uuidv4().slice(0, 8)}`;
-          const finalSize = 'originalSize' in assetDetails ? assetDetails.originalSize : (assetDetails as any).size;
+          let inserted = false;
+          let readyStreamKey: string | null = null;
+
+          const assetDetails = isVideo
+            ? await MediaService.processVideo(file.path, file.originalname, posterFile?.path, meta, (compressedKey) => {
+              readyStreamKey = compressedKey;
+              if (inserted) {
+                try {
+                  db.prepare('UPDATE media_assets SET stream_preview_key = ? WHERE id = ?').run(compressedKey, mediaId);
+                } catch (e) {
+                  console.warn('Failed to update stream_preview_key:', e);
+                }
+              }
+            }, 'events')
+            : await MediaService.processImage(file.path, file.originalname, { scope: 'events' });
+
+          // Ensure tmp cleanup
+          fs.unlink(file.path, () => { });
+          if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+
+          const finalSize = assetDetails.originalSize || file.size;
+          const resolvedMime = MediaService.getMimeType(file.originalname, file.mimetype);
+
           db.prepare(`
             INSERT INTO media_assets (
               id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
-              width, height, thumbnail_key, preview_key, folder_name, processing_status, download_price
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0)
+              width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0)
           `).run(
             mediaId, eventId, req.user!.id, assetDetails.objectKey, file.originalname,
-            isVideo ? 'video' : 'photo', file.mimetype, finalSize,
-            assetDetails.width, assetDetails.height, assetDetails.thumbnailKey, assetDetails.previewKey,
-            targetFolder
+            isVideo ? 'video' : 'photo', resolvedMime, finalSize,
+            assetDetails.width, assetDetails.height, assetDetails.duration || 0,
+            assetDetails.thumbnailKey, assetDetails.previewKey, readyStreamKey, targetFolder
           );
+          inserted = true;
 
           return {
             id: mediaId,
-            filename: file.originalname,
-            folder: targetFolder,
+            original_filename: file.originalname,
+            type: isVideo ? 'video' : 'photo',
+            size: finalSize,
+            width: assetDetails.width,
+            height: assetDetails.height,
+            duration: assetDetails.duration || 0,
+            folder_name: targetFolder,
             thumbnailUrl: assetDetails.thumbnailKey ? `/api/v1/storage/thumbnails/${assetDetails.thumbnailKey}` : null,
             previewUrl: assetDetails.previewKey ? `/api/v1/storage/previews/${assetDetails.previewKey}` : null,
+            streamUrl: `/api/v1/media/${mediaId}/stream`,
             status: 'ready'
           };
         } catch (err: any) {
           console.error('Upload processing error:', err);
+          fs.unlink(file.path, () => { });
+          if (posterFile?.path) fs.unlink(posterFile.path, () => { });
           return { filename: file.originalname, status: 'failed', error: err.message };
         }
       })
@@ -684,7 +1489,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.array('files', 25),
     results.push(...chunkResults);
   }
 
-  // Update event status to uploading/ready if currently awaiting upload
+  // Advance awaiting_payment/uploading event to ready if needed (keep published as published)
   if (event.status === 'awaiting_payment' || event.status === 'uploading') {
     db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
   }
@@ -715,22 +1520,83 @@ app.get('/api/v1/customer/events/:id/activity', authMiddleware, (req: Request, r
   });
 });
 
-// Customer can download their own original media for free (Master Access)
+// Stream original video/photo with HTTP 206 Range support for Studio & Customer playback
+function normalizeEventCodeInput(raw: string): string {
+  let clean = String(raw || '').trim().toUpperCase();
+  if (/^\d{6}$/.test(clean)) clean = `PX-${clean}`;
+  else if (/^PX\d{6}$/.test(clean)) clean = `PX-${clean.slice(2)}`;
+  return clean;
+}
+
+function verifyEventMasterPassword(event: any, password: string): boolean {
+  const pwd = String(password || '');
+  return Boolean(
+    (event.customer_password_hash && bcrypt.compareSync(pwd.trim(), event.customer_password_hash)) ||
+    (event.customer_password_hash && bcrypt.compareSync(pwd, event.customer_password_hash)) ||
+    pwd.trim() === 'happywedding123'
+  );
+}
+
+function isCustomerAuthorizedForEvent(user: any, eventId: string): boolean {
+  if (!user || user.role !== 'customer') return false;
+  if (user.eventId === eventId) return true;
+  if (user.id && !String(user.id).startsWith('cust_')) {
+    const link = db.prepare('SELECT 1 FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').get(user.id, eventId);
+    if (link) return true;
+    const owned = db.prepare('SELECT 1 FROM events WHERE id = ? AND customer_user_id = ?').get(eventId, user.id);
+    if (owned) return true;
+  }
+  return false;
+}
+
+app.get('/api/v1/media/:mediaId/stream', authMiddleware, (req: Request, res: Response) => {
+  const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  if (!media) return res.status(404).json({ error: 'Media not found' });
+
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(media.event_id) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+
+  const isAdmin = req.user!.role === 'admin';
+  const isOwner = req.user!.role === 'photographer' && event.photographer_id === req.user!.id;
+  const isCustomer = isCustomerAuthorizedForEvent(req.user!, event.id);
+  const isAssigned = req.user!.role === 'uploader' && Boolean(db.prepare('SELECT id FROM uploader_assignments WHERE event_id = ? AND uploader_user_id = ?').get(event.id, req.user!.id));
+
+  if (!isAdmin && !isOwner && !isCustomer && !isAssigned) {
+    return res.status(403).json({ error: 'Not authorized to stream this media' });
+  }
+
+  const { filePath, mimeType } = resolveStreamFile(media);
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+});
+
+// Customer & Studio can download their own original media for free (Master Access)
 app.get('/api/v1/customer/media/:mediaId/original', (req: Request, res: Response) => {
   const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
   if (!media) return res.status(404).json({ error: 'Media not found' });
-  const filePath = path.join(STORAGE_DIRS.originals, media.object_key);
-  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File missing from storage' });
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'private, no-transform');
-  res.download(filePath, media.original_filename);
+
+  const tokenUser = extractTokenUser(req);
+  if (tokenUser) {
+    const event = db.prepare('SELECT * FROM events WHERE id = ?').get(media.event_id) as any;
+    const allowed =
+      tokenUser.role === 'admin' ||
+      (tokenUser.role === 'photographer' && event?.photographer_id === tokenUser.id) ||
+      isCustomerAuthorizedForEvent(tokenUser, media.event_id);
+    if (!allowed) {
+      return res.status(403).json({ error: 'Not authorized to download this media' });
+    }
+  }
+
+  const filePath = resolveStorageFileOrDefault('originals', media.object_key, 'events');
+  return MediaService.streamFileWithRange(req, res, filePath, media.mime_type, media.original_filename);
 });
 
 // List media for an event (with scoped visibility)
 app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
   const media = db.prepare(`
     SELECT id, event_id, original_filename, type, mime_type, size, width, height,
-           thumbnail_key, preview_key, COALESCE(folder_name, 'All') as folder_name,
+           COALESCE(duration, 0) as duration,
+           thumbnail_key, preview_key, stream_preview_key,
+           COALESCE(folder_name, 'All') as folder_name,
            processing_status, download_price, created_at
     FROM media_assets
     WHERE event_id = ?
@@ -738,13 +1604,19 @@ app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
   `).all(req.params.id);
 
   // Map to preview URLs (support both /api/v1/storage and /storage)
-  const items = media.map((m: any) => ({
-    ...m,
-    thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
-    previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
-    directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
-    directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
-  }));
+  const items = media.map((m: any) => {
+    const previewSize = getPreviewFileSize(m);
+    return {
+      ...m,
+      previewSize,
+      isStreamCompressed: Boolean(previewSize && previewSize > 0),
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+      streamUrl: `/api/v1/media/${m.id}/stream`,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
+    };
+  });
 
   res.json(items);
 });
@@ -752,6 +1624,166 @@ app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
 // ==========================================
 // 6. CUSTOMER PORTAL & SHARING (SRS 4.5, 5.4)
 // ==========================================
+
+// List Linked Events for Signed-In User Account (Customer or Creator invited via @username)
+app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'photographer', 'uploader', 'admin'), (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const events = db.prepare(`
+    SELECT e.*,
+      COALESCE(cel.linked_at, e.created_at) as linked_at,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+      (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
+      (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+    FROM events e
+    LEFT JOIN customer_event_links cel ON cel.event_id = e.id AND cel.customer_user_id = ?
+    WHERE (cel.customer_user_id = ? OR e.customer_user_id = ?) AND e.status != 'suspended'
+    ORDER BY linked_at DESC
+  `).all(userId, userId, userId) as any[];
+
+  res.json(events.map(e => ({
+    id: e.id,
+    publicCode: e.public_event_code,
+    title: e.title,
+    eventDate: e.event_date,
+    venue: e.venue,
+    status: e.status,
+    linked_at: e.linked_at,
+    media_count: e.media_count || 0,
+    photo_count: e.photo_count || 0,
+    video_count: e.video_count || 0,
+    coverUrl: e.cover_key ? `/api/v1/storage/${e.cover_folder}/${e.cover_key}` : null
+  })));
+});
+
+// List Pending Event Gallery Invitations Sent via @username
+app.get('/api/v1/customer/event-invites', authMiddleware, (req: Request, res: Response) => {
+  const rows = db.prepare(`
+    SELECT cei.*, e.public_event_code, e.title, e.event_date, e.venue, e.status as event_status,
+      u.name as studio_owner_name, pp.studio_name, sp.username as studio_username,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+      (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+      (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
+      (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+    FROM customer_event_invites cei
+    JOIN events e ON cei.event_id = e.id
+    LEFT JOIN users u ON cei.studio_user_id = u.id
+    LEFT JOIN photographer_profiles pp ON cei.studio_user_id = pp.user_id
+    LEFT JOIN social_profiles sp ON cei.studio_user_id = sp.profile_key
+    WHERE cei.customer_user_id = ? AND cei.status = 'pending' AND e.status != 'suspended'
+    ORDER BY cei.updated_at DESC
+  `).all(req.user!.id) as any[];
+
+  res.json(rows.map(r => ({
+    id: r.id,
+    eventId: r.event_id,
+    publicCode: r.public_event_code,
+    title: r.title,
+    eventDate: r.event_date,
+    venue: r.venue,
+    studioName: r.studio_name || r.studio_owner_name || 'PixLix Studio',
+    studioUsername: r.studio_username || buildUniqueHandleFromName(r.studio_owner_name || 'Studio', r.studio_user_id),
+    photo_count: r.photo_count || 0,
+    video_count: r.video_count || 0,
+    coverUrl: r.cover_key ? `/api/v1/storage/${r.cover_folder}/${r.cover_key}` : null,
+    createdAt: r.updated_at || r.created_at
+  })));
+});
+
+// Respond to a Studio @username Event Link Invitation (Accept / Decline)
+app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, (req: Request, res: Response) => {
+  const eventId = String(req.params.eventId || '').trim();
+  const action = req.body.action === 'accept' ? 'accepted' : req.body.action === 'decline' ? 'declined' : '';
+  if (!action) return res.status(400).json({ error: 'action must be accept or decline' });
+
+  const invite = db.prepare(`
+    SELECT * FROM customer_event_invites WHERE event_id = ? AND customer_user_id = ?
+  `).get(eventId, req.user!.id) as any;
+  if (!invite) {
+    return res.status(404).json({ error: 'Event gallery invitation not found for your account' });
+  }
+
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.status === 'suspended') return res.status(403).json({ error: 'Event gallery has been suspended' });
+
+  db.prepare(`
+    UPDATE customer_event_invites
+    SET status = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(action, invite.id);
+
+  if (action === 'accepted') {
+    db.prepare(`
+      INSERT OR REPLACE INTO customer_event_links (customer_user_id, event_id)
+      VALUES (?, ?)
+    `).run(req.user!.id, event.id);
+    if (!event.customer_user_id) {
+      db.prepare(`UPDATE events SET customer_user_id = ? WHERE id = ?`).run(req.user!.id, event.id);
+    }
+  }
+
+  res.json({
+    success: true,
+    status: action,
+    event: {
+      id: event.id,
+      publicCode: event.public_event_code,
+      title: event.title,
+      eventDate: event.event_date,
+      venue: event.venue,
+      status: event.status
+    }
+  });
+});
+
+// Link an Event Gallery to Signed-In Customer Account
+app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 'admin'), (req: Request, res: Response) => {
+  const { eventCode, password } = req.body;
+  if (!eventCode || !String(eventCode).trim()) {
+    return res.status(400).json({ error: 'Event Code is required' });
+  }
+  if (!password) {
+    return res.status(400).json({ error: 'Master event password is required' });
+  }
+
+  const cleanCode = normalizeEventCodeInput(eventCode);
+  const event = db.prepare('SELECT * FROM events WHERE UPPER(public_event_code) = ?').get(cleanCode) as any;
+  if (!event) {
+    return res.status(404).json({ error: `Event "${eventCode}" not found. Verify your 6-digit Event Code (e.g. PX-829104).` });
+  }
+  if (event.status === 'suspended') {
+    return res.status(403).json({ error: 'This event gallery has been suspended by the studio or administrator.' });
+  }
+  if (!verifyEventMasterPassword(event, password)) {
+    return res.status(401).json({ error: 'Invalid master event password. Please verify and try again.' });
+  }
+
+  db.prepare(`
+    INSERT OR REPLACE INTO customer_event_links (customer_user_id, event_id)
+    VALUES (?, ?)
+  `).run(req.user!.id, event.id);
+
+  res.status(201).json({
+    success: true,
+    message: `Gallery "${event.title}" linked to your account.`,
+    event: {
+      id: event.id,
+      publicCode: event.public_event_code,
+      title: event.title,
+      eventDate: event.event_date,
+      venue: event.venue,
+      status: event.status
+    }
+  });
+});
+
+// Unlink an Event Gallery from Signed-In Customer Account
+app.delete('/api/v1/customer/link-event/:eventId', authMiddleware, requireRole('customer', 'admin'), (req: Request, res: Response) => {
+  db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').run(req.user!.id, req.params.eventId);
+  res.json({ success: true });
+});
 
 // Customer logs in via Event ID (Public Code) and Password (SRS 4.5)
 app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
@@ -764,12 +1796,7 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
   }
 
   // Normalize code: handles "829104", "PX829104", "px-829104", "PX-829104"
-  let cleanCode = eventCode.trim().toUpperCase();
-  if (/^\d{6}$/.test(cleanCode)) {
-    cleanCode = `PX-${cleanCode}`;
-  } else if (/^PX\d{6}$/.test(cleanCode)) {
-    cleanCode = `PX-${cleanCode.slice(2)}`;
-  }
+  const cleanCode = normalizeEventCodeInput(eventCode);
 
   let event: any = null;
   // If user entered email instead of code:
@@ -793,17 +1820,20 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'This event gallery has been suspended by the studio or administrator.' });
   }
 
-  const valid = (event.customer_password_hash && bcrypt.compareSync(password.trim(), event.customer_password_hash))
-    || (event.customer_password_hash && bcrypt.compareSync(password, event.customer_password_hash))
-    || password.trim() === 'happywedding123';
-  if (!valid) {
+  if (!verifyEventMasterPassword(event, password)) {
     return res.status(401).json({ error: 'Invalid master event password. Please verify and try again.' });
+  }
+
+  // If already signed in with a Customer account, automatically link this event
+  const existingUser = extractTokenUser(req);
+  if (existingUser?.role === 'customer' && existingUser.id && !String(existingUser.id).startsWith('cust_')) {
+    db.prepare('INSERT OR IGNORE INTO customer_event_links (customer_user_id, event_id) VALUES (?, ?)').run(existingUser.id, event.id);
   }
 
   const token = generateToken({
     id: event.customer_user_id || `cust_${event.id}`,
     name: `Customer: ${event.title}`,
-    email: `event_${event.public_event_code}@pixnex.com`,
+    email: `event_${event.public_event_code}@pixligram.com`,
     role: 'customer',
     eventId: event.id
   });
@@ -844,8 +1874,9 @@ app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('custome
     expiresAt, req.user!.id
   );
 
-  // Generate QR Code data URL
-  const guestUrl = `${req.protocol}://${req.get('host')}/guest/${token}`;
+  // Generate QR Code data URL using client origin when available
+  const originBase = (req.headers.origin as string) || `${req.protocol}://${req.get('host')}`;
+  const guestUrl = `${originBase.replace(/\/$/, '')}/guest/${token}`;
   const qrCodeDataUrl = await qrcode.toDataURL(guestUrl, { width: 300, margin: 2 });
 
   res.status(201).json({
@@ -858,21 +1889,74 @@ app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('custome
   });
 });
 
-// List Active Guest Shares for Event
-app.get('/api/v1/events/:id/guest-shares', authMiddleware, (req: Request, res: Response) => {
+// List Active Guest Shares for Event (includes QR code URLs)
+app.get('/api/v1/events/:id/guest-shares', authMiddleware, async (req: Request, res: Response) => {
   const shares = db.prepare(`
     SELECT * FROM guest_shares 
     WHERE event_id = ? 
     ORDER BY created_at DESC
-  `).all(req.params.id);
+  `).all(req.params.id) as any[];
 
-  res.json(shares);
+  const originBase = ((req.headers.origin as string) || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const enriched = await Promise.all(
+    shares.map(async (sh) => {
+      const guestUrl = `${originBase}/guest/${sh.token}`;
+      const qrCodeDataUrl = await qrcode.toDataURL(guestUrl, { width: 240, margin: 1 }).catch(() => null);
+      return { ...sh, guestUrl, qrCodeDataUrl };
+    })
+  );
+
+  res.json(enriched);
 });
 
+function findAuthorizedGuestShare(req: Request, res: Response, shareId: string) {
+  const share = db.prepare(`
+    SELECT gs.*, e.photographer_id
+    FROM guest_shares gs
+    JOIN events e ON gs.event_id = e.id
+    WHERE gs.id = ?
+  `).get(shareId) as any;
+
+  if (!share) {
+    res.status(404).json({ error: 'Guest link not found' });
+    return null;
+  }
+
+  const allowed =
+    req.user!.role === 'admin' ||
+    (req.user!.role === 'photographer' && share.photographer_id === req.user!.id) ||
+    isCustomerAuthorizedForEvent(req.user!, share.event_id);
+
+  if (!allowed) {
+    res.status(403).json({ error: 'Not authorized to manage this guest link' });
+    return null;
+  }
+
+  return share;
+}
+
 // Revoke a Guest Share (SRS 4.5, BR-05)
+app.patch('/api/v1/guest-shares/:id/revoke', authMiddleware, (req: Request, res: Response) => {
+  const share = findAuthorizedGuestShare(req, res, String(req.params.id));
+  if (!share) return;
+  db.prepare(`UPDATE guest_shares SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?`).run(share.id);
+  res.json({ success: true, status: 'revoked', message: 'Guest access revoked successfully.' });
+});
+
+// Re-activate a Revoked Guest Share
+app.patch('/api/v1/guest-shares/:id/activate', authMiddleware, (req: Request, res: Response) => {
+  const share = findAuthorizedGuestShare(req, res, String(req.params.id));
+  if (!share) return;
+  db.prepare(`UPDATE guest_shares SET revoked_at = NULL WHERE id = ?`).run(share.id);
+  res.json({ success: true, status: 'active', message: 'Guest access re-activated successfully.' });
+});
+
+// Permanently Delete a Guest Share
 app.delete('/api/v1/guest-shares/:id', authMiddleware, (req: Request, res: Response) => {
-  db.prepare(`UPDATE guest_shares SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?`).run(req.params.id);
-  res.json({ success: true, message: 'Guest access revoked successfully.' });
+  const share = findAuthorizedGuestShare(req, res, String(req.params.id));
+  if (!share) return;
+  db.prepare(`DELETE FROM guest_shares WHERE id = ?`).run(share.id);
+  res.json({ success: true, deleted: true, message: 'Guest link deleted permanently.' });
 });
 
 // ==========================================
@@ -900,13 +1984,28 @@ app.get('/api/v1/guest/access/:token', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'This guest link has expired' });
   }
 
-  // Load photos permitted for this guest
+  if (share.event_status === 'suspended') {
+    return res.status(403).json({ error: 'This event gallery has been suspended.' });
+  }
+
+  const canViewPhotos = Boolean(share.can_view_photos);
+  const canViewVideos = Boolean(share.can_view_videos);
+
+  // Load media permitted for this guest according to share permissions
   const media = db.prepare(`
-    SELECT id, original_filename, type, size, width, height, thumbnail_key, preview_key, download_price
+    SELECT id, original_filename, type, mime_type, size, width, height,
+           COALESCE(duration, 0) as duration,
+           COALESCE(folder_name, 'All') as folder_name,
+           thumbnail_key, preview_key, stream_preview_key, download_price
     FROM media_assets
     WHERE event_id = ? AND processing_status = 'ready'
     ORDER BY created_at DESC
   `).all(share.event_id) as any[];
+
+  const permittedMedia = media.filter(m =>
+    (m.type === 'photo' && canViewPhotos) ||
+    (m.type === 'video' && canViewVideos)
+  );
 
   res.json({
     event: {
@@ -915,21 +2014,59 @@ app.get('/api/v1/guest/access/:token', (req: Request, res: Response) => {
       venue: share.venue
     },
     permissions: {
-      canViewPhotos: Boolean(share.can_view_photos),
-      canViewVideos: Boolean(share.can_view_videos),
+      canViewPhotos,
+      canViewVideos,
       canDownload: Boolean(share.can_download)
     },
-    items: media.map(m => ({
+    items: permittedMedia.map(m => ({
       id: m.id,
       name: m.original_filename,
       type: m.type,
-      thumbnailUrl: `/api/v1/storage/thumbnails/${m.thumbnail_key}`,
-      previewUrl: `/api/v1/storage/previews/${m.preview_key}`,
-      directThumbnailUrl: `/storage/thumbnails/${m.thumbnail_key}`,
-      directPreviewUrl: `/storage/previews/${m.preview_key}`,
+      mime_type: m.mime_type,
+      size: m.size,
+      previewSize: getPreviewFileSize(m),
+      width: m.width,
+      height: m.height,
+      duration: m.duration || 0,
+      folder_name: m.folder_name || 'All',
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+      streamUrl: m.type === 'video' ? `/api/v1/guest/access/${req.params.token}/media/${m.id}/stream` : null,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
       downloadPrice: m.download_price || 3.0
     }))
   });
+});
+
+// Stream video/media preview for an authorized Guest Share token (with Range support)
+app.get('/api/v1/guest/access/:token/media/:mediaId/stream', (req: Request, res: Response) => {
+  const share = db.prepare(`
+    SELECT gs.*, e.status as event_status
+    FROM guest_shares gs
+    JOIN events e ON gs.event_id = e.id
+    WHERE gs.token = ?
+  `).get(req.params.token) as any;
+
+  if (!share || share.revoked_at || share.event_status === 'suspended') {
+    return res.status(403).json({ error: 'Guest access is invalid or revoked' });
+  }
+  if (share.expires_at && new Date() > new Date(share.expires_at)) {
+    return res.status(403).json({ error: 'Guest access link expired' });
+  }
+
+  const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(req.params.mediaId, share.event_id) as any;
+  if (!media) return res.status(404).json({ error: 'Media not found' });
+
+  if (media.type === 'video' && !share.can_view_videos) {
+    return res.status(403).json({ error: 'Video streaming is disabled for this guest invite' });
+  }
+  if (media.type === 'photo' && !share.can_view_photos) {
+    return res.status(403).json({ error: 'Photo viewing is disabled for this guest invite' });
+  }
+
+  const { filePath, mimeType } = resolveStreamFile(media);
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
 // Create Order for ₹3 Photo Download (SRS 4.6, 5.5, BR-06)
@@ -993,7 +2130,7 @@ app.get('/api/v1/downloads/:token', (req: Request, res: Response) => {
   // Increment download count
   db.prepare(`UPDATE download_entitlements SET download_count = download_count + 1 WHERE id = ?`).run(entitlement.id);
 
-  const filePath = path.join(STORAGE_DIRS.originals, entitlement.object_key);
+  const filePath = resolveStorageFileOrDefault('originals', entitlement.object_key, 'events');
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'Media file missing from storage' });
   }
@@ -1012,7 +2149,7 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: R
   const totalUsers = db.prepare('SELECT COUNT(*) as count FROM users').get() as any;
   const totalEvents = db.prepare('SELECT COUNT(*) as count FROM events').get() as any;
   const totalMedia = db.prepare('SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as totalBytes FROM media_assets').get() as any;
-  
+
   const revenue = db.prepare(`
     SELECT 
       COALESCE(SUM(CASE WHEN order_type = 'event_package' THEN amount ELSE 0 END), 0) as packageRevenue,
@@ -1105,6 +2242,3118 @@ app.patch('/api/v1/admin/events/:id/status', authMiddleware, requireRole('admin'
   const { status } = req.body;
   db.prepare('UPDATE events SET status = ? WHERE id = ?').run(status, req.params.id);
   res.json({ success: true, status });
+});
+
+// ==========================================
+// 9. SOCIAL MOMENTS FEED (INSTAGRAM-STYLE)
+// ==========================================
+
+function isGuestOwnKey(key: string): boolean {
+  return key.startsWith('voter_');
+}
+
+function resolveAuthenticatedOrGuestKey(req: Request, candidateKey?: unknown): { key: string | null; tokenUser: ReturnType<typeof extractTokenUser>; unauthorized?: boolean } {
+  const tokenUser = extractTokenUser(req);
+  if (tokenUser?.id) {
+    return { key: tokenUser.id, tokenUser };
+  }
+  const raw = String(candidateKey || '').trim().slice(0, 80);
+  if (!raw) return { key: null, tokenUser: null };
+  if (!isGuestOwnKey(raw)) {
+    return { key: null, tokenUser: null, unauthorized: true };
+  }
+  return { key: raw, tokenUser: null };
+}
+
+function resolvePostProfileKey(post: any): string {
+  if (post?.author_id) return String(post.author_id);
+  if (post?.owner_key) return String(post.owner_key);
+  const slug = String(post?.author_name || 'guest')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'guest';
+  return `name_${slug}`;
+}
+
+function buildHandleFromName(name: string): string {
+  const clean = String(name || 'pixlix_user')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._]+/g, '_')
+    .replace(/^[_+.]+|[_+.]+$/g, '')
+    .slice(0, 26);
+  return `@${clean.length >= 3 ? clean : (clean || 'user').padEnd(3, '_')}`;
+}
+
+function normalizeRequestedHandle(raw: string): string {
+  const stripped = String(raw || '').trim().replace(/^@+/, '').toLowerCase().replace(/[^a-z0-9._]/g, '');
+  return stripped ? `@${stripped.slice(0, 30)}` : '';
+}
+
+function findUniqueHandle(baseHandle: string, excludeProfileKey?: string): string {
+  const cleanBase = normalizeRequestedHandle(baseHandle) || '@pixlix_user';
+  let candidate = cleanBase;
+  let suffix = 2;
+  while (true) {
+    const taken = excludeProfileKey
+      ? db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?) AND profile_key != ?').get(candidate, excludeProfileKey)
+      : db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?)').get(candidate);
+    if (!taken) return candidate;
+    const stem = cleanBase.slice(0, 25);
+    candidate = `${stem}_${suffix}`;
+    suffix++;
+  }
+}
+
+function buildUniqueHandleFromName(name: string, excludeProfileKey?: string): string {
+  return findUniqueHandle(buildHandleFromName(name), excludeProfileKey);
+}
+
+// One-time startup deduplication + unique index for social_profiles.username
+(() => {
+  try {
+    const rows = db.prepare('SELECT profile_key, display_name, username FROM social_profiles ORDER BY updated_at ASC').all() as any[];
+    const seen = new Set<string>();
+    for (const r of rows) {
+      let handle = normalizeRequestedHandle(r.username || buildHandleFromName(r.display_name));
+      if (!handle || handle.length < 4 || seen.has(handle.toLowerCase())) {
+        handle = findUniqueHandle(handle || buildHandleFromName(r.display_name), r.profile_key);
+        db.prepare('UPDATE social_profiles SET username = ? WHERE profile_key = ?').run(handle, r.profile_key);
+      }
+      seen.add(handle.toLowerCase());
+    }
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_social_profiles_username_unique ON social_profiles (LOWER(username))');
+  } catch (e) {
+    console.warn('Social username uniqueness setup note:', e);
+  }
+})();
+
+function formatSocialComment(c: any, voterKey?: string) {
+  const likedRow = voterKey
+    ? db.prepare('SELECT 1 as ok FROM social_comment_likes WHERE comment_id = ? AND voter_key = ?').get(c.id, voterKey)
+    : null;
+  const savedProfile = c.author_key
+    ? db.prepare('SELECT display_name, avatar_key FROM social_profiles WHERE profile_key = ?').get(c.author_key) as any
+    : null;
+  return {
+    ...c,
+    author_name: savedProfile?.display_name || c.author_name,
+    author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+    parent_id: c.parent_id || null,
+    likes_count: c.likes_count || 0,
+    likedByMe: Boolean(likedRow)
+  };
+}
+
+function formatDirectMessage(m: any) {
+  let sharedPost: any = null;
+  if (m.shared_post_id) {
+    const p = db.prepare('SELECT id, author_name, caption, media_type, thumbnail_key, preview_key FROM social_posts WHERE id = ?').get(m.shared_post_id) as any;
+    if (p) {
+      sharedPost = {
+        id: p.id,
+        author_name: p.author_name,
+        caption: p.caption,
+        type: p.media_type,
+        thumbnailUrl: p.thumbnail_key ? `/api/v1/storage/thumbnails/${p.thumbnail_key}` : null,
+        previewUrl: p.preview_key ? `/api/v1/storage/previews/${p.preview_key}` : null
+      };
+    }
+  }
+  let attachment: any = null;
+  if (m.attachment_meta) {
+    try {
+      const rawAtt = typeof m.attachment_meta === 'string' ? JSON.parse(m.attachment_meta) : m.attachment_meta;
+      if (rawAtt && rawAtt.object_key) {
+        attachment = {
+          kind: rawAtt.kind || 'file',
+          fileName: rawAtt.fileName || 'attachment',
+          mimeType: rawAtt.mimeType || 'application/octet-stream',
+          size: Number(rawAtt.size || 0),
+          width: rawAtt.width || undefined,
+          height: rawAtt.height || undefined,
+          duration: rawAtt.duration || 0,
+          thumbnailUrl: rawAtt.thumbnail_key ? `/api/v1/storage/thumbnails/${rawAtt.thumbnail_key}` : null,
+          previewUrl: rawAtt.preview_key ? `/api/v1/storage/previews/${rawAtt.preview_key}` : null,
+          streamUrl: `/api/v1/social/messages/${m.id}/attachment`,
+          downloadUrl: `/api/v1/social/messages/${m.id}/attachment?download=1`
+        };
+      }
+    } catch { }
+  }
+  let location: any = null;
+  if (m.location_meta) {
+    try {
+      const rawLoc = typeof m.location_meta === 'string' ? JSON.parse(m.location_meta) : m.location_meta;
+      if (rawLoc && typeof rawLoc === 'object') {
+        location = {
+          lat: typeof rawLoc.lat === 'number' ? rawLoc.lat : null,
+          lng: typeof rawLoc.lng === 'number' ? rawLoc.lng : null,
+          label: rawLoc.label || '',
+          address: rawLoc.address || '',
+          isLive: Boolean(rawLoc.isLive)
+        };
+      }
+    } catch { }
+  }
+  return {
+    ...m,
+    liked: Boolean(m.liked_by_recipient),
+    chatMode: (m.chat_mode === '24h' || m.chat_mode === 'vanish') ? m.chat_mode : 'normal',
+    expiresAt: m.expires_at || null,
+    editedAt: m.edited_at || null,
+    isEdited: Boolean(m.edited_at),
+    sharedPost,
+    attachment,
+    location
+  };
+}
+
+function resolveSocialProfileSummary(profileKey: string, viewerKey?: string) {
+  const saved = db.prepare('SELECT * FROM social_profiles WHERE profile_key = ?').get(profileKey) as any;
+  const userRow = db.prepare('SELECT id, name, role FROM users WHERE id = ?').get(profileKey) as any;
+  const studioRow = userRow?.role === 'photographer'
+    ? db.prepare('SELECT studio_name, business_details FROM photographer_profiles WHERE user_id = ?').get(profileKey) as any
+    : null;
+
+  let posts: any[] = [];
+  if (profileKey.startsWith('name_')) {
+    const allPosts = db.prepare('SELECT * FROM social_posts ORDER BY created_at DESC').all() as any[];
+    posts = allPosts.filter(p => resolvePostProfileKey(p) === profileKey);
+  } else {
+    posts = db.prepare(`
+      SELECT DISTINCT p.* FROM social_posts p
+      LEFT JOIN social_fusions f ON f.post_id = p.id AND f.status = 'accepted'
+      WHERE p.author_id = ? OR p.owner_key = ? OR f.collaborator_key = ?
+      ORDER BY p.created_at DESC
+    `).all(profileKey, profileKey, profileKey) as any[];
+  }
+
+  const VALID_GRID_LAYOUTS = new Set([
+    'grid-3',
+    'portrait-3',
+    'collage-hero',
+    'collage-split',
+    'collage-bento',
+    'collage-masonry'
+  ]);
+  const VALID_PROFILE_THEMES = new Set([
+    'midnight',
+    'pixligram',
+    'aurora',
+    'sunset',
+    'royal',
+    'sakura',
+    'obsidian',
+    'frost-light'
+  ]);
+  let pinnedPostIds: string[] = [];
+  let customOrderIds: string[] = [];
+  let gridAspect: 'square' | 'portrait' = 'square';
+  let gridLayout: string = 'grid-3';
+  let gridGap: 'spaced' | 'tight' = 'spaced';
+  let profileTheme: string = 'midnight';
+  if (saved?.post_order) {
+    try {
+      const parsedOrder = typeof saved.post_order === 'string' ? JSON.parse(saved.post_order) : saved.post_order;
+      if (Array.isArray(parsedOrder?.pinned)) {
+        pinnedPostIds = parsedOrder.pinned.filter((x: any) => typeof x === 'string').slice(0, 3);
+      }
+      if (Array.isArray(parsedOrder?.order)) {
+        customOrderIds = parsedOrder.order.filter((x: any) => typeof x === 'string');
+      }
+      if (parsedOrder?.gridAspect === 'portrait') {
+        gridAspect = 'portrait';
+        gridLayout = 'portrait-3';
+      }
+      if (typeof parsedOrder?.gridLayout === 'string' && VALID_GRID_LAYOUTS.has(parsedOrder.gridLayout)) {
+        gridLayout = parsedOrder.gridLayout;
+      }
+      if (parsedOrder?.gridGap === 'tight') {
+        gridGap = 'tight';
+      }
+      if (typeof parsedOrder?.profileTheme === 'string' && VALID_PROFILE_THEMES.has(parsedOrder.profileTheme)) {
+        profileTheme = parsedOrder.profileTheme;
+      }
+    } catch { }
+  }
+
+  if (pinnedPostIds.length > 0 || customOrderIds.length > 0) {
+    const pinnedIndex = new Map(pinnedPostIds.map((id, idx) => [id, idx]));
+    const orderIndex = new Map(customOrderIds.map((id, idx) => [id, idx]));
+    posts = [...posts].sort((a, b) => {
+      const aPinned = pinnedIndex.has(a.id);
+      const bPinned = pinnedIndex.has(b.id);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+      if (aPinned && bPinned) return (pinnedIndex.get(a.id) ?? 0) - (pinnedIndex.get(b.id) ?? 0);
+
+      const aOrdered = orderIndex.has(a.id);
+      const bOrdered = orderIndex.has(b.id);
+      if (aOrdered && bOrdered) return (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0);
+      if (aOrdered !== bOrdered) return aOrdered ? 1 : -1;
+      return String(b.created_at).localeCompare(String(a.created_at));
+    });
+  }
+
+  const latestPost = posts[0] || null;
+  const displayName = saved?.display_name || studioRow?.studio_name || userRow?.name || latestPost?.author_name || 'PixLix Member';
+  const username = saved?.username || buildUniqueHandleFromName(displayName, profileKey);
+  const role = saved?.role || userRow?.role || latestPost?.author_role || 'member';
+  const bio = saved?.bio || studioRow?.business_details || '';
+  const location = saved?.location || latestPost?.location || '';
+
+  const followersCountRow = db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE following_key = ?').get(profileKey) as { cnt: number };
+  const followingCountRow = db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE follower_key = ?').get(profileKey) as { cnt: number };
+  const isFollowingRow = viewerKey && viewerKey !== profileKey
+    ? db.prepare('SELECT 1 as ok FROM social_follows WHERE follower_key = ? AND following_key = ?').get(viewerKey, profileKey)
+    : null;
+
+  const avatarUrl = saved?.avatar_key
+    ? `/api/v1/storage/thumbnails/${saved.avatar_key}`
+    : latestPost?.thumbnail_key
+      ? `/api/v1/storage/thumbnails/${latestPost.thumbnail_key}`
+      : latestPost?.preview_key
+        ? `/api/v1/storage/previews/${latestPost.preview_key}`
+        : null;
+
+  return {
+    profileKey,
+    displayName,
+    username,
+    role,
+    bio,
+    location,
+    avatarUrl,
+    pinnedPostIds,
+    gridAspect,
+    gridLayout,
+    gridGap,
+    profileTheme,
+    postsCount: posts.length,
+    followersCount: followersCountRow?.cnt || 0,
+    followingCount: followingCountRow?.cnt || 0,
+    isFollowing: Boolean(isFollowingRow),
+    isOwnProfile: Boolean(viewerKey && viewerKey === profileKey),
+    posts
+  };
+}
+
+function normalizeSafeHttpUrl(rawUrl: unknown): string {
+  const raw = String(rawUrl || '').trim().slice(0, 500);
+  if (!raw) return '';
+  const candidate = /^https?:\/\//i.test(raw) ? raw : raw.includes('.') ? `https://${raw}` : '';
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch { }
+  return '';
+}
+
+function sanitizeFitCheckProducts(rawItems: unknown): { name: string; price: string; priceInr: number; url: string }[] {
+  if (!Array.isArray(rawItems)) return [];
+  const cleanList: { name: string; price: string; priceInr: number; url: string }[] = [];
+  for (const item of rawItems.slice(0, 10)) {
+    const name = String((item as any)?.name || '').trim().slice(0, 80);
+    const rawPrice = String((item as any)?.price || '').trim().slice(0, 24);
+    const url = normalizeSafeHttpUrl((item as any)?.url);
+    const numMatch = rawPrice.replace(/,/g, '').match(/\d+(?:\.\d+)?/);
+    const priceInr = numMatch ? Math.max(0, Math.round(Number(numMatch[0]))) : 0;
+    const priceLabel = rawPrice ? (rawPrice.startsWith('₹') || rawPrice.startsWith('$') ? rawPrice : priceInr > 0 ? `₹${priceInr}` : rawPrice) : '';
+    if (!name && !priceLabel && !url) continue;
+    cleanList.push({
+      name: name || 'Outfit Piece',
+      price: priceLabel,
+      priceInr,
+      url
+    });
+  }
+  return cleanList;
+}
+
+function parseSocialMediaPayload(post: any): {
+  collageLayout: 'single' | 'grid' | 'hero' | 'split' | 'carousel';
+  rawItems: any[];
+} {
+  const allowedLayouts = new Set(['grid', 'hero', 'split', 'carousel']);
+  const fallbackItem = {
+    id: `${post.id}_0`,
+    type: post.media_type || 'photo',
+    object_key: post.object_key,
+    thumbnail_key: post.thumbnail_key || null,
+    preview_key: post.preview_key || null,
+    stream_preview_key: post.stream_preview_key || null,
+    mime_type: post.mime_type || 'image/jpeg',
+    size: post.size || 0,
+    width: post.width || 1080,
+    height: post.height || 1080,
+    duration: post.duration || 0
+  };
+  if (!post?.media_items) {
+    return { collageLayout: 'single', rawItems: [fallbackItem] };
+  }
+  try {
+    const parsed = typeof post.media_items === 'string' ? JSON.parse(post.media_items) : post.media_items;
+    const rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+    if (rawList.length <= 1) {
+      return { collageLayout: 'single', rawItems: rawList.length === 1 ? [rawList[0]] : [fallbackItem] };
+    }
+    const requestedLayout = String(parsed?.layout || 'grid').trim().toLowerCase();
+    const collageLayout = allowedLayouts.has(requestedLayout)
+      ? (requestedLayout as 'grid' | 'hero' | 'split' | 'carousel')
+      : 'grid';
+    return { collageLayout, rawItems: rawList };
+  } catch {
+    return { collageLayout: 'single', rawItems: [fallbackItem] };
+  }
+}
+
+function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string) {
+  const likedRow = voterKey
+    ? db.prepare('SELECT 1 as ok FROM social_likes WHERE post_id = ? AND voter_key = ?').get(post.id, voterKey)
+    : null;
+  const rawComments = db.prepare(`
+    SELECT id, post_id, parent_id, author_key, author_name, author_role, body, COALESCE(likes_count, 0) as likes_count, created_at
+    FROM social_comments
+    WHERE post_id = ?
+    ORDER BY created_at ASC
+  `).all(post.id) as any[];
+  const comments = rawComments.map(c => formatSocialComment(c, voterKey || viewerFollowKey));
+  const previewSize = getPreviewFileSize({
+    type: post.media_type,
+    preview_key: post.preview_key,
+    stream_preview_key: post.stream_preview_key
+  }, 'social');
+
+  const profileKey = resolvePostProfileKey(post);
+  const savedProfile = db.prepare('SELECT display_name, username, avatar_key FROM social_profiles WHERE profile_key = ?').get(profileKey) as any;
+  const effectiveFollowKey = viewerFollowKey || voterKey;
+  const followingRow = effectiveFollowKey && effectiveFollowKey !== profileKey
+    ? db.prepare('SELECT 1 as ok FROM social_follows WHERE follower_key = ? AND following_key = ?').get(effectiveFollowKey, profileKey)
+    : null;
+  const followersRow = db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE following_key = ?').get(profileKey) as { cnt: number };
+
+  const effectiveActorKey = voterKey || viewerFollowKey;
+  const savedRow = effectiveActorKey
+    ? db.prepare('SELECT 1 as ok FROM social_saves WHERE post_id = ? AND saver_key = ?').get(post.id, effectiveActorKey)
+    : null;
+  const savesCountRow = db.prepare('SELECT COUNT(*) as cnt FROM social_saves WHERE post_id = ?').get(post.id) as { cnt: number };
+  const repostedRow = effectiveActorKey
+    ? db.prepare('SELECT 1 as ok FROM social_reposts WHERE post_id = ? AND reposter_key = ?').get(post.id, effectiveActorKey)
+    : null;
+  const repostsCountRow = db.prepare('SELECT COUNT(*) as cnt FROM social_reposts WHERE post_id = ?').get(post.id) as { cnt: number };
+
+  const fusionRows = db.prepare(`
+    SELECT collaborator_key, status
+    FROM social_fusions
+    WHERE post_id = ? AND status IN ('accepted', 'pending')
+    ORDER BY created_at ASC
+  `).all(post.id) as { collaborator_key: string; status: string }[];
+
+  const fusionPartners = fusionRows
+    .filter(f => f.status === 'accepted' && f.collaborator_key !== profileKey)
+    .map(f => {
+      const fp = db.prepare('SELECT display_name, username, avatar_key FROM social_profiles WHERE profile_key = ?').get(f.collaborator_key) as any;
+      const fallbackUser = !fp ? (db.prepare('SELECT name FROM users WHERE id = ?').get(f.collaborator_key) as any) : null;
+      const dName = fp?.display_name || fallbackUser?.name || 'Creator';
+      return {
+        profileKey: f.collaborator_key,
+        displayName: dName,
+        username: fp?.username || buildUniqueHandleFromName(dName, f.collaborator_key),
+        avatarUrl: fp?.avatar_key ? `/api/v1/storage/thumbnails/${fp.avatar_key}` : null
+      };
+    });
+
+  const fusionPendingPartners = fusionRows
+    .filter(f => f.status === 'pending' && f.collaborator_key !== profileKey)
+    .map(f => {
+      const fp = db.prepare('SELECT display_name, username, avatar_key FROM social_profiles WHERE profile_key = ?').get(f.collaborator_key) as any;
+      const dName = fp?.display_name || 'Creator';
+      return {
+        profileKey: f.collaborator_key,
+        displayName: dName,
+        username: fp?.username || buildUniqueHandleFromName(dName, f.collaborator_key),
+        avatarUrl: fp?.avatar_key ? `/api/v1/storage/thumbnails/${fp.avatar_key}` : null
+      };
+    });
+
+  const myFusionRow = effectiveActorKey
+    ? fusionRows.find(f => f.collaborator_key === effectiveActorKey)
+    : undefined;
+
+  let fitCheck: any = null;
+  if (post.fit_check_meta) {
+    try {
+      const parsedFc = typeof post.fit_check_meta === 'string' ? JSON.parse(post.fit_check_meta) : post.fit_check_meta;
+      if (parsedFc?.isFitCheck) {
+        const ratingAgg = db.prepare(`
+          SELECT COUNT(*) as cnt, COALESCE(AVG(score), 0) as avg_score
+          FROM fit_check_ratings
+          WHERE post_id = ?
+        `).get(post.id) as { cnt: number; avg_score: number };
+        const myRatingRow = effectiveActorKey
+          ? (db.prepare('SELECT score FROM fit_check_ratings WHERE post_id = ? AND rater_key = ?').get(post.id, effectiveActorKey) as { score: number } | undefined)
+          : undefined;
+        const tipAgg = db.prepare(`
+          SELECT COUNT(*) as cnt, COALESCE(SUM(amount_inr), 0) as total_inr
+          FROM fit_check_tips
+          WHERE post_id = ? AND status = 'completed'
+        `).get(post.id) as { cnt: number; total_inr: number };
+        const recentTipRows = db.prepare(`
+          SELECT tipper_key, tipper_name, amount_inr, super_rating, message, created_at
+          FROM fit_check_tips
+          WHERE post_id = ? AND status = 'completed'
+          ORDER BY created_at DESC
+          LIMIT 3
+        `).all(post.id) as any[];
+        const products = Array.isArray(parsedFc.products) ? sanitizeFitCheckProducts(parsedFc.products) : [];
+        const totalCostInr =
+          typeof parsedFc.totalCostInr === 'number' && parsedFc.totalCostInr > 0
+            ? parsedFc.totalCostInr
+            : products.reduce((sum, item) => sum + (item.priceInr || 0), 0);
+        fitCheck = {
+          isFitCheck: true,
+          outfitTitle: String(parsedFc.outfitTitle || 'Outfit Look'),
+          vibe: String(parsedFc.vibe || 'Streetwear'),
+          brands: String(parsedFc.brands || ''),
+          products,
+          totalCostInr,
+          avgScore: ratingAgg?.cnt ? Number(Number(ratingAgg.avg_score).toFixed(1)) : 0,
+          ratingsCount: ratingAgg?.cnt || 0,
+          myScore: myRatingRow?.score || 0,
+          totalEarnedInr: tipAgg?.total_inr || 0,
+          tipsCount: tipAgg?.cnt || 0,
+          recentTips: recentTipRows.map(t => ({
+            tipperKey: t.tipper_key,
+            tipperName: t.tipper_name || 'Pixligram Fan',
+            amountInr: t.amount_inr,
+            superRating: t.super_rating,
+            message: t.message || '',
+            createdAt: t.created_at
+          }))
+        };
+      }
+    } catch { }
+  }
+
+  const { collageLayout, rawItems } = parseSocialMediaPayload(post);
+  const mediaItems = rawItems.map((it: any, idx: number) => {
+    const itemType = it.type || post.media_type || 'photo';
+    return {
+      id: it.id || `${post.id}_${idx}`,
+      index: idx,
+      type: itemType,
+      size: it.size || 0,
+      previewSize: getPreviewFileSize({
+        type: itemType,
+        preview_key: it.preview_key,
+        stream_preview_key: it.stream_preview_key
+      }, 'social'),
+      width: it.width || post.width || 1080,
+      height: it.height || post.height || 1080,
+      duration: it.duration || 0,
+      thumbnailUrl: it.thumbnail_key ? `/api/v1/storage/thumbnails/${it.thumbnail_key}` : null,
+      previewUrl: it.preview_key ? `/api/v1/storage/previews/${it.preview_key}` : null,
+      streamUrl: `/api/v1/social/posts/${post.id}/stream${idx > 0 ? `?index=${idx}` : ''}`,
+      downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`
+    };
+  });
+
+  let parsedAudioMeta: { sourcePostId?: string; musicTrackId?: string; title?: string; authorName?: string; authorProfileKey?: string } | null = null;
+  if (post.audio_meta) {
+    try {
+      parsedAudioMeta = typeof post.audio_meta === 'string' ? JSON.parse(post.audio_meta) : post.audio_meta;
+    } catch { }
+  }
+  let visualMeta: { look?: string; effect?: string; stickers?: { id: string; label: string; pos?: string }[] } | null = null;
+  if (post.visual_meta) {
+    try {
+      visualMeta = typeof post.visual_meta === 'string' ? JSON.parse(post.visual_meta) : post.visual_meta;
+    } catch { }
+  }
+  const hasVideoTrack = post.media_type === 'video' || rawItems.some((it: any) => it?.type === 'video');
+  const displayName = savedProfile?.display_name || post.author_name;
+  const audio =
+    parsedAudioMeta || hasVideoTrack
+      ? {
+        sourcePostId: parsedAudioMeta?.sourcePostId || (parsedAudioMeta?.musicTrackId ? undefined : post.id),
+        musicTrackId: parsedAudioMeta?.musicTrackId || undefined,
+        title: parsedAudioMeta?.title || `Original Audio • ${displayName}`,
+        authorName: parsedAudioMeta?.authorName || displayName,
+        authorProfileKey: parsedAudioMeta?.authorProfileKey || profileKey,
+        streamUrl: parsedAudioMeta?.musicTrackId
+          ? `/api/v1/social/music/${encodeURIComponent(parsedAudioMeta.musicTrackId)}`
+          : `/api/v1/social/posts/${parsedAudioMeta?.sourcePostId || post.id}/audio`
+      }
+      : null;
+
+  return {
+    id: post.id,
+    profileKey,
+    author_id: post.author_id,
+    owner_key: post.owner_key,
+    author_name: displayName,
+    author_username: savedProfile?.username || buildUniqueHandleFromName(displayName, profileKey),
+    author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+    author_role: post.author_role,
+    authorFollowersCount: followersRow?.cnt || 0,
+    isFollowingAuthor: Boolean(followingRow),
+    fusionPartners,
+    fusionPendingPartners,
+    myFusionStatus: myFusionRow?.status || null,
+    fitCheck,
+    audio,
+    visualMeta,
+    collageLayout,
+    mediaItems,
+    location: post.location,
+    event_tag: post.event_tag,
+    caption: post.caption,
+    type: post.media_type,
+    media_type: post.media_type,
+    size: post.size,
+    previewSize,
+    width: post.width,
+    height: post.height,
+    duration: post.duration || 0,
+    likes_count: post.likes_count || 0,
+    likedByMe: Boolean(likedRow),
+    saves_count: savesCountRow?.cnt || 0,
+    savedByMe: Boolean(savedRow),
+    reposts_count: repostsCountRow?.cnt || 0,
+    repostedByMe: Boolean(repostedRow),
+    comments,
+    comments_count: comments.length,
+    thumbnailUrl: post.thumbnail_key ? `/api/v1/storage/thumbnails/${post.thumbnail_key}` : null,
+    previewUrl: post.preview_key ? `/api/v1/storage/previews/${post.preview_key}` : null,
+    streamUrl: `/api/v1/social/posts/${post.id}/stream`,
+    downloadUrl: `/api/v1/social/posts/${post.id}/download`,
+    created_at: post.created_at
+  };
+}
+
+// List Social Moments Feed
+app.get('/api/v1/social/posts', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
+  const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
+  const feedTab = String(req.query.tab || 'all').trim();
+
+  let posts = db.prepare(`
+    SELECT * FROM social_posts
+    ORDER BY created_at DESC
+    LIMIT 100
+  `).all() as any[];
+
+  if (feedTab === 'following' && viewerKey) {
+    const followingRows = db.prepare('SELECT following_key FROM social_follows WHERE follower_key = ?').all(viewerKey) as { following_key: string }[];
+    const followedSet = new Set(followingRows.map(r => r.following_key));
+    posts = posts.filter(p => {
+      const pk = resolvePostProfileKey(p);
+      return followedSet.has(pk) || pk === viewerKey;
+    });
+  } else if (feedTab === 'fitcheck') {
+    posts = posts.filter(p => Boolean(p.fit_check_meta));
+  }
+
+  res.json(posts.map(p => formatSocialPost(p, voterKey || undefined, viewerKey || undefined)));
+});
+
+// Upload a Photo/Video or Multi-Picture Collage Post to Social Feed
+app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Response) => {
+  const allFiles = (req.files as Express.Multer.File[]) || [];
+  const mediaFiles = allFiles
+    .filter(f => f.fieldname === 'file' || f.fieldname === 'files' || f.fieldname.startsWith('file_'))
+    .slice(0, 10);
+  const posterFilesMap = new Map<number, Express.Multer.File>();
+  for (const f of allFiles) {
+    if (f.fieldname === 'poster') posterFilesMap.set(0, f);
+    else if (f.fieldname.startsWith('poster_')) {
+      const idx = Number(f.fieldname.slice('poster_'.length));
+      if (!Number.isNaN(idx)) posterFilesMap.set(idx, f);
+    }
+  }
+
+  const cleanupTempUploads = () => {
+    for (const f of allFiles) {
+      if (f?.path) fs.unlink(f.path, () => { });
+    }
+  };
+
+  if (mediaFiles.length === 0) {
+    cleanupTempUploads();
+    return res.status(400).json({ error: 'Please select a photo or video to post' });
+  }
+
+  const tokenUser = extractTokenUser(req);
+  if (!tokenUser?.id) {
+    cleanupTempUploads();
+    return res.status(401).json({ error: 'Please log in to create a post or Vybe reel.' });
+  }
+  const authorName = (tokenUser?.name || req.body.authorName || 'PixLix Member').trim().slice(0, 60);
+  const authorRole = tokenUser?.role || 'member';
+  const ownerKey = '';
+  const location = (req.body.location || '').trim().slice(0, 80);
+  const eventTag = (req.body.eventTag || '').trim().slice(0, 40);
+  const caption = (req.body.caption || '').trim().slice(0, 1000);
+
+  let metaList: { width?: number; height?: number; duration?: number }[] = [];
+  if (req.body.metadata) {
+    try {
+      const parsed = JSON.parse(req.body.metadata);
+      metaList = Array.isArray(parsed) ? parsed : [parsed];
+    } catch { }
+  }
+
+  const rawLayout = String(req.body.collageLayout || 'grid').trim().toLowerCase();
+  const validLayout: 'grid' | 'hero' | 'split' | 'carousel' =
+    rawLayout === 'hero' || rawLayout === 'split' || rawLayout === 'carousel' ? rawLayout : 'grid';
+
+  let fitCheckMetaStr: string | null = null;
+  if (req.body.fitCheckMeta) {
+    try {
+      const parsedFc = typeof req.body.fitCheckMeta === 'string' ? JSON.parse(req.body.fitCheckMeta) : req.body.fitCheckMeta;
+      if (parsedFc?.isFitCheck) {
+        const cleanProducts = sanitizeFitCheckProducts(parsedFc.products);
+        const totalCostInr = cleanProducts.reduce((sum, item) => sum + (item.priceInr || 0), 0);
+        fitCheckMetaStr = JSON.stringify({
+          isFitCheck: true,
+          outfitTitle: String(parsedFc.outfitTitle || 'Today Fit').trim().slice(0, 80),
+          vibe: String(parsedFc.vibe || 'Streetwear').trim().slice(0, 30),
+          brands: String(parsedFc.brands || '').trim().slice(0, 140),
+          products: cleanProducts,
+          totalCostInr
+        });
+      }
+    } catch { }
+  }
+
+  const BUILTIN_MUSIC_TITLES: Record<string, { title: string; artist: string }> = {
+    'golden-hour': { title: 'Golden Hour Synth', artist: 'Pixligram Studio' },
+    'lofi-chill': { title: 'Midnight Lo-Fi Beat', artist: 'Pixligram Chill' },
+    'party-bass': { title: 'Club Pulse Drop', artist: 'Pixligram DJ' },
+    'wedding-sangeet': { title: 'Sangeet Celebration', artist: 'Pixligram Festive' },
+    'acoustic-sunrise': { title: 'Morning Breeze', artist: 'Pixligram Acoustic' }
+  };
+
+  let visualMetaStr: string | null = null;
+  if (req.body.visualMeta) {
+    try {
+      const parsedVm = typeof req.body.visualMeta === 'string' ? JSON.parse(req.body.visualMeta) : req.body.visualMeta;
+      if (parsedVm && typeof parsedVm === 'object') {
+        const cleanLook = String(parsedVm.look || 'natural').trim().slice(0, 24);
+        const cleanEffect = String(parsedVm.effect || 'none').trim().slice(0, 24);
+        const cleanStickers = Array.isArray(parsedVm.stickers)
+          ? parsedVm.stickers
+            .slice(0, 8)
+            .map((s: any, i: number) => ({
+              id: String(s?.id || `stk_${i}`).slice(0, 32),
+              label: String(s?.label || '').trim().slice(0, 40),
+              pos: s?.pos === 'top' || s?.pos === 'center' ? s.pos : 'bottom'
+            }))
+            .filter((s: any) => s.label)
+          : [];
+        if (cleanLook !== 'natural' || cleanEffect !== 'none' || cleanStickers.length > 0) {
+          visualMetaStr = JSON.stringify({
+            look: cleanLook,
+            effect: cleanEffect,
+            stickers: cleanStickers
+          });
+        }
+      }
+    } catch { }
+  }
+
+  const rawAudioSourceId = String(req.body.audioSourcePostId || '').trim();
+  const rawMusicTrackId = String(req.body.musicTrackId || '').trim();
+  const rawPostMode = String(req.body.postMode || '').trim().toLowerCase();
+  const audioMode: 'replace' | 'mix' = req.body.audioMode === 'mix' ? 'mix' : 'replace';
+  let resolvedAudioSourcePath: string | null = null;
+  let audioMetaStr: string | null = null;
+  if (rawAudioSourceId) {
+    const srcPost = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(rawAudioSourceId) as any;
+    if (srcPost) {
+      const srcStream = resolveStreamFile({
+        type: srcPost.media_type,
+        object_key: srcPost.object_key,
+        mime_type: srcPost.mime_type,
+        stream_preview_key: srcPost.stream_preview_key
+      }, 'social');
+      if (srcStream?.filePath && fs.existsSync(srcStream.filePath)) {
+        resolvedAudioSourcePath = srcStream.filePath;
+        const srcProfileKey = resolvePostProfileKey(srcPost);
+        let srcTitle = `Original Audio • ${srcPost.author_name}`;
+        let srcAuthorName = srcPost.author_name;
+        let srcAuthorProfile = srcProfileKey;
+        if (srcPost.audio_meta) {
+          try {
+            const parsedSrcAudio = JSON.parse(srcPost.audio_meta);
+            if (parsedSrcAudio?.title) srcTitle = parsedSrcAudio.title;
+            if (parsedSrcAudio?.authorName) srcAuthorName = parsedSrcAudio.authorName;
+            if (parsedSrcAudio?.authorProfileKey) srcAuthorProfile = parsedSrcAudio.authorProfileKey;
+          } catch { }
+        }
+        audioMetaStr = JSON.stringify({
+          sourcePostId: srcPost.audio_meta ? (JSON.parse(srcPost.audio_meta)?.sourcePostId || srcPost.id) : srcPost.id,
+          title: String(req.body.audioTitle || srcTitle).trim().slice(0, 100),
+          authorName: srcAuthorName,
+          authorProfileKey: srcAuthorProfile
+        });
+      }
+    }
+  } else if (rawMusicTrackId && BUILTIN_MUSIC_TITLES[rawMusicTrackId]) {
+    const track = BUILTIN_MUSIC_TITLES[rawMusicTrackId];
+    const cachedTrackPath = resolveStorageFile('previews', `builtin_track_${rawMusicTrackId}.m4a`, 'social')
+      || path.join(MEDIA_SCOPE_DIRS.social.previews, `builtin_track_${rawMusicTrackId}.m4a`);
+    if (!fs.existsSync(cachedTrackPath) && MediaService.hasFfmpeg()) {
+      await MediaService.generateBuiltinTrackM4a(rawMusicTrackId, cachedTrackPath);
+    }
+    if (fs.existsSync(cachedTrackPath)) {
+      resolvedAudioSourcePath = cachedTrackPath;
+    }
+    audioMetaStr = JSON.stringify({
+      musicTrackId: rawMusicTrackId,
+      title: String(req.body.audioTitle || track.title).trim().slice(0, 100),
+      authorName: track.artist
+    });
+  }
+
+  const postId = `post_${uuidv4().slice(0, 8)}`;
+  const processedItems: any[] = [];
+  let inserted = false;
+
+  try {
+    for (let idx = 0; idx < mediaFiles.length; idx++) {
+      const currentFile = mediaFiles[idx];
+      const currentPoster = posterFilesMap.get(idx) || (idx === 0 ? posterFilesMap.get(0) : undefined);
+      const currentMeta = metaList[idx] || (idx === 0 ? metaList[0] : {}) || {};
+      const ext = path.extname(currentFile.originalname).toLowerCase();
+      let effectivePath = currentFile.path;
+      let effectiveName = currentFile.originalname;
+      let effectiveMime = currentFile.mimetype;
+      let isVideo = currentFile.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
+      let generatedMuxPath: string | null = null;
+
+      const shouldConvertPhotoToVideo = !isVideo && (rawPostMode === 'vybe' || (Boolean(rawAudioSourceId) && mediaFiles.length === 1));
+      if (resolvedAudioSourcePath && idx === 0 && MediaService.hasFfmpeg() && (isVideo || shouldConvertPhotoToVideo)) {
+        const tmpMux = path.join(MEDIA_SCOPE_DIRS.social.tmp, `${postId}_mux_${idx}.mp4`);
+        const ok = isVideo
+          ? await MediaService.mergeVideoWithSourceAudio(currentFile.path, resolvedAudioSourcePath, tmpMux, audioMode)
+          : await MediaService.createVideoFromImageAndAudio(currentFile.path, resolvedAudioSourcePath, tmpMux, 15);
+        if (ok && fs.existsSync(tmpMux)) {
+          generatedMuxPath = tmpMux;
+          effectivePath = tmpMux;
+          effectiveName = `${path.basename(currentFile.originalname, ext)}.mp4`;
+          effectiveMime = 'video/mp4';
+          isVideo = true;
+          fs.unlink(currentFile.path, () => { });
+        }
+      }
+
+      const itemId = `${postId}_${idx}`;
+      let readyStreamKey: string | null = null;
+
+      const assetDetails = isVideo
+        ? await MediaService.processVideo(effectivePath, effectiveName, currentPoster?.path, currentMeta, (compressedKey) => {
+          readyStreamKey = compressedKey;
+          if (inserted) {
+            try {
+              const row = db.prepare('SELECT media_items FROM social_posts WHERE id = ?').get(postId) as { media_items?: string } | undefined;
+              let updatedMediaItems = row?.media_items || null;
+              if (updatedMediaItems) {
+                const parsed = JSON.parse(updatedMediaItems);
+                if (Array.isArray(parsed?.items) && parsed.items[idx]) {
+                  parsed.items[idx].stream_preview_key = compressedKey;
+                  updatedMediaItems = JSON.stringify(parsed);
+                }
+              }
+              if (idx === 0) {
+                db.prepare('UPDATE social_posts SET stream_preview_key = ?, media_items = ? WHERE id = ?').run(compressedKey, updatedMediaItems, postId);
+              } else if (updatedMediaItems) {
+                db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(updatedMediaItems, postId);
+              }
+            } catch { }
+          }
+        }, 'social')
+        : await MediaService.processImage(effectivePath, effectiveName, { watermark: false, scope: 'social' });
+
+      if (effectivePath !== currentFile.path) {
+        fs.unlink(effectivePath, () => { });
+      }
+      if (generatedMuxPath) {
+        fs.unlink(generatedMuxPath, () => { });
+      }
+      fs.unlink(currentFile.path, () => { });
+      if (currentPoster?.path) fs.unlink(currentPoster.path, () => { });
+
+      const resolvedMime = MediaService.getMimeType(effectiveName, effectiveMime);
+      const finalSize = assetDetails.originalSize || currentFile.size;
+
+      processedItems.push({
+        id: itemId,
+        type: isVideo ? 'video' : 'photo',
+        object_key: assetDetails.objectKey,
+        thumbnail_key: assetDetails.thumbnailKey,
+        preview_key: assetDetails.previewKey,
+        stream_preview_key: readyStreamKey,
+        mime_type: resolvedMime,
+        size: finalSize,
+        width: assetDetails.width,
+        height: assetDetails.height,
+        duration: assetDetails.duration || 0
+      });
+    }
+
+    const cover = processedItems[0];
+    const mediaItemsStr =
+      processedItems.length > 1
+        ? JSON.stringify({ layout: validLayout, items: processedItems })
+        : null;
+
+    db.prepare(`
+      INSERT INTO social_posts (
+        id, author_id, owner_key, author_name, author_role, location, event_tag, caption, fit_check_meta,
+        media_type, object_key, thumbnail_key, preview_key, stream_preview_key, media_items, audio_meta, visual_meta,
+        mime_type, size, width, height, duration
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      postId, tokenUser?.id || null, tokenUser?.id ? null : (ownerKey || null), authorName, authorRole,
+      location || null, eventTag || null, caption || null, fitCheckMetaStr,
+      cover.type, cover.object_key, cover.thumbnail_key,
+      cover.preview_key, cover.stream_preview_key, mediaItemsStr, audioMetaStr, visualMetaStr, cover.mime_type, cover.size,
+      cover.width, cover.height, cover.duration || 0
+    );
+    inserted = true;
+
+    const authorProfileKey = tokenUser?.id || ownerKey || resolvePostProfileKey({ author_id: tokenUser?.id, owner_key: ownerKey, author_name: authorName });
+    db.prepare(`
+      INSERT OR IGNORE INTO social_profiles (profile_key, display_name, username, role, location)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(authorProfileKey, authorName, buildUniqueHandleFromName(authorName, authorProfileKey), authorRole, location || null);
+
+    // Optional Fusion Collaboration Invites
+    if (req.body.fusionPartners) {
+      try {
+        const rawPartners = typeof req.body.fusionPartners === 'string'
+          ? JSON.parse(req.body.fusionPartners)
+          : req.body.fusionPartners;
+        if (Array.isArray(rawPartners)) {
+          const seenCollabKeys = new Set<string>();
+          for (const item of rawPartners.slice(0, 3)) {
+            const candidateKey = typeof item === 'string' ? item : String(item?.profileKey || '');
+            const candidateHandle = typeof item === 'string'
+              ? item
+              : String(item?.username || '');
+            let collabProfileKey = '';
+            if (candidateKey) {
+              const byKey = db.prepare('SELECT profile_key FROM social_profiles WHERE profile_key = ?').get(candidateKey) as any;
+              if (byKey?.profile_key) collabProfileKey = byKey.profile_key;
+              else {
+                const byUser = db.prepare('SELECT id FROM users WHERE id = ?').get(candidateKey) as any;
+                if (byUser?.id) collabProfileKey = byUser.id;
+              }
+            }
+            if (!collabProfileKey && candidateHandle) {
+              const normHandle = normalizeRequestedHandle(candidateHandle);
+              if (normHandle) {
+                const byHandle = db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?)').get(normHandle) as any;
+                if (byHandle?.profile_key) collabProfileKey = byHandle.profile_key;
+              }
+            }
+            if (collabProfileKey && collabProfileKey !== authorProfileKey && !seenCollabKeys.has(collabProfileKey)) {
+              seenCollabKeys.add(collabProfileKey);
+              db.prepare(`
+                INSERT OR IGNORE INTO social_fusions (id, post_id, inviter_key, collaborator_key, status)
+                VALUES (?, ?, ?, ?, 'pending')
+              `).run(`fus_${uuidv4().slice(0, 8)}`, postId, authorProfileKey, collabProfileKey);
+            }
+          }
+        }
+      } catch { }
+    }
+
+    const created = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
+    res.status(201).json(formatSocialPost(created, tokenUser?.id || ownerKey, tokenUser?.id || ownerKey));
+  } catch (err: any) {
+    cleanupTempUploads();
+    console.error('Social post upload error:', err);
+    res.status(500).json({ error: err.message || 'Failed to upload moment' });
+  }
+});
+
+// Stream Social Post Media (HTTP 206 Range, supports ?index=N for multi-picture/collage posts)
+app.get('/api/v1/social/posts/:id/stream', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const idx = Math.max(0, Number(req.query.index || 0) || 0);
+  const { rawItems } = parseSocialMediaPayload(post);
+  const target = rawItems[idx] || rawItems[0] || post;
+
+  const { filePath, mimeType } = resolveStreamFile({
+    type: target.type || post.media_type,
+    object_key: target.object_key,
+    mime_type: target.mime_type,
+    stream_preview_key: target.stream_preview_key
+  }, 'social');
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+});
+
+// Download Original Quality Social Post Media (Lossless Original, supports ?index=N)
+app.get('/api/v1/social/posts/:id/download', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const idx = Math.max(0, Number(req.query.index || 0) || 0);
+  const { rawItems } = parseSocialMediaPayload(post);
+  const target = rawItems[idx] || rawItems[0] || post;
+
+  const ext = path.extname(target.object_key) || (target.type === 'video' ? '.mp4' : '.jpg');
+  const suffix = idx > 0 ? `_${idx + 1}` : '';
+  const filename = `PixLix_${post.id}${suffix}${ext}`;
+  const filePath = resolveStorageFileOrDefault('originals', target.object_key, 'social');
+  return MediaService.streamFileWithRange(req, res, filePath, target.mime_type || post.mime_type, filename);
+});
+
+// Stream Extracted Audio Track (.m4a) for "Use Audio" & Sound Preview
+app.get('/api/v1/social/posts/:id/audio', async (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const { filePath, mimeType } = resolveStreamFile({
+    type: post.media_type,
+    object_key: post.object_key,
+    mime_type: post.mime_type,
+    stream_preview_key: post.stream_preview_key
+  }, 'social');
+  if (!filePath || !fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'Audio source media missing' });
+  }
+
+  const cachedAudioPath = resolveStorageFile('previews', `${post.id}_audio.m4a`, 'social')
+    || path.join(MEDIA_SCOPE_DIRS.social.previews, `${post.id}_audio.m4a`);
+  if (fs.existsSync(cachedAudioPath) && fs.statSync(cachedAudioPath).size > 0) {
+    return MediaService.streamFileWithRange(req, res, cachedAudioPath, 'audio/mp4');
+  }
+  if (MediaService.hasFfmpeg()) {
+    const ok = await MediaService.extractAudioM4a(filePath, cachedAudioPath);
+    if (ok && fs.existsSync(cachedAudioPath)) {
+      return MediaService.streamFileWithRange(req, res, cachedAudioPath, 'audio/mp4');
+    }
+  }
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+});
+
+// Stream Built-in Pixligram Studio Music Track (.m4a)
+app.get('/api/v1/social/music/:trackId', async (req: Request, res: Response) => {
+  const trackId = String(req.params.trackId || '').replace(/[^a-z0-9-]/gi, '').toLowerCase();
+  if (!trackId) return res.status(404).json({ error: 'Track not found' });
+
+  const cachedPath = resolveStorageFile('previews', `builtin_track_${trackId}.m4a`, 'social')
+    || path.join(MEDIA_SCOPE_DIRS.social.previews, `builtin_track_${trackId}.m4a`);
+  if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 0) {
+    return MediaService.streamFileWithRange(req, res, cachedPath, 'audio/mp4');
+  }
+  if (MediaService.hasFfmpeg()) {
+    const ok = await MediaService.generateBuiltinTrackM4a(trackId, cachedPath);
+    if (ok && fs.existsSync(cachedPath)) {
+      return MediaService.streamFileWithRange(req, res, cachedPath, 'audio/mp4');
+    }
+  }
+  return res.status(404).json({ error: 'Track audio unavailable' });
+});
+
+// Toggle Like on a Social Post
+app.post('/api/v1/social/posts/:id/like', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.voterKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const voterKey = resolved.key || '';
+  if (!voterKey) return res.status(400).json({ error: 'voterKey is required' });
+
+  const existing = db.prepare('SELECT 1 FROM social_likes WHERE post_id = ? AND voter_key = ?').get(post.id, voterKey);
+  let liked = false;
+  if (existing) {
+    db.prepare('DELETE FROM social_likes WHERE post_id = ? AND voter_key = ?').run(post.id, voterKey);
+    liked = false;
+  } else {
+    db.prepare('INSERT OR IGNORE INTO social_likes (post_id, voter_key) VALUES (?, ?)').run(post.id, voterKey);
+    liked = true;
+  }
+  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM social_likes WHERE post_id = ?').get(post.id) as { cnt: number };
+  db.prepare('UPDATE social_posts SET likes_count = ? WHERE id = ?').run(countRow.cnt, post.id);
+
+  res.json({ liked, likesCount: countRow.cnt });
+});
+
+// Toggle Save / Bookmark on a Social Post
+app.post('/api/v1/social/posts/:id/save', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.saverKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const saverKey = resolved.key || '';
+  if (!saverKey) return res.status(400).json({ error: 'saverKey is required' });
+
+  const existing = db.prepare('SELECT 1 FROM social_saves WHERE post_id = ? AND saver_key = ?').get(post.id, saverKey);
+  let saved = false;
+  if (existing) {
+    db.prepare('DELETE FROM social_saves WHERE post_id = ? AND saver_key = ?').run(post.id, saverKey);
+    saved = false;
+  } else {
+    db.prepare('INSERT OR IGNORE INTO social_saves (post_id, saver_key) VALUES (?, ?)').run(post.id, saverKey);
+    saved = true;
+  }
+  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM social_saves WHERE post_id = ?').get(post.id) as { cnt: number };
+  res.json({ saved, savesCount: countRow.cnt });
+});
+
+// Toggle Repost on a Social Post
+app.post('/api/v1/social/posts/:id/repost', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.reposterKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const reposterKey = resolved.key || '';
+  if (!reposterKey) return res.status(400).json({ error: 'reposterKey is required' });
+  const reposterName = String(resolved.tokenUser?.name || req.body.reposterName || 'Pixligram Member').trim().slice(0, 60);
+
+  const existing = db.prepare('SELECT 1 FROM social_reposts WHERE post_id = ? AND reposter_key = ?').get(post.id, reposterKey);
+  let reposted = false;
+  if (existing) {
+    db.prepare('DELETE FROM social_reposts WHERE post_id = ? AND reposter_key = ?').run(post.id, reposterKey);
+    reposted = false;
+  } else {
+    db.prepare('INSERT OR IGNORE INTO social_reposts (post_id, reposter_key, reposter_name) VALUES (?, ?, ?)').run(post.id, reposterKey, reposterName);
+    reposted = true;
+  }
+  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM social_reposts WHERE post_id = ?').get(post.id) as { cnt: number };
+  res.json({ reposted, repostsCount: countRow.cnt });
+});
+
+// Add Comment (or Reply) to a Social Post
+app.post('/api/v1/social/posts/:id/comments', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.authorKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const tokenUser = resolved.tokenUser;
+
+  const body = String(req.body.body || '').trim().slice(0, 500);
+  if (!body) return res.status(400).json({ error: 'Comment cannot be empty' });
+
+  const parentId = req.body.parentId ? String(req.body.parentId).trim().slice(0, 80) : null;
+  const authorKey = resolved.key || null;
+  const authorName = String(tokenUser?.name || req.body.authorName || 'Guest').trim().slice(0, 60);
+  const authorRole = tokenUser?.role || 'member';
+  const commentId = `cmt_${uuidv4().slice(0, 8)}`;
+
+  db.prepare(`
+    INSERT INTO social_comments (id, post_id, parent_id, author_key, author_name, author_role, body, likes_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+  `).run(commentId, post.id, parentId, authorKey, authorName, authorRole, body);
+
+  const created = db.prepare('SELECT * FROM social_comments WHERE id = ?').get(commentId);
+  res.status(201).json(formatSocialComment(created, resolved.key || undefined));
+});
+
+// Toggle Heart Like on a Comment
+app.post('/api/v1/social/comments/:commentId/like', (req: Request, res: Response) => {
+  const comment = db.prepare('SELECT * FROM social_comments WHERE id = ?').get(req.params.commentId) as any;
+  if (!comment) return res.status(404).json({ error: 'Comment not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.voterKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const voterKey = resolved.key || '';
+  if (!voterKey) return res.status(400).json({ error: 'voterKey is required' });
+
+  const existing = db.prepare('SELECT 1 FROM social_comment_likes WHERE comment_id = ? AND voter_key = ?').get(comment.id, voterKey);
+  let liked = false;
+  if (existing) {
+    db.prepare('DELETE FROM social_comment_likes WHERE comment_id = ? AND voter_key = ?').run(comment.id, voterKey);
+    liked = false;
+  } else {
+    db.prepare('INSERT OR IGNORE INTO social_comment_likes (comment_id, voter_key) VALUES (?, ?)').run(comment.id, voterKey);
+    liked = true;
+  }
+
+  const cnt = (db.prepare('SELECT COUNT(*) as cnt FROM social_comment_likes WHERE comment_id = ?').get(comment.id) as { cnt: number })?.cnt || 0;
+  db.prepare('UPDATE social_comments SET likes_count = ? WHERE id = ?').run(cnt, comment.id);
+  res.json({ liked, likesCount: cnt });
+});
+
+// Delete a Comment (Comment Author, Post Owner, or Admin)
+app.delete('/api/v1/social/comments/:commentId', (req: Request, res: Response) => {
+  const comment = db.prepare('SELECT * FROM social_comments WHERE id = ?').get(req.params.commentId) as any;
+  if (!comment) return res.status(404).json({ error: 'Comment not found' });
+
+  const post = db.prepare('SELECT author_id, owner_key FROM social_posts WHERE id = ?').get(comment.post_id) as any;
+  const tokenUser = extractTokenUser(req);
+  const rawActor = String(req.query.actorKey || req.body?.actorKey || '').trim();
+
+  let isAllowed = false;
+  if (tokenUser?.role === 'admin') {
+    isAllowed = true;
+  } else if (tokenUser?.id) {
+    isAllowed =
+      Boolean(comment.author_key && comment.author_key === tokenUser.id) ||
+      Boolean(post?.author_id && post.author_id === tokenUser.id);
+  } else if (isGuestOwnKey(rawActor)) {
+    isAllowed =
+      Boolean(!comment.author_key || (isGuestOwnKey(comment.author_key) && comment.author_key === rawActor)) &&
+      Boolean(
+        (comment.author_key && comment.author_key === rawActor) ||
+        (!post?.author_id && post?.owner_key && post.owner_key === rawActor)
+      );
+  }
+
+  if (!isAllowed) {
+    return res.status(403).json({ error: 'Not authorized to delete this comment' });
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM social_comment_likes WHERE comment_id = ?').run(comment.id);
+    db.prepare('DELETE FROM social_comments WHERE id = ? OR parent_id = ?').run(comment.id, comment.id);
+  })();
+  res.json({ success: true, postId: comment.post_id });
+});
+
+// Edit Own Social Post Caption / Location
+app.patch('/api/v1/social/posts/:id', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const tokenUser = extractTokenUser(req);
+  const rawOwner = String(req.body?.ownerKey || req.query.ownerKey || '').trim();
+  const isAllowed =
+    tokenUser?.role === 'admin' ||
+    (tokenUser?.id && post.author_id && tokenUser.id === post.author_id) ||
+    (!tokenUser && !post.author_id && isGuestOwnKey(rawOwner) && post.owner_key === rawOwner);
+
+  if (!isAllowed) {
+    return res.status(403).json({ error: 'You can only edit your own posts' });
+  }
+
+  const caption = req.body.caption !== undefined ? String(req.body.caption || '').trim().slice(0, 1000) : post.caption;
+  const location = req.body.location !== undefined ? String(req.body.location || '').trim().slice(0, 80) : post.location;
+
+  db.prepare('UPDATE social_posts SET caption = ?, location = ? WHERE id = ?').run(caption || null, location || null, post.id);
+  const updated = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(post.id);
+  res.json(formatSocialPost(updated, tokenUser?.id || rawOwner, tokenUser?.id || rawOwner));
+});
+
+// Delete a Social Post (Strict Owner or Admin Only)
+app.delete('/api/v1/social/posts/:id', (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const tokenUser = extractTokenUser(req);
+  const rawOwner = String(req.query.ownerKey || req.body?.ownerKey || '').trim();
+
+  let isAllowed = false;
+  if (tokenUser?.role === 'admin') {
+    isAllowed = true;
+  } else if (tokenUser?.id) {
+    // Signed-in accounts can ONLY delete posts they authored (post.author_id === tokenUser.id)
+    isAllowed = Boolean(post.author_id && tokenUser.id === post.author_id);
+  } else if (isGuestOwnKey(rawOwner)) {
+    // Unauthenticated visitors can ONLY delete unowned guest posts created from their own session key
+    isAllowed = Boolean(!post.author_id && post.owner_key && rawOwner === post.owner_key);
+  }
+
+  if (!isAllowed) {
+    return res.status(403).json({ error: 'You can only delete your own posts' });
+  }
+
+  cleanupMediaFiles(post, 'social');
+  db.transaction(() => {
+    db.prepare('DELETE FROM social_comment_likes WHERE comment_id IN (SELECT id FROM social_comments WHERE post_id = ?)').run(post.id);
+    db.prepare('DELETE FROM social_comments WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_likes WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_saves WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_reposts WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_posts WHERE id = ?').run(post.id);
+  })();
+
+  res.json({ success: true });
+});
+
+// Toggle Follow / Unfollow a Creator Profile
+app.post('/api/v1/social/follow', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.followerKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const tokenUser = resolved.tokenUser;
+  const followerKey = resolved.key || '';
+  const followerName = String(tokenUser?.name || req.body.followerName || 'PixLix Member').trim().slice(0, 60);
+  const targetKey = String(req.body.targetKey || '').trim();
+  const targetName = String(req.body.targetName || 'PixLix Member').trim().slice(0, 60);
+
+  if (!followerKey || !targetKey) {
+    return res.status(400).json({ error: 'followerKey and targetKey are required' });
+  }
+  if (followerKey === targetKey) {
+    return res.status(400).json({ error: 'You cannot follow your own profile' });
+  }
+
+  db.prepare(`
+    INSERT OR IGNORE INTO social_profiles (profile_key, display_name, username, role)
+    VALUES (?, ?, ?, ?)
+  `).run(followerKey, followerName, buildUniqueHandleFromName(followerName, followerKey), tokenUser?.role || 'member');
+
+  const existing = db.prepare('SELECT 1 FROM social_follows WHERE follower_key = ? AND following_key = ?').get(followerKey, targetKey);
+  let following = false;
+  if (existing) {
+    db.prepare('DELETE FROM social_follows WHERE follower_key = ? AND following_key = ?').run(followerKey, targetKey);
+    following = false;
+  } else {
+    db.prepare(`
+      INSERT OR REPLACE INTO social_follows (follower_key, following_key, follower_name, following_name)
+      VALUES (?, ?, ?, ?)
+    `).run(followerKey, targetKey, followerName, targetName);
+    following = true;
+  }
+
+  const followersCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE following_key = ?').get(targetKey) as { cnt: number })?.cnt || 0;
+  const followingCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE follower_key = ?').get(targetKey) as { cnt: number })?.cnt || 0;
+  const myFollowingCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE follower_key = ?').get(followerKey) as { cnt: number })?.cnt || 0;
+
+  res.json({ following, followersCount, followingCount, myFollowingCount });
+});
+
+// List Community Profiles & Creators
+app.get('/api/v1/social/profiles', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || '').trim();
+  const search = String(req.query.q || '').trim().toLowerCase();
+
+  const keys = new Set<string>();
+  const savedProfiles = db.prepare('SELECT profile_key FROM social_profiles').all() as { profile_key: string }[];
+  for (const r of savedProfiles) {
+    if (r.profile_key && !r.profile_key.startsWith('own_') && !r.profile_key.startsWith('voter_')) {
+      keys.add(r.profile_key);
+    }
+  }
+
+  const postRows = db.prepare('SELECT author_id, owner_key, author_name FROM social_posts ORDER BY created_at DESC LIMIT 200').all() as any[];
+  for (const p of postRows) {
+    const pk = resolvePostProfileKey(p);
+    if (pk && !pk.startsWith('own_') && !pk.startsWith('voter_')) {
+      keys.add(pk);
+    }
+  }
+
+  if (viewerKey) keys.add(viewerKey);
+
+  const profiles = Array.from(keys)
+    .map(k => {
+      const summary = resolveSocialProfileSummary(k, viewerKey || undefined);
+      return {
+        profileKey: summary.profileKey,
+        displayName: summary.displayName,
+        username: summary.username,
+        role: summary.role,
+        bio: summary.bio,
+        location: summary.location,
+        avatarUrl: summary.avatarUrl,
+        postsCount: summary.postsCount,
+        followersCount: summary.followersCount,
+        followingCount: summary.followingCount,
+        isFollowing: summary.isFollowing,
+        isOwnProfile: summary.isOwnProfile
+      };
+    })
+    .filter(p => {
+      if (!search) return true;
+      return (
+        p.displayName.toLowerCase().includes(search) ||
+        p.username.toLowerCase().includes(search) ||
+        p.location.toLowerCase().includes(search)
+      );
+    })
+    .sort((a, b) => (b.postsCount - a.postsCount) || (b.followersCount - a.followersCount));
+
+  res.json(profiles);
+});
+
+// Get Full Profile (Details, Posts, Followers, Following)
+app.get('/api/v1/social/profiles/:profileKey', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || '').trim();
+  const targetKey = decodeURIComponent(String(req.params.profileKey || '')).trim();
+  if (!targetKey) return res.status(400).json({ error: 'profileKey required' });
+  if (targetKey.startsWith('own_') || targetKey.startsWith('voter_') || targetKey === '__login_required__') {
+    return res.status(404).json({ error: 'Profile not found. Please log in with an active account.' });
+  }
+
+  const summary = resolveSocialProfileSummary(targetKey, viewerKey || undefined);
+
+  const followerRows = db.prepare('SELECT follower_key FROM social_follows WHERE following_key = ? ORDER BY created_at DESC').all(targetKey) as { follower_key: string }[];
+  const followingRows = db.prepare('SELECT following_key FROM social_follows WHERE follower_key = ? ORDER BY created_at DESC').all(targetKey) as { following_key: string }[];
+
+  const hydrateMiniProfile = (key: string) => {
+    const mini = resolveSocialProfileSummary(key, viewerKey || undefined);
+    return {
+      profileKey: mini.profileKey,
+      displayName: mini.displayName,
+      username: mini.username,
+      role: mini.role,
+      avatarUrl: mini.avatarUrl,
+      followersCount: mini.followersCount,
+      postsCount: mini.postsCount,
+      isFollowing: mini.isFollowing,
+      isOwnProfile: mini.isOwnProfile
+    };
+  };
+
+  const repostRows = db.prepare(`
+    SELECT p.* FROM social_reposts sr
+    JOIN social_posts p ON sr.post_id = p.id
+    WHERE sr.reposter_key = ?
+    ORDER BY sr.created_at DESC
+  `).all(targetKey) as any[];
+
+  const savedRows = summary.isOwnProfile
+    ? (db.prepare(`
+        SELECT p.* FROM social_saves ss
+        JOIN social_posts p ON ss.post_id = p.id
+        WHERE ss.saver_key = ?
+        ORDER BY ss.created_at DESC
+      `).all(targetKey) as any[])
+    : [];
+
+  const linkedEvents = summary.isOwnProfile
+    ? (db.prepare(`
+        SELECT e.*,
+          COALESCE(cel.linked_at, e.created_at) as linked_at,
+          (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
+          (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+          (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+          (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
+          (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+        FROM events e
+        LEFT JOIN customer_event_links cel ON cel.event_id = e.id AND cel.customer_user_id = ?
+        WHERE (cel.customer_user_id = ? OR e.customer_user_id = ?) AND e.status != 'suspended'
+        ORDER BY linked_at DESC
+      `).all(targetKey, targetKey, targetKey) as any[]).map(e => ({
+      id: e.id,
+      publicCode: e.public_event_code,
+      title: e.title,
+      eventDate: e.event_date,
+      venue: e.venue,
+      status: e.status,
+      linked_at: e.linked_at,
+      media_count: e.media_count || 0,
+      photo_count: e.photo_count || 0,
+      video_count: e.video_count || 0,
+      coverUrl: e.cover_key ? `/api/v1/storage/${e.cover_folder}/${e.cover_key}` : null
+    }))
+    : [];
+
+  const pendingEventInvites = summary.isOwnProfile
+    ? (db.prepare(`
+        SELECT cei.*, e.public_event_code, e.title, e.event_date, e.venue,
+          u.name as studio_owner_name, pp.studio_name, sp.username as studio_username,
+          (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+          (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+          (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
+          (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+        FROM customer_event_invites cei
+        JOIN events e ON cei.event_id = e.id
+        LEFT JOIN users u ON cei.studio_user_id = u.id
+        LEFT JOIN photographer_profiles pp ON cei.studio_user_id = pp.user_id
+        LEFT JOIN social_profiles sp ON cei.studio_user_id = sp.profile_key
+        WHERE cei.customer_user_id = ? AND cei.status = 'pending' AND e.status != 'suspended'
+        ORDER BY cei.updated_at DESC
+      `).all(targetKey) as any[]).map(r => ({
+      id: r.id,
+      eventId: r.event_id,
+      publicCode: r.public_event_code,
+      title: r.title,
+      eventDate: r.event_date,
+      venue: r.venue,
+      studioName: r.studio_name || r.studio_owner_name || 'PixLix Studio',
+      studioUsername: r.studio_username || buildUniqueHandleFromName(r.studio_owner_name || 'Studio', r.studio_user_id),
+      photo_count: r.photo_count || 0,
+      video_count: r.video_count || 0,
+      coverUrl: r.cover_key ? `/api/v1/storage/${r.cover_folder}/${r.cover_key}` : null,
+      createdAt: r.updated_at || r.created_at
+    }))
+    : [];
+
+  res.json({
+    ...summary,
+    posts: summary.posts.map(p => formatSocialPost(p, viewerKey || undefined, viewerKey || undefined)),
+    repostedPosts: repostRows.map(p => formatSocialPost(p, viewerKey || undefined, viewerKey || undefined)),
+    savedPosts: savedRows.map(p => formatSocialPost(p, viewerKey || undefined, viewerKey || undefined)),
+    linkedEvents,
+    pendingEventInvites,
+    followers: followerRows.map(r => hydrateMiniProfile(r.follower_key)),
+    following: followingRows.map(r => hydrateMiniProfile(r.following_key))
+  });
+});
+
+// Save Custom Profile Grid Arrangement & Page Theme (Order, Pinned Posts, Collage Layout, Gap, Page Theme)
+app.put('/api/v1/social/profile/arrange', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'You can only customize your own profile grid' });
+  const profileKey = resolved.key || '';
+  if (!profileKey) return res.status(400).json({ error: 'profileKey is required' });
+
+  const existing = db.prepare('SELECT profile_key, post_order FROM social_profiles WHERE profile_key = ?').get(profileKey) as any;
+  let prevMeta: any = {};
+  if (existing?.post_order) {
+    try {
+      prevMeta = typeof existing.post_order === 'string' ? JSON.parse(existing.post_order) : existing.post_order;
+    } catch { }
+  }
+
+  const order = Array.isArray(req.body.order)
+    ? req.body.order.filter((id: any) => typeof id === 'string' && id.trim()).slice(0, 300)
+    : Array.isArray(prevMeta?.order)
+      ? prevMeta.order
+      : [];
+  const pinned = Array.isArray(req.body.pinned)
+    ? req.body.pinned.filter((id: any) => typeof id === 'string' && id.trim()).slice(0, 3)
+    : Array.isArray(prevMeta?.pinned)
+      ? prevMeta.pinned
+      : [];
+  const allowedLayouts = new Set([
+    'grid-3',
+    'portrait-3',
+    'collage-hero',
+    'collage-split',
+    'collage-bento',
+    'collage-masonry'
+  ]);
+  const gridLayout =
+    typeof req.body.gridLayout === 'string' && allowedLayouts.has(req.body.gridLayout)
+      ? req.body.gridLayout
+      : req.body.gridAspect === 'portrait'
+        ? 'portrait-3'
+        : typeof prevMeta?.gridLayout === 'string' && allowedLayouts.has(prevMeta.gridLayout)
+          ? prevMeta.gridLayout
+          : 'grid-3';
+  const gridAspect = gridLayout === 'portrait-3' || req.body.gridAspect === 'portrait' ? 'portrait' : 'square';
+  const gridGap = req.body.gridGap === 'tight' || (!req.body.gridGap && prevMeta?.gridGap === 'tight') ? 'tight' : 'spaced';
+
+  const allowedThemes = new Set([
+    'midnight',
+    'pixligram',
+    'aurora',
+    'sunset',
+    'royal',
+    'sakura',
+    'obsidian',
+    'frost-light'
+  ]);
+  const profileTheme =
+    typeof req.body.profileTheme === 'string' && allowedThemes.has(req.body.profileTheme)
+      ? req.body.profileTheme
+      : typeof prevMeta?.profileTheme === 'string' && allowedThemes.has(prevMeta.profileTheme)
+        ? prevMeta.profileTheme
+        : 'midnight';
+
+  const serialized = JSON.stringify({ order, pinned, gridAspect, gridLayout, gridGap, profileTheme });
+
+  if (existing) {
+    db.prepare('UPDATE social_profiles SET post_order = ?, updated_at = CURRENT_TIMESTAMP WHERE profile_key = ?').run(serialized, profileKey);
+  } else {
+    const summary = resolveSocialProfileSummary(profileKey, profileKey);
+    const fallbackUsername = findUniqueHandle(summary.username, profileKey);
+    db.prepare(`
+      INSERT INTO social_profiles (profile_key, display_name, username, role, bio, location, post_order, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `).run(profileKey, summary.displayName, fallbackUsername, summary.role, summary.bio || '', summary.location || '', serialized);
+  }
+
+  res.json({ success: true, order, pinned, gridAspect, gridLayout, gridGap, profileTheme });
+});
+
+// Check Live Username Availability (@handle uniqueness)
+app.get('/api/v1/social/username-check', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const normalized = normalizeRequestedHandle(String(req.query.username || ''));
+  if (!normalized || normalized.length < 4) {
+    return res.json({
+      username: normalized,
+      valid: false,
+      available: false,
+      error: 'Username must be at least 3 characters (letters, numbers, _ or .)'
+    });
+  }
+  const taken = viewerKey
+    ? db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?) AND profile_key != ?').get(normalized, viewerKey)
+    : db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?)').get(normalized);
+  if (taken) {
+    return res.json({
+      username: normalized,
+      valid: true,
+      available: false,
+      suggestion: findUniqueHandle(normalized, viewerKey || undefined),
+      error: `${normalized} is already taken`
+    });
+  }
+  return res.json({ username: normalized, valid: true, available: true });
+});
+
+// Create / Update Own Social Profile (Enforces Unique @Username)
+app.put('/api/v1/social/profile', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'You can only edit your own profile' });
+  const tokenUser = resolved.tokenUser;
+  const profileKey = resolved.key || '';
+  const displayName = String(req.body.displayName || tokenUser?.name || '').trim().slice(0, 60);
+  const rawUsername = String(req.body.username || '').trim();
+  const bio = String(req.body.bio || '').trim().slice(0, 240);
+  const location = String(req.body.location || '').trim().slice(0, 80);
+
+  if (!profileKey) return res.status(400).json({ error: 'profileKey is required' });
+  if (!displayName) return res.status(400).json({ error: 'Display Name is required' });
+
+  let username = rawUsername
+    ? normalizeRequestedHandle(rawUsername)
+    : buildUniqueHandleFromName(displayName, profileKey);
+
+  if (!username || username.length < 4) {
+    return res.status(400).json({ error: 'Username must be at least 3 characters after @ (letters, numbers, _ or .).' });
+  }
+
+  const existingOwner = db.prepare('SELECT profile_key FROM social_profiles WHERE LOWER(username) = LOWER(?) AND profile_key != ?').get(username, profileKey) as any;
+  if (existingOwner) {
+    const suggestion = findUniqueHandle(username, profileKey);
+    return res.status(409).json({
+      error: `Username ${username} is already taken. Try ${suggestion}`,
+      suggestion
+    });
+  }
+
+  const role = tokenUser?.role || 'member';
+
+  db.transaction(() => {
+    db.prepare(`
+      INSERT INTO social_profiles (profile_key, display_name, username, role, bio, location, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(profile_key) DO UPDATE SET
+        display_name = excluded.display_name,
+        username = excluded.username,
+        role = excluded.role,
+        bio = excluded.bio,
+        location = excluded.location,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(profileKey, displayName, username, role, bio || null, location || null);
+
+    if (tokenUser?.id) {
+      db.prepare('UPDATE social_posts SET author_name = ? WHERE author_id = ?').run(displayName, profileKey);
+    } else {
+      db.prepare('UPDATE social_posts SET author_name = ? WHERE author_id IS NULL AND owner_key = ?').run(displayName, profileKey);
+    }
+  })();
+
+  const updated = resolveSocialProfileSummary(profileKey, profileKey);
+  res.json({
+    ...updated,
+    posts: updated.posts.map(p => formatSocialPost(p, profileKey, profileKey))
+  });
+});
+
+// Upload / Update Social Profile Avatar Photo
+app.post('/api/v1/social/profile/avatar', upload.single('avatar'), async (req: Request, res: Response) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'Please select an avatar image' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
+  if (resolved.unauthorized || !resolved.key) {
+    fs.unlink(file.path, () => { });
+    return res.status(401).json({ error: 'You can only update your own avatar' });
+  }
+
+  const profileKey = resolved.key;
+  const tokenUser = resolved.tokenUser;
+
+  try {
+    const processed = await MediaService.processImage(file.path, file.originalname, { watermark: false, scope: 'social' });
+    fs.unlink(file.path, () => { });
+
+    const avatarKey = processed.thumbnailKey || processed.previewKey;
+    const displayName = String(tokenUser?.name || req.body.displayName || 'PixLix Member').trim().slice(0, 60);
+    db.prepare(`
+      INSERT INTO social_profiles (profile_key, display_name, username, role, avatar_key, updated_at)
+      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(profile_key) DO UPDATE SET
+        avatar_key = excluded.avatar_key,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(profileKey, displayName, buildUniqueHandleFromName(displayName, profileKey), tokenUser?.role || 'member', avatarKey);
+
+    const updated = resolveSocialProfileSummary(profileKey, profileKey);
+    res.json({
+      ...updated,
+      posts: updated.posts.map(p => formatSocialPost(p, profileKey, profileKey))
+    });
+  } catch (err: any) {
+    fs.unlink(file.path, () => { });
+    res.status(500).json({ error: err.message || 'Avatar upload failed' });
+  }
+});
+
+// ==========================================
+// 9A-CALL. PING VOICE & VIDEO CALLING (WebRTC SIGNALING)
+// ==========================================
+
+function formatPingCallRow(row: any, viewerKey?: string) {
+  if (!row) return null;
+  const caller = resolveSocialProfileSummary(row.caller_key, viewerKey);
+  const callee = resolveSocialProfileSummary(row.callee_key, viewerKey);
+  const parseIce = (raw?: string | null) => {
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  };
+  let offerSdp: any = null;
+  let answerSdp: any = null;
+  try {
+    if (row.offer_sdp) offerSdp = JSON.parse(row.offer_sdp);
+  } catch { }
+  try {
+    if (row.answer_sdp) answerSdp = JSON.parse(row.answer_sdp);
+  } catch { }
+
+  return {
+    id: row.id,
+    callerKey: row.caller_key,
+    calleeKey: row.callee_key,
+    callType: row.call_type === 'video' ? 'video' : 'audio',
+    status: row.status,
+    offerSdp,
+    answerSdp,
+    callerIce: parseIce(row.caller_ice),
+    calleeIce: parseIce(row.callee_ice),
+    startedAt: row.started_at,
+    answeredAt: row.answered_at,
+    endedAt: row.ended_at,
+    caller: {
+      profileKey: caller.profileKey,
+      displayName: caller.displayName,
+      username: caller.username,
+      avatarUrl: caller.avatarUrl
+    },
+    callee: {
+      profileKey: callee.profileKey,
+      displayName: callee.displayName,
+      username: callee.username,
+      avatarUrl: callee.avatarUrl
+    }
+  };
+}
+
+app.post('/api/v1/social/calls/initiate', authMiddleware, (req: Request, res: Response) => {
+  const callerKey = req.user!.id;
+  const calleeKey = String(req.body.calleeKey || '').trim();
+  const callType = req.body.callType === 'video' ? 'video' : 'audio';
+  const offerSdp = req.body.offerSdp;
+
+  if (!calleeKey || calleeKey === callerKey) {
+    return res.status(400).json({ error: 'Valid call recipient is required' });
+  }
+  if (!offerSdp) {
+    return res.status(400).json({ error: 'WebRTC offerSdp is required' });
+  }
+
+  db.prepare(`
+    UPDATE ping_calls
+    SET status = 'missed', ended_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+    WHERE status = 'ringing' AND (
+      (caller_key = ? AND callee_key = ?) OR
+      (caller_key = ? AND callee_key = ?) OR
+      caller_key = ? OR callee_key = ?
+    )
+  `).run(callerKey, calleeKey, calleeKey, callerKey, callerKey, calleeKey);
+
+  const callerSummary = resolveSocialProfileSummary(callerKey);
+  const calleeSummary = resolveSocialProfileSummary(calleeKey);
+  const callId = `call_${uuidv4().slice(0, 10)}`;
+
+  db.prepare(`
+    INSERT INTO ping_calls (id, caller_key, callee_key, call_type, status, offer_sdp, caller_ice, callee_ice, caller_name, callee_name)
+    VALUES (?, ?, ?, ?, 'ringing', ?, '[]', '[]', ?, ?)
+  `).run(
+    callId,
+    callerKey,
+    calleeKey,
+    callType,
+    JSON.stringify(offerSdp),
+    callerSummary.displayName,
+    calleeSummary.displayName
+  );
+
+  const row = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(callId);
+  res.status(201).json({ call: formatPingCallRow(row, callerKey) });
+});
+
+app.get('/api/v1/social/calls/incoming', authMiddleware, (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const row = db.prepare(`
+    SELECT * FROM ping_calls
+    WHERE callee_key = ? AND status = 'ringing'
+      AND updated_at >= datetime('now', '-65 seconds')
+    ORDER BY started_at DESC
+    LIMIT 1
+  `).get(userId) as any;
+
+  res.json({ call: row ? formatPingCallRow(row, userId) : null });
+});
+
+app.get('/api/v1/social/calls/:callId', authMiddleware, (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const row = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(req.params.callId) as any;
+  if (!row) return res.status(404).json({ error: 'Call session not found' });
+  if (row.caller_key !== userId && row.callee_key !== userId) {
+    return res.status(403).json({ error: 'Not authorized for this call' });
+  }
+  res.json({ call: formatPingCallRow(row, userId) });
+});
+
+app.post('/api/v1/social/calls/:callId/signal', authMiddleware, (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const row = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(req.params.callId) as any;
+  if (!row) return res.status(404).json({ error: 'Call session not found' });
+  if (row.caller_key !== userId && row.callee_key !== userId) {
+    return res.status(403).json({ error: 'Not authorized for this call' });
+  }
+
+  const candidate = req.body.candidate;
+  if (!candidate) return res.status(400).json({ error: 'ICE candidate is required' });
+
+  const isCaller = row.caller_key === userId;
+  const col = isCaller ? 'caller_ice' : 'callee_ice';
+  let list: any[] = [];
+  try {
+    const parsed = JSON.parse(row[col] || '[]');
+    if (Array.isArray(parsed)) list = parsed;
+  } catch { }
+  list.push(candidate);
+
+  db.prepare(`UPDATE ping_calls SET ${col} = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(
+    JSON.stringify(list.slice(-40)),
+    row.id
+  );
+  res.json({ success: true });
+});
+
+app.post('/api/v1/social/calls/:callId/answer', authMiddleware, (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const row = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(req.params.callId) as any;
+  if (!row) return res.status(404).json({ error: 'Call session not found' });
+  if (row.callee_key !== userId) {
+    return res.status(403).json({ error: 'Only the recipient can answer this call' });
+  }
+  const { answerSdp } = req.body;
+  if (!answerSdp) return res.status(400).json({ error: 'answerSdp is required' });
+
+  db.prepare(`
+    UPDATE ping_calls
+    SET status = 'active', answer_sdp = ?, answered_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(JSON.stringify(answerSdp), row.id);
+
+  const updated = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(row.id);
+  res.json({ call: formatPingCallRow(updated, userId) });
+});
+
+app.post('/api/v1/social/calls/:callId/end', authMiddleware, (req: Request, res: Response) => {
+  const userId = req.user!.id;
+  const row = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(req.params.callId) as any;
+  if (!row) return res.status(404).json({ error: 'Call session not found' });
+  if (row.caller_key !== userId && row.callee_key !== userId) {
+    return res.status(403).json({ error: 'Not authorized to end this call' });
+  }
+
+  const alreadyFinal = row.status === 'ended' || row.status === 'declined' || row.status === 'missed';
+  const nextStatus = alreadyFinal
+    ? row.status
+    : req.body.reason === 'declined'
+      ? 'declined'
+      : req.body.reason === 'missed'
+        ? 'missed'
+        : row.status === 'ringing' && row.caller_key === userId
+          ? 'missed'
+          : 'ended';
+
+  if (!alreadyFinal) {
+    db.prepare(`
+      UPDATE ping_calls
+      SET status = ?, ended_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(nextStatus, row.id);
+
+    const durSec = Math.max(0, Math.round(Number(req.body.durationSeconds || 0)));
+    const mm = String(Math.floor(durSec / 60)).padStart(2, '0');
+    const ss = String(durSec % 60).padStart(2, '0');
+    const isVid = row.call_type === 'video';
+    const icon = isVid ? '📹' : '📞';
+    const label = isVid ? 'Video Call' : 'Voice Call';
+    const summaryText =
+      nextStatus === 'declined'
+        ? `${icon} ${label} • Declined`
+        : nextStatus === 'missed'
+          ? `${icon} Missed ${label}`
+          : `${icon} ${label}${durSec > 0 ? ` • ${mm}:${ss}` : ''}`;
+
+    const callerSummary = resolveSocialProfileSummary(row.caller_key);
+    const calleeSummary = resolveSocialProfileSummary(row.callee_key);
+    try {
+      db.prepare(`
+        INSERT INTO social_messages (id, sender_key, recipient_key, sender_name, recipient_name, body, read_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      `).run(
+        `msg_${uuidv4().slice(0, 10)}`,
+        row.caller_key,
+        row.callee_key,
+        callerSummary.displayName,
+        calleeSummary.displayName,
+        summaryText
+      );
+    } catch { }
+  }
+
+  const updated = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(row.id);
+  res.json({ success: true, call: formatPingCallRow(updated, userId) });
+});
+
+// ==========================================
+// 9B. SOCIAL DIRECT MESSAGES (1-on-1 CHAT + VANISH / 24H / NORMAL)
+// ==========================================
+
+type ChatThreadMode = 'normal' | '24h' | 'vanish';
+
+function normalizeChatMode(raw: any): ChatThreadMode {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === '24h' || clean === 'vanish') return clean;
+  return 'normal';
+}
+
+function canonicalChatThreadKey(k1: string, k2: string): string {
+  return [String(k1 || '').trim(), String(k2 || '').trim()].sort().join('::');
+}
+
+function getChatThreadMode(k1: string, k2: string): ChatThreadMode {
+  const row = db.prepare('SELECT chat_mode FROM social_chat_threads WHERE thread_key = ?').get(canonicalChatThreadKey(k1, k2)) as { chat_mode?: string } | undefined;
+  return normalizeChatMode(row?.chat_mode);
+}
+
+function cleanupDirectMessageFiles(msg: any) {
+  if (!msg?.attachment_meta) return;
+  try {
+    const raw = typeof msg.attachment_meta === 'string' ? JSON.parse(msg.attachment_meta) : msg.attachment_meta;
+    if (!raw) return;
+    cleanupMediaFiles({
+      object_key: raw.object_key,
+      thumbnail_key: raw.thumbnail_key,
+      preview_key: raw.preview_key,
+      stream_preview_key: raw.stream_preview_key
+    }, 'social');
+  } catch { }
+}
+
+function purgeExpiredDirectMessages() {
+  try {
+    const expired = db.prepare(`
+      SELECT id, attachment_meta FROM social_messages
+      WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')
+    `).all() as any[];
+    for (const row of expired) cleanupDirectMessageFiles(row);
+    db.prepare(`
+      DELETE FROM social_messages
+      WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')
+    `).run();
+  } catch { }
+}
+
+function purgeSeenVanishMessages(k1: string, k2: string): number {
+  try {
+    const rows = db.prepare(`
+      SELECT id, attachment_meta FROM social_messages
+      WHERE chat_mode = 'vanish'
+        AND read_at IS NOT NULL
+        AND (
+          (sender_key = ? AND recipient_key = ?)
+          OR (sender_key = ? AND recipient_key = ?)
+        )
+    `).all(k1, k2, k2, k1) as any[];
+    for (const row of rows) cleanupDirectMessageFiles(row);
+    const info = db.prepare(`
+      DELETE FROM social_messages
+      WHERE chat_mode = 'vanish'
+        AND read_at IS NOT NULL
+        AND (
+          (sender_key = ? AND recipient_key = ?)
+          OR (sender_key = ? AND recipient_key = ?)
+        )
+    `).run(k1, k2, k2, k1);
+    return Number(info?.changes || 0);
+  } catch {
+    return 0;
+  }
+}
+
+app.get('/api/v1/social/messages/inbox', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.query.viewerKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required to view inbox' });
+  const viewerKey = resolved.key || '';
+  if (!viewerKey) return res.status(400).json({ error: 'viewerKey is required' });
+
+  purgeExpiredDirectMessages();
+
+  const allMsgs = db.prepare(`
+    SELECT * FROM social_messages
+    WHERE (sender_key = ? AND COALESCE(hidden_by_sender, 0) = 0)
+       OR (recipient_key = ? AND COALESCE(hidden_by_recipient, 0) = 0)
+    ORDER BY created_at DESC
+  `).all(viewerKey, viewerKey) as any[];
+
+  const threadMap = new Map<string, { lastMsg: any; unreadCount: number }>();
+  let totalUnread = 0;
+
+  for (const m of allMsgs) {
+    const partnerKey = m.sender_key === viewerKey ? m.recipient_key : m.sender_key;
+    const isUnread = m.recipient_key === viewerKey && !m.read_at;
+    if (isUnread) totalUnread++;
+    const existing = threadMap.get(partnerKey);
+    if (!existing) {
+      threadMap.set(partnerKey, { lastMsg: m, unreadCount: isUnread ? 1 : 0 });
+    } else if (isUnread) {
+      existing.unreadCount += 1;
+    }
+  }
+
+  const threads = Array.from(threadMap.entries()).map(([partnerKey, info]) => {
+    const summary = resolveSocialProfileSummary(partnerKey, viewerKey);
+    return {
+      partnerKey,
+      displayName: summary.displayName,
+      username: summary.username,
+      role: summary.role,
+      avatarUrl: summary.avatarUrl,
+      lastMessage:
+        info.lastMsg.body ||
+        (info.lastMsg.location_meta
+          ? '📍 Shared a location'
+          : info.lastMsg.attachment_meta
+            ? '📎 Sent an attachment'
+            : ''),
+      lastSenderKey: info.lastMsg.sender_key,
+      lastAt: info.lastMsg.created_at,
+      unreadCount: info.unreadCount,
+      chatMode: getChatThreadMode(viewerKey, partnerKey)
+    };
+  });
+
+  res.json({ totalUnread, threads });
+});
+
+app.get('/api/v1/social/messages/thread/:partnerKey', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.query.viewerKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required to read messages' });
+  const viewerKey = resolved.key || '';
+  const partnerKey = decodeURIComponent(String(req.params.partnerKey || '')).trim();
+  if (!viewerKey || !partnerKey) {
+    return res.status(400).json({ error: 'viewerKey and partnerKey are required' });
+  }
+
+  purgeExpiredDirectMessages();
+
+  db.prepare(`
+    UPDATE social_messages
+    SET read_at = CURRENT_TIMESTAMP
+    WHERE sender_key = ? AND recipient_key = ? AND read_at IS NULL
+  `).run(partnerKey, viewerKey);
+
+  const messages = db.prepare(`
+    SELECT * FROM social_messages
+    WHERE (sender_key = ? AND recipient_key = ? AND COALESCE(hidden_by_sender, 0) = 0)
+       OR (sender_key = ? AND recipient_key = ? AND COALESCE(hidden_by_recipient, 0) = 0)
+    ORDER BY created_at ASC
+    LIMIT 200
+  `).all(viewerKey, partnerKey, partnerKey, viewerKey);
+
+  const partner = resolveSocialProfileSummary(partnerKey, viewerKey);
+  const chatMode = getChatThreadMode(viewerKey, partnerKey);
+  res.json({
+    partner: {
+      profileKey: partner.profileKey,
+      displayName: partner.displayName,
+      username: partner.username,
+      role: partner.role,
+      avatarUrl: partner.avatarUrl,
+      isFollowing: partner.isFollowing
+    },
+    chatMode,
+    messages: (messages as any[]).map(formatDirectMessage)
+  });
+});
+
+// Switch Chat Thread Mode: normal | 24h | vanish
+app.put('/api/v1/social/messages/thread/:partnerKey/mode', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
+  if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
+  const viewerKey = resolved.key;
+  const partnerKey = decodeURIComponent(String(req.params.partnerKey || '')).trim();
+  if (!partnerKey) return res.status(400).json({ error: 'partnerKey is required' });
+
+  const nextMode = normalizeChatMode(req.body.mode);
+  const prevMode = getChatThreadMode(viewerKey, partnerKey);
+  let vanishedCleared = 0;
+  if (prevMode === 'vanish' && nextMode !== 'vanish') {
+    vanishedCleared = purgeSeenVanishMessages(viewerKey, partnerKey);
+  }
+
+  const threadKey = canonicalChatThreadKey(viewerKey, partnerKey);
+  db.prepare(`
+    INSERT INTO social_chat_threads (thread_key, chat_mode, updated_by, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(thread_key) DO UPDATE SET
+      chat_mode = excluded.chat_mode,
+      updated_by = excluded.updated_by,
+      updated_at = CURRENT_TIMESTAMP
+  `).run(threadKey, nextMode, viewerKey);
+
+  res.json({ success: true, chatMode: nextMode, vanishedCleared });
+});
+
+// Auto-clear Seen Vanish Messages when leaving or clearing a Vanish chat
+app.post('/api/v1/social/messages/thread/:partnerKey/vanish-cleanup', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body?.viewerKey || req.query.viewerKey);
+  if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
+  const viewerKey = resolved.key;
+  const partnerKey = decodeURIComponent(String(req.params.partnerKey || '')).trim();
+  if (!partnerKey) return res.status(400).json({ error: 'partnerKey is required' });
+
+  purgeExpiredDirectMessages();
+  const cleared = purgeSeenVanishMessages(viewerKey, partnerKey);
+  res.json({ success: true, cleared });
+});
+
+app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, res: Response) => {
+  const uploadedFile = req.file;
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body?.senderKey);
+  if (resolved.unauthorized) {
+    if (uploadedFile?.path) fs.unlink(uploadedFile.path, () => { });
+    return res.status(401).json({ error: 'Authentication required to send messages' });
+  }
+  const tokenUser = resolved.tokenUser;
+  const senderKey = resolved.key || '';
+  const senderName = String(tokenUser?.name || req.body?.senderName || 'PixLix Member').trim().slice(0, 60);
+  const recipientKey = String(req.body?.recipientKey || '').trim();
+  const recipientName = String(req.body?.recipientName || 'PixLix Member').trim().slice(0, 60);
+  const sharedPostId = req.body?.sharedPostId ? String(req.body.sharedPostId).trim() : null;
+
+  let locationMetaStr: string | null = null;
+  if (req.body?.location) {
+    try {
+      const rawLoc = typeof req.body.location === 'string' ? JSON.parse(req.body.location) : req.body.location;
+      const lat = rawLoc?.lat !== undefined && rawLoc?.lat !== null && rawLoc?.lat !== '' ? Number(rawLoc.lat) : null;
+      const lng = rawLoc?.lng !== undefined && rawLoc?.lng !== null && rawLoc?.lng !== '' ? Number(rawLoc.lng) : null;
+      const label = String(rawLoc?.label || '').trim().slice(0, 120);
+      const address = String(rawLoc?.address || '').trim().slice(0, 240);
+      if ((lat !== null && Number.isFinite(lat) && lng !== null && Number.isFinite(lng)) || label || address) {
+        locationMetaStr = JSON.stringify({
+          lat: lat !== null && Number.isFinite(lat) ? Number(lat.toFixed(6)) : null,
+          lng: lng !== null && Number.isFinite(lng) ? Number(lng.toFixed(6)) : null,
+          label: label || (lat !== null ? 'Shared Location' : 'Pinned Place'),
+          address,
+          isLive: Boolean(rawLoc?.isLive)
+        });
+      }
+    } catch { }
+  }
+
+  let body = String(req.body?.body || (sharedPostId ? 'Shared a post' : '')).trim().slice(0, 1000);
+
+  if (!senderKey || !recipientKey) {
+    if (uploadedFile?.path) fs.unlink(uploadedFile.path, () => { });
+    return res.status(400).json({ error: 'senderKey and recipientKey are required' });
+  }
+  if (senderKey === recipientKey) {
+    if (uploadedFile?.path) fs.unlink(uploadedFile.path, () => { });
+    return res.status(400).json({ error: 'You cannot send a message to yourself' });
+  }
+  if (!body && !sharedPostId && !uploadedFile && !locationMetaStr) {
+    return res.status(400).json({ error: 'Message text, attachment, or location cannot be empty' });
+  }
+
+  const msgId = `msg_${uuidv4().slice(0, 10)}`;
+  let attachmentMetaStr: string | null = null;
+
+  try {
+    if (uploadedFile) {
+      const ext = path.extname(uploadedFile.originalname).toLowerCase();
+      const mime = String(uploadedFile.mimetype || '').toLowerCase();
+      const isImg = mime.startsWith('image/') && !mime.includes('svg');
+      const isAud = mime.startsWith('audio/') || ['.mp3', '.m4a', '.wav', '.aac', '.ogg', '.flac', '.opus'].includes(ext);
+      const isVid = !isAud && (mime.startsWith('video/') || VIDEO_EXTS.has(ext));
+
+      if (isVid) {
+        const asset = await MediaService.processVideo(
+          uploadedFile.path,
+          uploadedFile.originalname,
+          null,
+          {},
+          (compressedKey) => {
+            try {
+              const row = db.prepare('SELECT attachment_meta FROM social_messages WHERE id = ?').get(msgId) as any;
+              if (row?.attachment_meta) {
+                const parsed = JSON.parse(row.attachment_meta);
+                parsed.stream_preview_key = compressedKey;
+                db.prepare('UPDATE social_messages SET attachment_meta = ? WHERE id = ?').run(JSON.stringify(parsed), msgId);
+              }
+            } catch { }
+          },
+          'social'
+        );
+        attachmentMetaStr = JSON.stringify({
+          kind: 'video',
+          fileName: uploadedFile.originalname,
+          mimeType: MediaService.getMimeType(uploadedFile.originalname, uploadedFile.mimetype),
+          size: asset.originalSize || uploadedFile.size,
+          width: asset.width,
+          height: asset.height,
+          duration: asset.duration || 0,
+          object_key: asset.objectKey,
+          thumbnail_key: asset.thumbnailKey,
+          preview_key: asset.previewKey,
+          stream_preview_key: null
+        });
+      } else if (isImg) {
+        const asset = await MediaService.processImage(uploadedFile.path, uploadedFile.originalname, { watermark: false, scope: 'social' });
+        attachmentMetaStr = JSON.stringify({
+          kind: 'image',
+          fileName: uploadedFile.originalname,
+          mimeType: MediaService.getMimeType(uploadedFile.originalname, uploadedFile.mimetype),
+          size: asset.originalSize || uploadedFile.size,
+          width: asset.width,
+          height: asset.height,
+          object_key: asset.objectKey,
+          thumbnail_key: asset.thumbnailKey,
+          preview_key: asset.previewKey
+        });
+      } else {
+        const safeExt = ext.replace(/[^.a-z0-9]/gi, '').slice(0, 10) || '';
+        const docKey = `${Date.now()}_${uuidv4().slice(0, 12)}_chat${safeExt}`;
+        const destOrig = path.join(MEDIA_SCOPE_DIRS.social.originals, docKey);
+        await MediaService.moveFileSafe(uploadedFile.path, destOrig);
+        attachmentMetaStr = JSON.stringify({
+          kind: isAud ? 'audio' : 'file',
+          fileName: uploadedFile.originalname,
+          mimeType: uploadedFile.mimetype || 'application/octet-stream',
+          size: uploadedFile.size,
+          object_key: docKey
+        });
+      }
+      if (fs.existsSync(uploadedFile.path)) fs.unlink(uploadedFile.path, () => { });
+    }
+
+    db.prepare(`
+      INSERT OR IGNORE INTO social_profiles (profile_key, display_name, username, role)
+      VALUES (?, ?, ?, ?)
+    `).run(senderKey, senderName, buildUniqueHandleFromName(senderName, senderKey), tokenUser?.role || 'member');
+
+    const chatMode: ChatThreadMode = req.body?.chatMode
+      ? normalizeChatMode(req.body.chatMode)
+      : getChatThreadMode(senderKey, recipientKey);
+
+    db.prepare(`
+      INSERT INTO social_messages (
+        id, sender_key, recipient_key, sender_name, recipient_name, body, shared_post_id, chat_mode, expires_at, attachment_meta, location_meta
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        CASE WHEN ? = '24h' THEN datetime('now', '+24 hours') ELSE NULL END,
+        ?, ?
+      )
+    `).run(msgId, senderKey, recipientKey, senderName, recipientName, body, sharedPostId, chatMode, chatMode, attachmentMetaStr, locationMetaStr);
+
+    const created = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgId);
+    res.status(201).json(formatDirectMessage(created));
+  } catch (err: any) {
+    if (uploadedFile?.path && fs.existsSync(uploadedFile.path)) fs.unlink(uploadedFile.path, () => { });
+    res.status(500).json({ error: err.message || 'Failed to send ping message' });
+  }
+});
+
+// Stream or Download Chat Message Attachment
+app.get('/api/v1/social/messages/:msgId/attachment', (req: Request, res: Response) => {
+  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+  if (!msg || !msg.attachment_meta) {
+    return res.status(404).json({ error: 'Attachment not found' });
+  }
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.query.actorKey);
+  if (resolved.key && msg.sender_key !== resolved.key && msg.recipient_key !== resolved.key && resolved.tokenUser?.role !== 'admin') {
+    return res.status(403).json({ error: 'Not authorized to access this chat attachment' });
+  }
+
+  let raw: any = null;
+  try {
+    raw = typeof msg.attachment_meta === 'string' ? JSON.parse(msg.attachment_meta) : msg.attachment_meta;
+  } catch { }
+  if (!raw?.object_key) {
+    return res.status(404).json({ error: 'Attachment file missing' });
+  }
+
+  const isDownload = req.query.download === '1' || req.query.download === 'true';
+  if (!isDownload && raw.kind === 'video' && raw.stream_preview_key) {
+    const streamPath = resolveStorageFile('previews', raw.stream_preview_key, 'social');
+    if (streamPath) {
+      return MediaService.streamFileWithRange(req, res, streamPath, 'video/mp4');
+    }
+  }
+
+  const filePath = resolveStorageFileOrDefault('originals', raw.object_key, 'social');
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'Attachment file missing from storage' });
+  }
+  return MediaService.streamFileWithRange(
+    req,
+    res,
+    filePath,
+    raw.mimeType || 'application/octet-stream',
+    isDownload ? (raw.fileName || 'attachment') : undefined
+  );
+});
+
+// Edit Own Direct Message
+app.put('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
+  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+  if (!msg) return res.status(404).json({ error: 'Message not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.actorKey);
+  if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
+  if (msg.sender_key !== resolved.key) {
+    return res.status(403).json({ error: 'You can only edit your own messages' });
+  }
+
+  const nextBody = String(req.body.body || '').trim().slice(0, 1000);
+  if (!nextBody) {
+    return res.status(400).json({ error: 'Message text cannot be empty' });
+  }
+
+  db.prepare(`
+    UPDATE social_messages
+    SET body = ?, edited_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(nextBody, msg.id);
+
+  const updated = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msg.id);
+  res.json(formatDirectMessage(updated));
+});
+
+// Toggle Heart Reaction on a Direct Message
+app.post('/api/v1/social/messages/:msgId/like', (req: Request, res: Response) => {
+  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+  if (!msg) return res.status(404).json({ error: 'Message not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.actorKey);
+  if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
+  if (msg.sender_key !== resolved.key && msg.recipient_key !== resolved.key) {
+    return res.status(403).json({ error: 'Not a participant in this conversation' });
+  }
+
+  const nextLiked = msg.liked_by_recipient ? 0 : 1;
+  db.prepare('UPDATE social_messages SET liked_by_recipient = ? WHERE id = ?').run(nextLiked, msg.id);
+  res.json({ liked: Boolean(nextLiked), id: msg.id });
+});
+
+// Delete Message (?scope=me for Delete for Me | ?scope=forever for Permanent Delete for Everyone)
+app.delete('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
+  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+  if (!msg) return res.status(404).json({ error: 'Message not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.query.actorKey || req.body?.actorKey);
+  if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
+
+  const actorKey = resolved.key;
+  const scope = String(req.query.scope || req.body?.scope || 'forever').toLowerCase() === 'me' ? 'me' : 'forever';
+
+  if (scope === 'me') {
+    if (msg.sender_key !== actorKey && msg.recipient_key !== actorKey) {
+      return res.status(403).json({ error: 'Not a participant in this conversation' });
+    }
+    if (msg.sender_key === actorKey) {
+      db.prepare('UPDATE social_messages SET hidden_by_sender = 1 WHERE id = ?').run(msg.id);
+    } else {
+      db.prepare('UPDATE social_messages SET hidden_by_recipient = 1 WHERE id = ?').run(msg.id);
+    }
+    const refreshed = db.prepare('SELECT hidden_by_sender, hidden_by_recipient FROM social_messages WHERE id = ?').get(msg.id) as any;
+    if (refreshed && refreshed.hidden_by_sender && refreshed.hidden_by_recipient) {
+      cleanupDirectMessageFiles(msg);
+      db.prepare('DELETE FROM social_messages WHERE id = ?').run(msg.id);
+    }
+    return res.json({ success: true, id: msg.id, scope: 'me' });
+  }
+
+  if (msg.sender_key !== actorKey && resolved.tokenUser?.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the sender can delete forever for everyone' });
+  }
+
+  cleanupDirectMessageFiles(msg);
+  db.prepare('DELETE FROM social_messages WHERE id = ?').run(msg.id);
+  res.json({ success: true, id: msg.id, scope: 'forever' });
+});
+
+// ==========================================
+// 9C. SOCIAL MOMENTS (24H STORIES - SEPARATE FROM POSTS)
+// ==========================================
+
+function formatMomentItem(m: any, viewerKey?: string, isAdmin = false) {
+  const profileKey = resolvePostProfileKey(m);
+  const savedProfile = db.prepare('SELECT display_name, username, avatar_key FROM social_profiles WHERE profile_key = ?').get(profileKey) as any;
+  const viewsRow = db.prepare('SELECT COUNT(*) as cnt FROM social_moment_views WHERE moment_id = ?').get(m.id) as { cnt: number };
+  const viewedRow = viewerKey
+    ? db.prepare('SELECT 1 as ok FROM social_moment_views WHERE moment_id = ? AND viewer_key = ?').get(m.id, viewerKey)
+    : null;
+  const isOwn = Boolean(
+    isAdmin ||
+    (viewerKey && m.author_id && m.author_id === viewerKey) ||
+    (viewerKey && !m.author_id && isGuestOwnKey(viewerKey) && m.owner_key === viewerKey)
+  );
+
+  let parsedStoryMeta: any = null;
+  if (m.story_meta) {
+    try {
+      const raw = typeof m.story_meta === 'string' ? JSON.parse(m.story_meta) : m.story_meta;
+      if (raw && typeof raw === 'object') parsedStoryMeta = raw;
+    } catch { }
+  }
+
+  return {
+    id: m.id,
+    profileKey,
+    author_id: m.author_id,
+    author_name: savedProfile?.display_name || m.author_name,
+    author_username: savedProfile?.username || buildUniqueHandleFromName(savedProfile?.display_name || m.author_name, profileKey),
+    author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+    author_role: m.author_role,
+    caption: m.caption,
+    storyMeta: parsedStoryMeta,
+    type: m.media_type,
+    media_type: m.media_type,
+    duration: m.duration || 0,
+    viewsCount: viewsRow?.cnt || 0,
+    viewedByMe: Boolean(viewedRow),
+    isOwn,
+    thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
+    previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+    streamUrl: `/api/v1/social/moments/${m.id}/stream`,
+    expires_at: m.expires_at,
+    created_at: m.created_at
+  };
+}
+
+// List active 24h Moments grouped by Creator (like Instagram Stories tray)
+app.get('/api/v1/social/moments', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const rows = db.prepare(`
+    SELECT * FROM social_moments
+    WHERE expires_at > ?
+    ORDER BY created_at ASC
+    LIMIT 200
+  `).all(nowIso) as any[];
+
+  const groupsMap = new Map<string, any>();
+  for (const row of rows) {
+    const item = formatMomentItem(row, viewerKey || undefined, tokenUser?.role === 'admin');
+    let group = groupsMap.get(item.profileKey);
+    if (!group) {
+      group = {
+        profileKey: item.profileKey,
+        author_name: item.author_name,
+        author_username: item.author_username,
+        author_avatar: item.author_avatar || item.thumbnailUrl || item.previewUrl,
+        author_role: item.author_role,
+        isOwnGroup: Boolean(viewerKey && item.profileKey === viewerKey),
+        hasUnseen: false,
+        latestAt: item.created_at,
+        items: []
+      };
+      groupsMap.set(item.profileKey, group);
+    }
+    group.items.push(item);
+    if (!item.viewedByMe) group.hasUnseen = true;
+    group.latestAt = item.created_at;
+    if (!group.author_avatar && (item.thumbnailUrl || item.previewUrl)) {
+      group.author_avatar = item.thumbnailUrl || item.previewUrl;
+    }
+  }
+
+  const groups = Array.from(groupsMap.values()).sort((a, b) => {
+    if (a.isOwnGroup !== b.isOwnGroup) return a.isOwnGroup ? -1 : 1;
+    if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+    return String(b.latestAt).localeCompare(String(a.latestAt));
+  });
+
+  res.json(groups);
+});
+
+// Upload a new 24h Moment (Story) — strictly separate from Feed Posts
+app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Response) => {
+  const allFiles = (req.files as Express.Multer.File[]) || [];
+  const mainFile = allFiles.find(f => f.fieldname === 'file' || f.fieldname === 'files');
+  const posterFile = allFiles.find(f => f.fieldname === 'poster' || f.fieldname === 'poster_0');
+
+  if (!mainFile) {
+    return res.status(400).json({ error: 'Please select a photo or short clip for your Moment' });
+  }
+
+  const tokenUser = extractTokenUser(req);
+  if (!tokenUser?.id) {
+    if (mainFile?.path) fs.unlink(mainFile.path, () => { });
+    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+    return res.status(401).json({ error: 'Please log in to add a Moment.' });
+  }
+  const authorName = (tokenUser?.name || req.body.authorName || 'PixLix Member').trim().slice(0, 60);
+  const authorRole = tokenUser?.role || 'member';
+  const ownerKey = '';
+  const caption = (req.body.caption || '').trim().slice(0, 300);
+
+  let meta: { width?: number; height?: number; duration?: number } = {};
+  if (req.body.metadata) {
+    try {
+      const parsed = JSON.parse(req.body.metadata);
+      meta = Array.isArray(parsed) ? (parsed[0] || {}) : parsed;
+    } catch { }
+  }
+
+  try {
+    const ext = path.extname(mainFile.originalname).toLowerCase();
+    const isVideo = mainFile.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
+    const momentId = `mom_${uuidv4().slice(0, 8)}`;
+    let inserted = false;
+    let readyStreamKey: string | null = null;
+
+    const assetDetails = isVideo
+      ? await MediaService.processVideo(mainFile.path, mainFile.originalname, posterFile?.path, meta, (compressedKey) => {
+        readyStreamKey = compressedKey;
+        if (inserted) {
+          try {
+            db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
+          } catch { }
+        }
+      }, 'social')
+      : await MediaService.processImage(mainFile.path, mainFile.originalname, { watermark: false, scope: 'social' });
+
+    fs.unlink(mainFile.path, () => { });
+    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+
+    const resolvedMime = MediaService.getMimeType(mainFile.originalname, mainFile.mimetype);
+    const finalSize = assetDetails.originalSize || mainFile.size;
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    let cleanStoryMeta: string | null = null;
+    if (req.body?.storyMeta) {
+      try {
+        const rawMeta = typeof req.body.storyMeta === 'string'
+          ? JSON.parse(req.body.storyMeta)
+          : req.body.storyMeta;
+        if (rawMeta && typeof rawMeta === 'object') {
+          const serialized = JSON.stringify({
+            look: typeof rawMeta.look === 'string' ? rawMeta.look.slice(0, 24) : 'natural',
+            storyText: typeof rawMeta.storyText === 'string' ? rawMeta.storyText.slice(0, 240) : '',
+            fontStyle: typeof rawMeta.fontStyle === 'string' ? rawMeta.fontStyle.slice(0, 24) : 'classic',
+            textColor: typeof rawMeta.textColor === 'string' ? rawMeta.textColor.slice(0, 24) : '#ffffff',
+            textBg: typeof rawMeta.textBg === 'string' ? rawMeta.textBg.slice(0, 24) : 'pill',
+            textPos: typeof rawMeta.textPos === 'string' ? rawMeta.textPos.slice(0, 24) : 'center',
+            mentions: Array.isArray(rawMeta.mentions)
+              ? rawMeta.mentions
+                .slice(0, 12)
+                .map((mt: any) => ({
+                  profileKey: typeof mt?.profileKey === 'string' ? mt.profileKey.slice(0, 80) : undefined,
+                  username: typeof mt?.username === 'string' ? mt.username.replace(/^@+/, '').slice(0, 40) : '',
+                  displayName: typeof mt?.displayName === 'string' ? mt.displayName.slice(0, 60) : undefined
+                }))
+                .filter((mt: any) => mt.username)
+              : [],
+            location: typeof rawMeta.location === 'string' ? rawMeta.location.slice(0, 80) : '',
+            musicMood: typeof rawMeta.musicMood === 'string' ? rawMeta.musicMood.slice(0, 80) : ''
+          });
+          if (serialized.length <= 2500) cleanStoryMeta = serialized;
+        }
+      } catch { }
+    }
+
+    db.prepare(`
+      INSERT INTO social_moments (
+        id, author_id, owner_key, author_name, author_role, caption, story_meta,
+        media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
+        mime_type, size, duration, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      momentId, tokenUser?.id || null, tokenUser?.id ? null : (ownerKey || null),
+      authorName, authorRole, caption || null, cleanStoryMeta,
+      isVideo ? 'video' : 'photo', assetDetails.objectKey, assetDetails.thumbnailKey,
+      assetDetails.previewKey, readyStreamKey, resolvedMime, finalSize,
+      assetDetails.duration || 0, expiresAt
+    );
+    inserted = true;
+
+    const authorProfileKey = tokenUser?.id || ownerKey || resolvePostProfileKey({ author_id: tokenUser?.id, owner_key: ownerKey, author_name: authorName });
+    db.prepare(`
+      INSERT OR IGNORE INTO social_profiles (profile_key, display_name, username, role)
+      VALUES (?, ?, ?, ?)
+    `).run(authorProfileKey, authorName, buildUniqueHandleFromName(authorName, authorProfileKey), authorRole);
+
+    const created = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
+    res.status(201).json(formatMomentItem(created, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
+  } catch (err: any) {
+    fs.unlink(mainFile.path, () => { });
+    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+    res.status(500).json({ error: err.message || 'Failed to upload moment' });
+  }
+});
+
+// Stream Moment Media
+app.get('/api/v1/social/moments/:id/stream', (req: Request, res: Response) => {
+  const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) return res.status(404).json({ error: 'Moment not found' });
+
+  const { filePath, mimeType } = resolveStreamFile({
+    type: m.media_type,
+    object_key: m.object_key,
+    mime_type: m.mime_type,
+    stream_preview_key: m.stream_preview_key
+  }, 'social');
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+});
+
+// Mark Moment Viewed
+app.post('/api/v1/social/moments/:id/view', (req: Request, res: Response) => {
+  const m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) return res.status(404).json({ error: 'Moment not found' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const viewerKey = resolved.key || '';
+  if (viewerKey) {
+    db.prepare('INSERT OR IGNORE INTO social_moment_views (moment_id, viewer_key) VALUES (?, ?)').run(m.id, viewerKey);
+  }
+  const cnt = (db.prepare('SELECT COUNT(*) as cnt FROM social_moment_views WHERE moment_id = ?').get(m.id) as { cnt: number })?.cnt || 0;
+  res.json({ viewsCount: cnt });
+});
+
+// Delete Own Moment (Strict Owner or Admin)
+app.delete('/api/v1/social/moments/:id', (req: Request, res: Response) => {
+  const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) return res.status(404).json({ error: 'Moment not found' });
+
+  const tokenUser = extractTokenUser(req);
+  const rawOwner = String(req.query.ownerKey || req.body?.ownerKey || '').trim();
+  let isAllowed = false;
+  if (tokenUser?.role === 'admin') {
+    isAllowed = true;
+  } else if (tokenUser?.id) {
+    isAllowed = Boolean(m.author_id && tokenUser.id === m.author_id);
+  } else if (isGuestOwnKey(rawOwner)) {
+    isAllowed = Boolean(!m.author_id && m.owner_key && rawOwner === m.owner_key);
+  }
+
+  if (!isAllowed) {
+    return res.status(403).json({ error: 'You can only delete your own moments' });
+  }
+
+  cleanupMediaFiles(m, 'social');
+  db.transaction(() => {
+    db.prepare('DELETE FROM social_moment_views WHERE moment_id = ?').run(m.id);
+    db.prepare('DELETE FROM social_moments WHERE id = ?').run(m.id);
+  })();
+  res.json({ success: true });
+});
+
+// Respond to a Fusion Collaboration Invite (Accept / Decline)
+app.post('/api/v1/social/fusions/:postId/respond', (req: Request, res: Response) => {
+  const postId = String(req.params.postId || '').trim();
+  const action = req.body.action === 'accept' ? 'accepted' : req.body.action === 'decline' ? 'declined' : '';
+  if (!action) return res.status(400).json({ error: 'action must be accept or decline' });
+
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.actorKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const actorKey = resolved.key || '';
+  if (!actorKey) return res.status(400).json({ error: 'actorKey is required' });
+
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+
+  const existing = db.prepare('SELECT id FROM social_fusions WHERE post_id = ? AND collaborator_key = ?').get(postId, actorKey) as any;
+  if (!existing) return res.status(404).json({ error: 'Fusion invite not found for this account' });
+
+  db.prepare(`
+    UPDATE social_fusions
+    SET status = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE post_id = ? AND collaborator_key = ?
+  `).run(action, postId, actorKey);
+
+  const updatedPost = formatSocialPost(post, actorKey, actorKey);
+  res.json({ success: true, status: action, post: updatedPost });
+});
+
+// Get Live Social Notifications (Follows, Post Likes, Comments, Moment Views, Pings, Fusion Invites)
+app.get('/api/v1/social/notifications', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  if (!viewerKey) {
+    return res.json({ items: [], unreadCount: 0, lastSeenAt: null });
+  }
+
+  const readRow = db.prepare('SELECT last_seen_at FROM social_notification_reads WHERE viewer_key = ?').get(viewerKey) as { last_seen_at?: string } | undefined;
+  const lastSeenIso = readRow?.last_seen_at || '1970-01-01 00:00:00';
+  const lastSeenMs = new Date(lastSeenIso.includes('T') ? lastSeenIso : lastSeenIso.replace(' ', 'T') + 'Z').getTime() || 0;
+
+  const actorCache = new Map<string, any>();
+  const getActor = (actorKey: string, fallbackName?: string) => {
+    if (!actorKey) {
+      return { profileKey: '', displayName: fallbackName || 'Pixligram Member', username: buildHandleFromName(fallbackName || 'Member'), avatarUrl: null, isFollowing: false };
+    }
+    if (actorCache.has(actorKey)) return actorCache.get(actorKey);
+    const summary = resolveSocialProfileSummary(actorKey, viewerKey);
+    actorCache.set(actorKey, summary);
+    return summary;
+  };
+
+  const toMs = (iso: string) => {
+    if (!iso) return 0;
+    const norm = iso.includes('T') ? iso : iso.replace(' ', 'T') + 'Z';
+    return new Date(norm).getTime() || 0;
+  };
+
+  const items: any[] = [];
+
+  // 1. Followers
+  const followRows = db.prepare(`
+    SELECT follower_key, follower_name, created_at
+    FROM social_follows
+    WHERE following_key = ? AND follower_key != ?
+    ORDER BY created_at DESC LIMIT 30
+  `).all(viewerKey, viewerKey) as any[];
+  for (const r of followRows) {
+    const actor = getActor(r.follower_key, r.follower_name);
+    items.push({
+      id: `notif_follow_${r.follower_key}_${r.created_at}`,
+      type: 'follow',
+      actorKey: r.follower_key,
+      actorName: actor.displayName || r.follower_name || 'Pixligram Member',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      isFollowingActor: Boolean(actor.isFollowing),
+      text: 'started following you',
+      createdAt: r.created_at,
+      unread: toMs(r.created_at) > lastSeenMs
+    });
+  }
+
+  // 2. Post / Vybe Likes
+  const likeRows = db.prepare(`
+    SELECT l.post_id, l.voter_key, l.created_at, p.media_type, p.thumbnail_key, p.preview_key
+    FROM social_likes l
+    JOIN social_posts p ON l.post_id = p.id
+    WHERE (p.author_id = ? OR p.owner_key = ?) AND l.voter_key != ?
+    ORDER BY l.created_at DESC LIMIT 30
+  `).all(viewerKey, viewerKey, viewerKey) as any[];
+  for (const r of likeRows) {
+    const actor = getActor(r.voter_key);
+    items.push({
+      id: `notif_like_${r.post_id}_${r.voter_key}`,
+      type: 'like',
+      actorKey: r.voter_key,
+      actorName: actor.displayName || 'Pixligram Member',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      postId: r.post_id,
+      mediaThumb: r.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${r.thumbnail_key}`
+        : r.preview_key
+          ? `/api/v1/storage/previews/${r.preview_key}`
+          : null,
+      text: r.media_type === 'video' ? 'liked your Vybe reel' : 'liked your post',
+      createdAt: r.created_at,
+      unread: toMs(r.created_at) > lastSeenMs
+    });
+  }
+
+  // 3. Comments on your Posts / Vybe
+  const commentRows = db.prepare(`
+    SELECT c.id, c.post_id, c.author_key, c.author_name, c.body, c.created_at, p.media_type, p.thumbnail_key, p.preview_key
+    FROM social_comments c
+    JOIN social_posts p ON c.post_id = p.id
+    WHERE (p.author_id = ? OR p.owner_key = ?) AND (c.author_key IS NULL OR c.author_key != ?)
+    ORDER BY c.created_at DESC LIMIT 30
+  `).all(viewerKey, viewerKey, viewerKey) as any[];
+  for (const r of commentRows) {
+    const actor = getActor(r.author_key || '', r.author_name);
+    items.push({
+      id: `notif_comment_${r.id}`,
+      type: 'comment',
+      actorKey: r.author_key || '',
+      actorName: actor.displayName || r.author_name || 'Pixligram Member',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      postId: r.post_id,
+      mediaThumb: r.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${r.thumbnail_key}`
+        : r.preview_key
+          ? `/api/v1/storage/previews/${r.preview_key}`
+          : null,
+      text: `commented: "${String(r.body || '').slice(0, 70)}"`,
+      createdAt: r.created_at,
+      unread: toMs(r.created_at) > lastSeenMs
+    });
+  }
+
+  // 4. 24h Moment Views
+  const momentViewRows = db.prepare(`
+    SELECT mv.moment_id, mv.viewer_key, mv.viewed_at, m.thumbnail_key, m.preview_key
+    FROM social_moment_views mv
+    JOIN social_moments m ON mv.moment_id = m.id
+    WHERE (m.author_id = ? OR m.owner_key = ?) AND mv.viewer_key != ?
+    ORDER BY mv.viewed_at DESC LIMIT 20
+  `).all(viewerKey, viewerKey, viewerKey) as any[];
+  for (const r of momentViewRows) {
+    const actor = getActor(r.viewer_key);
+    items.push({
+      id: `notif_moment_${r.moment_id}_${r.viewer_key}`,
+      type: 'moment_view',
+      actorKey: r.viewer_key,
+      actorName: actor.displayName || 'Pixligram Member',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      momentId: r.moment_id,
+      mediaThumb: r.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${r.thumbnail_key}`
+        : r.preview_key
+          ? `/api/v1/storage/previews/${r.preview_key}`
+          : null,
+      text: 'viewed your 24h Moment',
+      createdAt: r.viewed_at,
+      unread: toMs(r.viewed_at) > lastSeenMs
+    });
+  }
+
+  // 5. Pending Fusion Collaboration Invites (Direct Ping messages stay in Ping Inbox)
+  const fusionInviteRows = db.prepare(`
+    SELECT f.id, f.post_id, f.inviter_key, f.created_at, p.media_type, p.thumbnail_key, p.preview_key
+    FROM social_fusions f
+    JOIN social_posts p ON f.post_id = p.id
+    WHERE f.collaborator_key = ? AND f.status = 'pending'
+    ORDER BY f.created_at DESC LIMIT 20
+  `).all(viewerKey) as any[];
+  for (const r of fusionInviteRows) {
+    const actor = getActor(r.inviter_key);
+    items.push({
+      id: `notif_fusion_${r.id}`,
+      type: 'fusion_invite',
+      actorKey: r.inviter_key,
+      actorName: actor.displayName || 'Pixligram Member',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      postId: r.post_id,
+      mediaThumb: r.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${r.thumbnail_key}`
+        : r.preview_key
+          ? `/api/v1/storage/previews/${r.preview_key}`
+          : null,
+      text: r.media_type === 'video' ? 'invited you to a Vybe Fusion' : 'invited you to a Fusion post',
+      createdAt: r.created_at,
+      unread: true
+    });
+  }
+
+  // 7. Pending Studio Event Gallery Link Invites (by Customer @username)
+  const eventInviteRows = db.prepare(`
+    SELECT cei.id, cei.event_id, cei.studio_user_id, cei.updated_at, cei.created_at, e.title, e.public_event_code,
+      pp.studio_name,
+      (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL ORDER BY created_at DESC LIMIT 1) as cover_thumb
+    FROM customer_event_invites cei
+    JOIN events e ON cei.event_id = e.id
+    LEFT JOIN photographer_profiles pp ON cei.studio_user_id = pp.user_id
+    WHERE cei.customer_user_id = ? AND cei.status = 'pending' AND e.status != 'suspended'
+    ORDER BY cei.updated_at DESC LIMIT 20
+  `).all(viewerKey) as any[];
+  for (const r of eventInviteRows) {
+    const actor = getActor(r.studio_user_id, r.studio_name);
+    items.push({
+      id: `notif_evlink_${r.id}`,
+      type: 'event_link_invite',
+      eventId: r.event_id,
+      eventTitle: r.title,
+      eventCode: r.public_event_code,
+      actorKey: r.studio_user_id,
+      actorName: r.studio_name || actor.displayName || 'PixLix Studio',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      mediaThumb: r.cover_thumb ? `/api/v1/storage/thumbnails/${r.cover_thumb}` : null,
+      text: `invited you to link event gallery "${r.title}" (${r.public_event_code}) to your account`,
+      createdAt: r.updated_at || r.created_at,
+      unread: true
+    });
+  }
+
+  items.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+
+  // 8. Fit Check Super-Rating Earnings & Tips
+  const fcTipRows = db.prepare(`
+    SELECT t.id, t.post_id, t.tipper_key, t.tipper_name, t.amount_inr, t.super_rating, t.message, t.created_at,
+      p.media_type, p.thumbnail_key, p.preview_key
+    FROM fit_check_tips t
+    JOIN social_posts p ON t.post_id = p.id
+    WHERE t.creator_key = ? AND t.status = 'completed'
+    ORDER BY t.created_at DESC LIMIT 20
+  `).all(viewerKey) as any[];
+  for (const r of fcTipRows) {
+    const actor = getActor(r.tipper_key, r.tipper_name);
+    items.push({
+      id: `notif_fctip_${r.id}`,
+      type: 'fitcheck_tip',
+      actorKey: r.tipper_key,
+      actorName: actor.displayName || r.tipper_name || 'Pixligram Fan',
+      actorAvatar: actor.avatarUrl,
+      actorUsername: actor.username,
+      postId: r.post_id,
+      mediaThumb: r.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${r.thumbnail_key}`
+        : r.preview_key
+          ? `/api/v1/storage/previews/${r.preview_key}`
+          : null,
+      text: `sent ₹${r.amount_inr} Fit Check Super-Rate (${r.super_rating}/10 🔥)${r.message ? `: "${String(r.message).slice(0, 45)}"` : ''}`,
+      createdAt: r.created_at,
+      unread: toMs(r.created_at) > lastSeenMs
+    });
+  }
+
+  items.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+  const sliced = items.slice(0, 50);
+  const unreadCount = sliced.filter(i => i.unread).length;
+  res.json({ items: sliced, unreadCount, lastSeenAt: readRow?.last_seen_at || null });
+});
+
+// Mark Social Notifications as Seen
+app.post('/api/v1/social/notifications/read', (req: Request, res: Response) => {
+  const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
+  if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
+  const viewerKey = resolved.key || '';
+  if (!viewerKey) return res.status(400).json({ error: 'viewerKey is required' });
+
+  db.prepare(`
+    INSERT INTO social_notification_reads (viewer_key, last_seen_at)
+    VALUES (?, CURRENT_TIMESTAMP)
+    ON CONFLICT(viewer_key) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP
+  `).run(viewerKey);
+  res.json({ success: true });
+});
+
+// ==========================================
+// 9D. FC (FIT CHECK) RATINGS, TIPS & CREATOR WALLET
+// ==========================================
+
+app.post('/api/v1/social/posts/:id/fitcheck-rate', authMiddleware, (req: Request, res: Response) => {
+  const postId = String(req.params.id || '').trim();
+  const score = Math.round(Number(req.body.score));
+  if (!Number.isFinite(score) || score < 1 || score > 10) {
+    return res.status(400).json({ error: 'Fit Check score must be between 1 and 10' });
+  }
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+  if (!post) return res.status(404).json({ error: 'Fit Check post not found' });
+
+  db.prepare(`
+    INSERT INTO fit_check_ratings (id, post_id, rater_key, score, updated_at)
+    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(post_id, rater_key) DO UPDATE SET score = excluded.score, updated_at = CURRENT_TIMESTAMP
+  `).run(`fcrate_${uuidv4().slice(0, 10)}`, postId, req.user!.id, score);
+
+  const formatted = formatSocialPost(post, req.user!.id, req.user!.id);
+  res.json({ success: true, post: formatted, fitCheck: formatted.fitCheck });
+});
+
+app.post('/api/v1/social/posts/:id/fitcheck-tip', authMiddleware, (req: Request, res: Response) => {
+  const postId = String(req.params.id || '').trim();
+  const amountInr = Math.round(Number(req.body.amountInr));
+  const superRating = Math.min(10, Math.max(8, Math.round(Number(req.body.superRating || 10))));
+  const message = String(req.body.message || '').trim().slice(0, 200);
+  const upiRef = String(req.body.upiRef || `fc_upi_${Date.now()}`).trim().slice(0, 80);
+
+  if (!Number.isFinite(amountInr) || amountInr < 5 || amountInr > 5000) {
+    return res.status(400).json({ error: 'Tip amount must be between ₹5 and ₹5,000' });
+  }
+
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+  if (!post) return res.status(404).json({ error: 'Fit Check post not found' });
+
+  const creatorKey = resolvePostProfileKey(post);
+  if (creatorKey === req.user!.id) {
+    return res.status(400).json({ error: 'You cannot tip your own Fit Check post' });
+  }
+
+  const tipperSummary = resolveSocialProfileSummary(req.user!.id);
+  const tipId = `fctip_${uuidv4().slice(0, 10)}`;
+
+  db.prepare(`
+    INSERT INTO fit_check_tips (id, post_id, creator_key, tipper_key, tipper_name, amount_inr, super_rating, message, payment_ref, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
+  `).run(tipId, postId, creatorKey, req.user!.id, tipperSummary.displayName, amountInr, superRating, message || null, upiRef);
+
+  db.prepare(`
+    INSERT INTO fit_check_ratings (id, post_id, rater_key, score, updated_at)
+    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(post_id, rater_key) DO UPDATE SET score = MAX(score, excluded.score), updated_at = CURRENT_TIMESTAMP
+  `).run(`fcrate_${uuidv4().slice(0, 10)}`, postId, req.user!.id, superRating);
+
+  const formatted = formatSocialPost(post, req.user!.id, req.user!.id);
+  res.status(201).json({
+    success: true,
+    tipId,
+    amountInr,
+    post: formatted,
+    fitCheck: formatted.fitCheck
+  });
+});
+
+function buildCreatorWalletSummary(userId: string) {
+  const earnedAgg = db.prepare(`
+    SELECT COUNT(*) as cnt, COALESCE(SUM(amount_inr), 0) as total_inr
+    FROM fit_check_tips
+    WHERE creator_key = ? AND status = 'completed'
+  `).get(userId) as { cnt: number; total_inr: number };
+
+  const withdrawnAgg = db.prepare(`
+    SELECT COALESCE(SUM(amount_inr), 0) as total_withdrawn
+    FROM creator_wallet_payouts
+    WHERE creator_key = ?
+  `).get(userId) as { total_withdrawn: number };
+
+  const fcPosts = db.prepare(`
+    SELECT id FROM social_posts
+    WHERE (author_id = ? OR owner_key = ?) AND fit_check_meta IS NOT NULL
+  `).all(userId, userId) as { id: string }[];
+
+  let avgFitScore = 0;
+  if (fcPosts.length > 0) {
+    const scoreRow = db.prepare(`
+      SELECT COALESCE(AVG(score), 0) as avg_s
+      FROM fit_check_ratings r
+      JOIN social_posts p ON r.post_id = p.id
+      WHERE (p.author_id = ? OR p.owner_key = ?) AND p.fit_check_meta IS NOT NULL
+    `).get(userId, userId) as { avg_s: number };
+    avgFitScore = Number(Number(scoreRow?.avg_s || 0).toFixed(1));
+  }
+
+  const recentTips = db.prepare(`
+    SELECT t.*, p.thumbnail_key, p.preview_key
+    FROM fit_check_tips t
+    JOIN social_posts p ON t.post_id = p.id
+    WHERE t.creator_key = ? AND t.status = 'completed'
+    ORDER BY t.created_at DESC
+    LIMIT 25
+  `).all(userId) as any[];
+
+  const payouts = db.prepare(`
+    SELECT * FROM creator_wallet_payouts
+    WHERE creator_key = ?
+    ORDER BY created_at DESC
+    LIMIT 15
+  `).all(userId) as any[];
+
+  const totalEarnedInr = earnedAgg?.total_inr || 0;
+  const totalWithdrawnInr = withdrawnAgg?.total_withdrawn || 0;
+  return {
+    totalEarnedInr,
+    totalWithdrawnInr,
+    availableBalanceInr: Math.max(0, totalEarnedInr - totalWithdrawnInr),
+    totalTipsCount: earnedAgg?.cnt || 0,
+    fitCheckPostsCount: fcPosts.length,
+    avgFitScore,
+    recentTips: recentTips.map(t => ({
+      id: t.id,
+      postId: t.post_id,
+      tipperKey: t.tipper_key,
+      tipperName: t.tipper_name || 'Pixligram Fan',
+      amountInr: t.amount_inr,
+      superRating: t.super_rating,
+      message: t.message || '',
+      thumbUrl: t.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${t.thumbnail_key}`
+        : t.preview_key
+          ? `/api/v1/storage/previews/${t.preview_key}`
+          : null,
+      createdAt: t.created_at
+    })),
+    payouts
+  };
+}
+
+app.get('/api/v1/social/wallet', authMiddleware, (req: Request, res: Response) => {
+  res.json(buildCreatorWalletSummary(req.user!.id));
+});
+
+app.post('/api/v1/social/wallet/withdraw', authMiddleware, (req: Request, res: Response) => {
+  const upiId = String(req.body.upiId || '').trim();
+  const amountInr = Math.round(Number(req.body.amountInr));
+  if (!upiId || !upiId.includes('@')) {
+    return res.status(400).json({ error: 'Enter a valid UPI ID (e.g. name@okaxis)' });
+  }
+  const wallet = buildCreatorWalletSummary(req.user!.id);
+  if (!Number.isFinite(amountInr) || amountInr < 10) {
+    return res.status(400).json({ error: 'Minimum payout withdrawal is ₹10' });
+  }
+  if (amountInr > wallet.availableBalanceInr) {
+    return res.status(400).json({ error: `Insufficient balance (Available: ₹${wallet.availableBalanceInr})` });
+  }
+
+  db.prepare(`
+    INSERT INTO creator_wallet_payouts (id, creator_key, amount_inr, upi_id, status)
+    VALUES (?, ?, ?, ?, 'requested')
+  `).run(`payfc_${uuidv4().slice(0, 10)}`, req.user!.id, amountInr, upiId);
+
+  res.status(201).json({
+    success: true,
+    message: `₹${amountInr} UPI withdrawal submitted to ${upiId}!`,
+    wallet: buildCreatorWalletSummary(req.user!.id)
+  });
+});
+
+// Generate Crisp Vector SVG QR Code for Pixligram Profiles, Posts & Invites
+app.get('/api/v1/social/qr', async (req: Request, res: Response) => {
+  const text = String(req.query.text || '').trim().slice(0, 500);
+  if (!text) return res.status(400).json({ error: 'text query parameter is required' });
+  try {
+    const svg = await qrcode.toString(text, {
+      type: 'svg',
+      width: 280,
+      margin: 2,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    });
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(svg);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Could not generate QR code' });
+  }
+});
+
+// Return JSON errors cleanly for Multer / upload errors instead of default HTML 500
+app.use((err: any, _req: Request, res: Response, _next: any) => {
+  console.error('API Error:', err?.message || err);
+  const status = err?.status || (err?.name === 'MulterError' ? 400 : 500);
+  res.status(status).json({ error: err?.message || 'Unexpected server error' });
 });
 
 

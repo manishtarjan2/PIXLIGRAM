@@ -1,17 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { Camera, Lock, Mail, Building2, User, Phone, MapPin, ArrowRight, Sparkles, CheckCircle2, ShieldCheck, CreditCard, Users, RefreshCw, ExternalLink, KeyRound, ChevronLeft } from 'lucide-react';
+import { Camera, Mail, Building2, User, Phone, MapPin, ArrowRight, Sparkles, CheckCircle2, ShieldCheck, CreditCard, Users, RefreshCw, ExternalLink, KeyRound, ChevronLeft } from 'lucide-react';
 import confetti from 'canvas-confetti';
+import { PasswordInput } from './PasswordInput';
 
 interface StudioAuthPageProps {
   onLoginSuccess: (token: string, user: any) => void;
   showToast: (msg: string, type?: 'success' | 'error') => void;
   initialMode?: 'signin' | 'register';
+  onSwitchToCustomer?: () => void;
 }
 
 export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
   onLoginSuccess,
   showToast,
-  initialMode = 'signin'
+  initialMode = 'signin',
+  onSwitchToCustomer
 }) => {
   const [mode, setMode] = useState<'signin' | 'register'>(initialMode);
   
@@ -36,6 +39,88 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
 
   const [loading, setLoading] = useState(false);
 
+  // Forgot Password State
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'email' | 'reset'>('email');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [forgotPreviewUrl, setForgotPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMode(initialMode);
+    setShowOtpStep(false);
+    setForgotMode(false);
+  }, [initialMode]);
+
+  const handleSendResetOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!forgotEmail.trim()) return;
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v1/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: forgotEmail.trim(), expectedRole: 'photographer' })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to send reset code');
+      setForgotStep('reset');
+      setResendCooldown(60);
+      setForgotPreviewUrl(data.previewUrl || null);
+      showToast(`6-digit reset code sent to ${forgotEmail.trim()}!`);
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (forgotOtp.trim().length !== 6) {
+      showToast('Please enter the 6-digit reset code', 'error');
+      return;
+    }
+    if (forgotNewPassword.length < 6) {
+      showToast('Password must be at least 6 characters', 'error');
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      showToast('Passwords do not match', 'error');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v1/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: forgotEmail.trim(),
+          otp: forgotOtp.trim(),
+          newPassword: forgotNewPassword,
+          expectedRole: 'photographer'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to reset password');
+      showToast('Password reset successfully! Please sign in with your new password.');
+      setEmail(forgotEmail.trim());
+      setPassword('');
+      setForgotMode(false);
+      setForgotStep('email');
+      setForgotOtp('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+      setMode('signin');
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // Resend cooldown timer
   useEffect(() => {
     if (resendCooldown > 0) {
@@ -51,7 +136,7 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: email.trim(), password })
+        body: JSON.stringify({ email: email.trim(), password, expectedRole: 'photographer' })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Authentication failed');
@@ -164,12 +249,21 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
   return (
     <div className="max-w-6xl mx-auto px-4 py-8 sm:py-12 animate-in fade-in duration-300">
       {/* Top Breadcrumb/Back */}
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs text-slate-400">
           <span className="text-cyan-400 font-bold uppercase tracking-wider">PixLix Studio Ecosystem</span>
           <span>•</span>
-          <span>{mode === 'signin' ? 'Studio Sign In' : 'Partner Registration'}</span>
+          <span>{mode === 'signin' ? 'Studio Sign In' : 'Studio Registration'}</span>
         </div>
+        {onSwitchToCustomer && (
+          <button
+            type="button"
+            onClick={onSwitchToCustomer}
+            className="text-xs text-purple-400 hover:text-purple-300 font-semibold flex items-center gap-1.5"
+          >
+            <KeyRound className="w-3.5 h-3.5" /> Customer Account Login / Register →
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -258,7 +352,116 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
             </button>
           </div>
 
-          {mode === 'signin' ? (
+          {mode === 'signin' && forgotMode ? (
+            /* STUDIO FORGOT PASSWORD & OTP RESET */
+            <div className="space-y-5 animate-in fade-in duration-200">
+              <button
+                type="button"
+                onClick={() => { setForgotMode(false); setForgotStep('email'); }}
+                className="text-xs text-slate-400 hover:text-white flex items-center gap-1 transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" /> Back to Studio Sign In
+              </button>
+
+              <div>
+                <h3 className="text-lg font-extrabold text-white">Reset Studio Password</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {forgotStep === 'email'
+                    ? 'Enter your registered studio email to receive a 6-digit verification code.'
+                    : `Enter the 6-digit code sent to ${forgotEmail} and choose a new password.`}
+                </p>
+              </div>
+
+              {forgotStep === 'email' ? (
+                <form onSubmit={handleSendResetOtp} className="space-y-4">
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Registered Studio Email</label>
+                    <div className="relative mt-1.5">
+                      <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                      <input
+                        type="email"
+                        value={forgotEmail}
+                        onChange={e => setForgotEmail(e.target.value)}
+                        placeholder="name@yourstudio.com"
+                        className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                        required
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3.5 rounded-2xl bg-cyan-500 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-cyan-500/20 text-sm flex items-center justify-center gap-2 transition-all"
+                  >
+                    {loading ? 'Sending Reset Code...' : 'Send 6-Digit Reset Code'} <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmResetPassword} className="space-y-4">
+                  {forgotPreviewUrl && (
+                    <div className="p-3 rounded-2xl bg-cyan-950/40 border border-cyan-500/30 text-xs text-cyan-300 flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <Mail className="w-4 h-4 text-cyan-400" /> Inbuilt Test Mailbox
+                      </span>
+                      <a
+                        href={forgotPreviewUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline font-bold flex items-center gap-1 text-cyan-400 hover:text-cyan-200"
+                      >
+                        View OTP Email <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">6-Digit OTP Code</label>
+                    <input
+                      type="text"
+                      maxLength={6}
+                      placeholder="123456"
+                      value={forgotOtp}
+                      onChange={e => setForgotOtp(e.target.value.replace(/\D/g, ''))}
+                      className="w-full mt-1.5 text-center py-2.5 bg-slate-950 border border-cyan-500/50 rounded-xl text-lg font-mono tracking-[8px] font-bold text-cyan-400 focus:outline-none focus:border-cyan-400"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">New Password</label>
+                    <PasswordInput
+                      value={forgotNewPassword}
+                      onChange={e => setForgotNewPassword(e.target.value)}
+                      placeholder="Min 6 characters"
+                      className="mt-1.5"
+                      inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Confirm New Password</label>
+                    <PasswordInput
+                      value={forgotConfirmPassword}
+                      onChange={e => setForgotConfirmPassword(e.target.value)}
+                      placeholder="Repeat new password"
+                      className="mt-1.5"
+                      inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                      required
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3.5 rounded-2xl bg-cyan-500 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-cyan-500/20 text-sm flex items-center justify-center gap-2 transition-all"
+                  >
+                    {loading ? 'Updating Password...' : 'Reset Password & Continue'} <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : mode === 'signin' ? (
             /* STUDIO SIGN IN */
             <div className="space-y-5">
               <form onSubmit={handleSignIn} className="space-y-4">
@@ -280,19 +483,22 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
                 <div>
                   <div className="flex justify-between items-center">
                     <label className="text-xs text-slate-300 font-medium">Password</label>
-                    <span className="text-[10px] text-cyan-400 cursor-pointer hover:underline">Forgot?</span>
+                    <button
+                      type="button"
+                      onClick={() => { setForgotMode(true); setForgotStep('email'); setForgotEmail(email); }}
+                      className="text-[11px] text-cyan-400 cursor-pointer hover:underline font-semibold"
+                    >
+                      Forgot password?
+                    </button>
                   </div>
-                  <div className="relative mt-1.5">
-                    <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
-                      required
-                    />
-                  </div>
+                  <PasswordInput
+                    value={password}
+                    onChange={e => setPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="mt-1.5"
+                    inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                    required
+                  />
                 </div>
 
                 <button
@@ -474,6 +680,8 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
                   <MapPin className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
                   <input
                     type="text"
+                    name="city"
+                    autoComplete="address-level2"
                     placeholder="e.g. Delhi NCR, Jaipur, Udaipur, Mumbai"
                     value={city}
                     onChange={e => setCity(e.target.value)}
@@ -485,32 +693,28 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs text-slate-300 font-medium">Create Password *</label>
-                  <div className="relative mt-1">
-                    <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                    <input
-                      type="password"
-                      placeholder="Min 6 chars"
-                      value={regPassword}
-                      onChange={e => setRegPassword(e.target.value)}
-                      className="w-full pl-10 pr-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-cyan-500"
-                      required
-                    />
-                  </div>
+                  <PasswordInput
+                    autoComplete="new-password"
+                    placeholder="Min 6 chars"
+                    value={regPassword}
+                    onChange={e => setRegPassword(e.target.value)}
+                    className="mt-1"
+                    inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-cyan-500"
+                    required
+                  />
                 </div>
 
                 <div>
                   <label className="text-xs text-slate-300 font-medium">Confirm Password *</label>
-                  <div className="relative mt-1">
-                    <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                    <input
-                      type="password"
-                      placeholder="Repeat password"
-                      value={confirmPassword}
-                      onChange={e => setConfirmPassword(e.target.value)}
-                      className="w-full pl-10 pr-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-cyan-500"
-                      required
-                    />
-                  </div>
+                  <PasswordInput
+                    autoComplete="new-password"
+                    placeholder="Repeat password"
+                    value={confirmPassword}
+                    onChange={e => setConfirmPassword(e.target.value)}
+                    className="mt-1"
+                    inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-cyan-500"
+                    required
+                  />
                 </div>
               </div>
 

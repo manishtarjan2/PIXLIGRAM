@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import sharp from 'sharp';
 import { db } from './db';
-import { STORAGE_DIRS } from './media';
+import { MEDIA_SCOPE_DIRS } from './media';
 
 const SAMPLE_PHOTOS = [
   { name: 'Haldi_Ceremony_Rituals_01.jpg', tag: 'Haldi', color: '#f59e0b', text: 'Haldi Ceremony' },
@@ -24,9 +24,9 @@ export async function generateDemoMediaAssets() {
     const thumbKey = `demo_thumb_${i + 1}.webp`;
     const previewKey = `demo_preview_${i + 1}.webp`;
 
-    const destOrig = path.join(STORAGE_DIRS.originals, origKey);
-    const destThumb = path.join(STORAGE_DIRS.thumbnails, thumbKey);
-    const destPreview = path.join(STORAGE_DIRS.previews, previewKey);
+    const destOrig = path.join(MEDIA_SCOPE_DIRS.events.originals, origKey);
+    const destThumb = path.join(MEDIA_SCOPE_DIRS.events.thumbnails, thumbKey);
+    const destPreview = path.join(MEDIA_SCOPE_DIRS.events.previews, previewKey);
 
     // Only create if missing
     if (!fs.existsSync(destOrig)) {

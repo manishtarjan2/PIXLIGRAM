@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { QrCode, Smartphone, CheckCircle2, ShieldCheck, ArrowRight, Lock, Loader2 } from 'lucide-react';
+import { QrCode, Smartphone, CheckCircle2, ShieldCheck, ArrowRight, Lock, Loader2, Film, AlertCircle } from 'lucide-react';
 
 interface PaymentModalProps {
   photo: {
     id: string;
     name: string;
-    previewUrl: string;
+    type?: string;
+    previewUrl?: string | null;
+    thumbnailUrl?: string | null;
     downloadPrice: number;
   };
   eventTitle: string;
@@ -18,10 +20,15 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
   const [upiId, setUpiId] = useState('guest@okhdfcbank');
   const [isProcessing, setIsProcessing] = useState(false);
   const [step, setStep] = useState<'details' | 'authenticating' | 'complete'>('details');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const isVideo = photo.type === 'video';
+  const thumbSrc = photo.thumbnailUrl || photo.previewUrl || '';
 
   const handlePay = async () => {
     setIsProcessing(true);
     setStep('authenticating');
+    setErrorMsg(null);
 
     try {
       // 1. Create order on backend (SRS 5.5)
@@ -51,16 +58,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
           setIsProcessing(false);
           setTimeout(() => {
             onSuccess(verifyData.downloadUrl);
-          }, 1000);
+          }, 900);
         } catch (err: any) {
-          alert(err.message);
+          setErrorMsg(err.message || 'Payment verification failed');
           setIsProcessing(false);
           setStep('details');
         }
-      }, 1500);
+      }, 1200);
 
     } catch (err: any) {
-      alert(err.message);
+      setErrorMsg(err.message || 'Payment failed');
       setIsProcessing(false);
       setStep('details');
     }
@@ -91,18 +98,31 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
 
         {/* Content */}
         <div className="p-6 space-y-5">
+          {errorMsg && (
+            <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
           {step === 'details' && (
             <>
               {/* Item preview summary */}
               <div className="flex gap-4 p-3.5 rounded-2xl bg-slate-950 border border-slate-800/80 items-center">
-                <img 
-                  src={photo.previewUrl} 
-                  alt={photo.name} 
-                  className="w-16 h-16 rounded-xl object-cover border border-slate-800"
-                />
+                {thumbSrc ? (
+                  <img
+                    src={thumbSrc}
+                    alt={photo.name}
+                    className="w-16 h-16 rounded-xl object-cover border border-slate-800 shrink-0"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-cyan-400 shrink-0">
+                    <Film className="w-6 h-6" />
+                  </div>
+                )}
                 <div className="flex-1 min-w-0">
                   <span className="text-[10px] text-cyan-400 uppercase font-mono tracking-wider font-semibold block truncate">
-                    {eventTitle}
+                    {eventTitle} • {isVideo ? 'HD Video' : 'Original Photo'}
                   </span>
                   <h4 className="text-xs font-bold text-white truncate mt-0.5">{photo.name}</h4>
                   <div className="flex items-center gap-2 mt-1">

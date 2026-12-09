@@ -67,6 +67,8 @@ const MediaAssetSchema = new Schema({
   size: { type: Number, required: true },
   width: { type: Number },
   height: { type: Number },
+  duration: { type: Number, default: 0 },
+  folder_name: { type: String, default: 'All' },
   thumbnail_key: { type: String },
   preview_key: { type: String },
   processing_status: { type: String, default: 'ready' },

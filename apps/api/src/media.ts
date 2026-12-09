@@ -2,30 +2,158 @@ import path from 'path';
 import fs from 'fs';
 import sharp from 'sharp';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { Request, Response } from 'express';
+
+// Resolve bundled ffmpeg binary safely (optional fallback if missing)
+let FFMPEG_BIN: string | null = null;
+try {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const resolved = require('ffmpeg-static');
+  if (typeof resolved === 'string' && fs.existsSync(resolved)) {
+    FFMPEG_BIN = resolved;
+  }
+} catch {
+  FFMPEG_BIN = null;
+}
+
+// Serialize background video preview transcoding so multi-video uploads stay responsive
+let videoTranscodeQueue: Promise<void> = Promise.resolve();
 
 // Tune Sharp for maximum multi-core CPU throughput and low memory footprint
 sharp.concurrency(0);
 sharp.cache(false);
 
 // Resolve unified uploads folder at d:\PixLix\uploads
-const UPLOAD_ROOT = path.resolve(__dirname, '../../../uploads');
+export const UPLOAD_ROOT = path.resolve(__dirname, '../../../uploads');
 
-export const STORAGE_DIRS = {
-  tmp: path.join(UPLOAD_ROOT, 'tmp'),
-  originals: path.join(UPLOAD_ROOT, 'originals'),
-  thumbnails: path.join(UPLOAD_ROOT, 'thumbnails'),
-  previews: path.join(UPLOAD_ROOT, 'previews')
+export type MediaScope = 'events' | 'social';
+export type StorageBucket = 'tmp' | 'originals' | 'thumbnails' | 'previews';
+
+function buildScopedDirs(rootDir: string): Record<StorageBucket, string> {
+  return {
+    tmp: path.join(rootDir, 'tmp'),
+    originals: path.join(rootDir, 'originals'),
+    thumbnails: path.join(rootDir, 'thumbnails'),
+    previews: path.join(rootDir, 'previews')
+  };
+}
+
+export const MEDIA_SCOPE_DIRS: Record<MediaScope, Record<StorageBucket, string>> = {
+  events: buildScopedDirs(path.join(UPLOAD_ROOT, 'events')),
+  social: buildScopedDirs(path.join(UPLOAD_ROOT, 'social'))
 };
 
-// Ensure all upload directories exist immediately
-Object.values(STORAGE_DIRS).forEach(dir => {
+// Legacy flat directories kept as fallback read paths + shared multer staging tmp
+export const STORAGE_DIRS: Record<StorageBucket, string> = buildScopedDirs(UPLOAD_ROOT);
+
+// Ensure separated events & social directories + shared tmp exist immediately
+[
+  ...Object.values(MEDIA_SCOPE_DIRS.events),
+  ...Object.values(MEDIA_SCOPE_DIRS.social),
+  STORAGE_DIRS.tmp
+].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
 });
 
+export function getScopedFilePath(
+  bucket: StorageBucket,
+  key: string,
+  scope: MediaScope = 'events'
+): string {
+  return path.join(MEDIA_SCOPE_DIRS[scope][bucket], key);
+}
+
+export function resolveStorageFile(
+  bucket: StorageBucket,
+  key?: string | null,
+  preferredScope?: MediaScope
+): string | null {
+  if (!key) return null;
+  const cleanKey = path.basename(String(key));
+  if (!cleanKey) return null;
+
+  const scopes: MediaScope[] = preferredScope === 'social'
+    ? ['social', 'events']
+    : ['events', 'social'];
+
+  for (const sc of scopes) {
+    const candidate = path.join(MEDIA_SCOPE_DIRS[sc][bucket], cleanKey);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  const legacyCandidate = path.join(STORAGE_DIRS[bucket], cleanKey);
+  if (fs.existsSync(legacyCandidate)) return legacyCandidate;
+
+  return null;
+}
+
+export function resolveStorageFileOrDefault(
+  bucket: StorageBucket,
+  key: string,
+  preferredScope: MediaScope = 'events'
+): string {
+  return resolveStorageFile(bucket, key, preferredScope) || path.join(MEDIA_SCOPE_DIRS[preferredScope][bucket], key);
+}
+
+const MIME_MAP: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.mp3': 'audio/mpeg',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.3gp': 'video/3gpp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic'
+};
+
+function escapeXml(str: string): string {
+  return str.replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
+}
+
+function formatDurationBadge(seconds: number): string {
+  if (!seconds || seconds <= 0) return 'HD VIDEO';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  const hrs = Math.floor(mins / 60);
+  if (hrs > 0) {
+    return `${hrs}:${String(mins % 60).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export class MediaService {
-  static async processImage(filePath: string, originalName: string) {
+  static getMimeType(filenameOrPath: string, fallbackMime = 'application/octet-stream'): string {
+    const ext = path.extname(filenameOrPath).toLowerCase();
+    return MIME_MAP[ext] || fallbackMime;
+  }
+
+  static async moveFileSafe(src: string, dest: string) {
+    try {
+      await fs.promises.rename(src, dest);
+    } catch {
+      await fs.promises.copyFile(src, dest);
+      await fs.promises.unlink(src).catch(() => {});
+    }
+  }
+
+  static async processImage(
+    filePath: string,
+    originalName: string,
+    options: { watermark?: boolean; scope?: MediaScope } = {}
+  ) {
+    const scope: MediaScope = options.scope || 'events';
+    const dirs = MEDIA_SCOPE_DIRS[scope];
     const ext = path.extname(originalName).toLowerCase() || '.jpg';
     const hash = crypto.randomBytes(16).toString('hex');
     const baseKey = `${Date.now()}_${hash}`;
@@ -33,27 +161,26 @@ export class MediaService {
     const thumbKey = `${baseKey}_thumb.webp`;
     const previewKey = `${baseKey}_preview.webp`;
 
-    const destOrig = path.join(STORAGE_DIRS.originals, origKey);
-    const destThumb = path.join(STORAGE_DIRS.thumbnails, thumbKey);
-    const destPreview = path.join(STORAGE_DIRS.previews, previewKey);
+    const destOrig = path.join(dirs.originals, origKey);
+    const destThumb = path.join(dirs.thumbnails, thumbKey);
+    const destPreview = path.join(dirs.previews, previewKey);
 
     // 1. Preserve 100% untouched original master photo (zero quality loss, exact camera bytes & EXIF)
-    try {
-      await fs.promises.rename(filePath, destOrig);
-    } catch {
-      await fs.promises.copyFile(filePath, destOrig);
-      await fs.promises.unlink(filePath).catch(() => {});
-    }
+    await this.moveFileSafe(filePath, destOrig);
 
     // 2. Read into buffer once for high-speed parallel preview & thumbnail generation
     const fileBuffer = await fs.promises.readFile(destOrig);
     const baseImage = sharp(fileBuffer, { failOnError: false }).rotate();
-    const metadata = await baseImage.metadata();
-    const width = metadata.width || 1920;
-    const height = metadata.height || 1080;
+    let width = 1920;
+    let height = 1080;
+    try {
+      const metadata = await baseImage.metadata();
+      width = metadata.width || 1920;
+      height = metadata.height || 1080;
+    } catch {}
 
-    // 3. Fast Parallel Generation of Thumbnail (380px) and Watermarked Preview (1280px)
-    // Compressed WebP allows instant, smooth viewing without altering the original master file
+    // 3. Fast Parallel Generation of Thumbnail (600px) and Preview (1280px, watermarked unless disabled)
+    const applyWatermark = options.watermark !== false;
     const watermarkSvg = `
       <svg width="640" height="160" xmlns="http://www.w3.org/2000/svg">
         <text x="50%" y="50%" text-anchor="middle" fill="rgba(255,255,255,0.32)" font-size="30" font-family="sans-serif" font-weight="900" letter-spacing="3">
@@ -63,24 +190,36 @@ export class MediaService {
     `;
 
     const thumbPromise = baseImage.clone()
-      .resize({ width: 380, height: 380, fit: 'cover', withoutEnlargement: true })
-      .webp({ quality: 72, effort: 2 })
-      .toFile(destThumb);
-
-    const previewPromise = baseImage.clone()
-      .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-      .composite([{ input: Buffer.from(watermarkSvg), gravity: 'center' }])
-      .webp({ quality: 80, effort: 2 })
-      .toFile(destPreview)
-      .catch(() => {
-        // Fallback without composite if SVG parsing fails
-        return baseImage.clone()
-          .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-          .webp({ quality: 80, effort: 2 })
-          .toFile(destPreview);
+      .resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 76, effort: 2 })
+      .toFile(destThumb)
+      .catch(async () => {
+        // Fallback if input image codec (e.g. HEIC/RAW) cannot be decoded by Sharp directly
+        const safeName = escapeXml(path.basename(originalName, ext).slice(0, 26));
+        const fallbackImgSvg = `<svg width="600" height="450" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="450" fill="#0f172a"/><text x="300" y="215" text-anchor="middle" fill="#22d3ee" font-family="sans-serif" font-size="22" font-weight="700">📷 ${safeName}</text><text x="300" y="250" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="14">Original stored safely</text></svg>`;
+        await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 80 }).toFile(destThumb);
       });
 
-    // Run preview and thumbnail generation in parallel
+    const previewPipeline = baseImage.clone()
+      .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true });
+    if (applyWatermark) {
+      previewPipeline.composite([{ input: Buffer.from(watermarkSvg), gravity: 'center' }]);
+    }
+
+    const previewPromise = previewPipeline
+      .webp({ quality: 84, effort: 2 })
+      .toFile(destPreview)
+      .catch(async () => {
+        try {
+          await baseImage.clone()
+            .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 84, effort: 2 })
+            .toFile(destPreview);
+        } catch {
+          await fs.promises.copyFile(destThumb, destPreview).catch(() => {});
+        }
+      });
+
     await Promise.all([thumbPromise, previewPromise]);
 
     const [origStat, thumbStat, previewStat] = await Promise.all([
@@ -95,10 +234,259 @@ export class MediaService {
       previewKey: previewKey,
       width,
       height,
+      duration: 0,
       originalSize: origStat.size,
       compressedPreviewSize: previewStat.size,
       thumbnailSize: thumbStat.size
     };
+  }
+
+  /**
+   * Extract a single video frame as PNG Buffer using bundled ffmpeg (used when client poster is absent)
+   */
+  private static extractVideoFrameBuffer(videoPath: string): Promise<Buffer | null> {
+    if (!FFMPEG_BIN) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const attempt = (seekSeconds: string, fallback: boolean) => {
+        execFile(
+          FFMPEG_BIN!,
+          ['-ss', seekSeconds, '-i', videoPath, '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1'],
+          { encoding: 'buffer', maxBuffer: 15 * 1024 * 1024, timeout: 25000 },
+          (err, stdout) => {
+            if (!err && stdout && stdout.length > 0) {
+              return resolve(stdout);
+            }
+            if (fallback) {
+              return attempt('0', false);
+            }
+            return resolve(null);
+          }
+        );
+      };
+      attempt('1', true);
+    });
+  }
+
+  /**
+   * Enqueue a background H.264/AAC compressed web-streaming MP4 preview (<= 1280px wide, faststart).
+   * The original master video in MEDIA_SCOPE_DIRS[scope].originals stays 100% untouched for lossless original downloads.
+   */
+  static enqueueVideoPreviewCompression(
+    origPath: string,
+    streamPreviewKey: string,
+    onCompressedReady?: (streamPreviewKey: string) => void,
+    scope: MediaScope = 'events'
+  ) {
+    if (!FFMPEG_BIN) return;
+    const dirs = MEDIA_SCOPE_DIRS[scope];
+    const finalPath = path.join(dirs.previews, streamPreviewKey);
+    const tmpPath = path.join(dirs.tmp, `${streamPreviewKey}.tmp.mp4`);
+
+    videoTranscodeQueue = videoTranscodeQueue
+      .then(() => new Promise<void>((resolve) => {
+        execFile(
+          FFMPEG_BIN!,
+          [
+            '-y',
+            '-i', origPath,
+            '-vf', "scale='min(1280,iw)':-2",
+            '-c:v', 'libx264',
+            '-preset', 'veryfast',
+            '-crf', '26',
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-movflags', '+faststart',
+            tmpPath
+          ],
+          { timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+          async (err) => {
+            try {
+              if (!err && fs.existsSync(tmpPath)) {
+                const stat = await fs.promises.stat(tmpPath);
+                if (stat.size > 0) {
+                  await this.moveFileSafe(tmpPath, finalPath);
+                  onCompressedReady?.(streamPreviewKey);
+                } else {
+                  await fs.promises.unlink(tmpPath).catch(() => {});
+                }
+              } else {
+                if (err) console.warn('Video compression preview skipped:', err.message);
+                await fs.promises.unlink(tmpPath).catch(() => {});
+              }
+            } catch (moveErr) {
+              console.warn('Failed to finalize compressed video preview:', moveErr);
+              await fs.promises.unlink(tmpPath).catch(() => {});
+            } finally {
+              resolve();
+            }
+          }
+        );
+      }))
+      .catch(() => {});
+  }
+
+  static async processVideo(
+    filePath: string,
+    originalName: string,
+    posterPath?: string | null,
+    meta?: { width?: number; height?: number; duration?: number },
+    onCompressedReady?: (streamPreviewKey: string) => void,
+    scope: MediaScope = 'events'
+  ) {
+    const dirs = MEDIA_SCOPE_DIRS[scope];
+    const ext = path.extname(originalName).toLowerCase() || '.mp4';
+    const hash = crypto.randomBytes(16).toString('hex');
+    const baseKey = `${Date.now()}_${hash}`;
+    const origKey = `${baseKey}_vid${ext}`;
+    const thumbKey = `${baseKey}_vthumb.webp`;
+    const previewKey = `${baseKey}_vprev.webp`;
+    const streamPreviewKey = `${baseKey}_stream.mp4`;
+
+    const destOrig = path.join(dirs.originals, origKey);
+    const destThumb = path.join(dirs.thumbnails, thumbKey);
+    const destPreview = path.join(dirs.previews, previewKey);
+
+    // 1. Preserve 100% untouched original master video (exact original size & quality)
+    await this.moveFileSafe(filePath, destOrig);
+    const origStat = await fs.promises.stat(destOrig);
+
+    const width = meta?.width && meta.width > 0 ? Math.round(meta.width) : 1920;
+    const height = meta?.height && meta.height > 0 ? Math.round(meta.height) : 1080;
+    const duration = meta?.duration && meta.duration > 0 ? Number(meta.duration.toFixed(1)) : 0;
+
+    // 2. Generate compressed thumbnail & preview poster from client poster or ffmpeg frame
+    let posterBuf: Buffer | null = null;
+    if (posterPath && fs.existsSync(posterPath)) {
+      try {
+        posterBuf = await fs.promises.readFile(posterPath);
+      } catch {
+        posterBuf = null;
+      } finally {
+        fs.unlink(posterPath, () => {});
+      }
+    }
+    if (!posterBuf) {
+      posterBuf = await this.extractVideoFrameBuffer(destOrig);
+    }
+
+    let posterGenerated = false;
+    if (posterBuf && posterBuf.length > 0) {
+      try {
+        const posterImg = sharp(posterBuf, { failOnError: false });
+        await Promise.all([
+          posterImg.clone()
+            .resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 76, effort: 2 })
+            .toFile(destThumb),
+          posterImg.clone()
+            .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 82, effort: 2 })
+            .toFile(destPreview)
+        ]);
+        posterGenerated = true;
+      } catch (err) {
+        console.warn('Poster image processing failed, using fallback SVG poster:', err);
+      }
+    }
+
+    if (!posterGenerated) {
+      const safeTitle = escapeXml(path.basename(originalName, ext).slice(0, 28));
+      const durText = escapeXml(formatDurationBadge(duration));
+      const fallbackSvg = `
+        <svg width="640" height="360" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="vg" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#0f172a" />
+              <stop offset="50%" stop-color="#164e63" />
+              <stop offset="100%" stop-color="#020617" />
+            </linearGradient>
+          </defs>
+          <rect width="640" height="360" fill="url(#vg)" />
+          <circle cx="320" cy="160" r="44" fill="rgba(6,182,212,0.22)" stroke="#22d3ee" stroke-width="3" />
+          <polygon points="308,140 308,180 344,160" fill="#22d3ee" />
+          <text x="320" y="242" text-anchor="middle" fill="#f8fafc" font-family="sans-serif" font-size="20" font-weight="700">${safeTitle}</text>
+          <text x="320" y="274" text-anchor="middle" fill="#67e8f9" font-family="monospace" font-size="15" font-weight="700">${durText} • ${width}x${height}</text>
+        </svg>
+      `;
+      await sharp(Buffer.from(fallbackSvg)).webp({ quality: 80 }).toFile(destThumb);
+      await fs.promises.copyFile(destThumb, destPreview);
+    }
+
+    // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
+    this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+
+    return {
+      objectKey: origKey,
+      thumbnailKey: thumbKey,
+      previewKey: previewKey,
+      streamPreviewKey: FFMPEG_BIN ? streamPreviewKey : null,
+      width,
+      height,
+      duration,
+      originalSize: origStat.size
+    };
+  }
+
+  /**
+   * HTTP 206 Partial Content range streaming for smooth video seeking & playback across all devices
+   */
+  static streamFileWithRange(
+    req: Request,
+    res: Response,
+    filePath: string,
+    mimeType: string,
+    downloadFilename?: string
+  ) {
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Media file missing from storage' });
+    }
+
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    const resolvedMime = this.getMimeType(filePath, mimeType);
+
+    if (downloadFilename) {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
+      res.setHeader('Cache-Control', 'private, no-transform');
+    } else {
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const range = req.headers.range;
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+
+      if (isNaN(start) || start >= fileSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.end();
+      }
+
+      const chunkSize = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Content-Length', chunkSize);
+      res.setHeader('Content-Type', resolvedMime);
+
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      return stream.pipe(res);
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', fileSize);
+    res.setHeader('Content-Type', resolvedMime);
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+    });
+    return stream.pipe(res);
   }
 
   // Create temporary signed download URL (SRS 5.6: Entitlement token)
@@ -120,5 +508,187 @@ export class MediaService {
     } catch {
       return null;
     }
+  }
+
+  static hasFfmpeg(): boolean {
+    return Boolean(FFMPEG_BIN);
+  }
+
+  static generateBuiltinTrackM4a(trackId: string, destM4aPath: string): Promise<boolean> {
+    if (!FFMPEG_BIN) return Promise.resolve(false);
+    const presets: Record<string, { f1: number; f2: number; f3: number; pulseHz: number }> = {
+      'golden-hour': { f1: 261.63, f2: 329.63, f3: 392.0, pulseHz: 1.8 },
+      'lofi-chill': { f1: 220.0, f2: 261.63, f3: 329.63, pulseHz: 1.2 },
+      'party-bass': { f1: 146.83, f2: 293.66, f3: 440.0, pulseHz: 3.2 },
+      'wedding-sangeet': { f1: 293.66, f2: 369.99, f3: 440.0, pulseHz: 2.4 },
+      'acoustic-sunrise': { f1: 246.94, f2: 329.63, f3: 493.88, pulseHz: 1.5 }
+    };
+    const cfg = presets[trackId];
+    if (!cfg) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const tmp = `${destM4aPath}.tmp.m4a`;
+      execFile(
+        FFMPEG_BIN!,
+        [
+          '-y',
+          '-f', 'lavfi', '-i', `sine=frequency=${cfg.f1}:duration=15`,
+          '-f', 'lavfi', '-i', `sine=frequency=${cfg.f2}:duration=15`,
+          '-f', 'lavfi', '-i', `sine=frequency=${cfg.f3}:duration=15`,
+          '-filter_complex', `[0:a][1:a][2:a]amix=inputs=3:normalize=1,tremolo=f=${cfg.pulseHz}:d=0.45,lowpass=f=1600,volume=0.55[aout]`,
+          '-map', '[aout]',
+          '-c:a', 'aac', '-b:a', '128k',
+          '-movflags', '+faststart',
+          tmp
+        ],
+        { timeout: 30 * 1000, maxBuffer: 2 * 1024 * 1024 },
+        async (err) => {
+          try {
+            if (!err && fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {
+              await this.moveFileSafe(tmp, destM4aPath);
+              resolve(true);
+            } else {
+              await fs.promises.unlink(tmp).catch(() => { });
+              resolve(false);
+            }
+          } catch {
+            await fs.promises.unlink(tmp).catch(() => { });
+            resolve(false);
+          }
+        }
+      );
+    });
+  }
+
+  static extractAudioM4a(sourceVideoPath: string, destM4aPath: string): Promise<boolean> {
+    if (!FFMPEG_BIN || !fs.existsSync(sourceVideoPath)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const tmp = `${destM4aPath}.tmp.m4a`;
+      execFile(
+        FFMPEG_BIN!,
+        ['-y', '-i', sourceVideoPath, '-vn', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', tmp],
+        { timeout: 60 * 1000, maxBuffer: 2 * 1024 * 1024 },
+        async (err) => {
+          try {
+            if (!err && fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {
+              await this.moveFileSafe(tmp, destM4aPath);
+              resolve(true);
+            } else {
+              await fs.promises.unlink(tmp).catch(() => { });
+              resolve(false);
+            }
+          } catch {
+            await fs.promises.unlink(tmp).catch(() => { });
+            resolve(false);
+          }
+        }
+      );
+    });
+  }
+
+  static mergeVideoWithSourceAudio(
+    targetVideoPath: string,
+    audioSourceVideoPath: string,
+    outputVideoPath: string,
+    mode: 'replace' | 'mix' = 'replace'
+  ): Promise<boolean> {
+    if (!FFMPEG_BIN || !fs.existsSync(targetVideoPath) || !fs.existsSync(audioSourceVideoPath)) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      const args =
+        mode === 'mix'
+          ? [
+            '-y',
+            '-i', targetVideoPath,
+            '-stream_loop', '-1', '-i', audioSourceVideoPath,
+            '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[aout]',
+            '-map', '0:v:0',
+            '-map', '[aout]',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '128k',
+            '-shortest',
+            '-movflags', '+faststart',
+            outputVideoPath
+          ]
+          : [
+            '-y',
+            '-i', targetVideoPath,
+            '-stream_loop', '-1', '-i', audioSourceVideoPath,
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '128k',
+            '-shortest',
+            '-movflags', '+faststart',
+            outputVideoPath
+          ];
+
+      execFile(
+        FFMPEG_BIN!,
+        args,
+        { timeout: 5 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+        (err) => {
+          if (!err && fs.existsSync(outputVideoPath) && fs.statSync(outputVideoPath).size > 0) {
+            resolve(true);
+            return;
+          }
+          // If mix failed (e.g. target video has no mic audio stream), fallback to replace mode
+          if (mode === 'mix') {
+            execFile(
+              FFMPEG_BIN!,
+              [
+                '-y',
+                '-i', targetVideoPath,
+                '-stream_loop', '-1', '-i', audioSourceVideoPath,
+                '-map', '0:v:0', '-map', '1:a:0',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart',
+                outputVideoPath
+              ],
+              { timeout: 5 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+              (fallbackErr) => {
+                resolve(!fallbackErr && fs.existsSync(outputVideoPath) && fs.statSync(outputVideoPath).size > 0);
+              }
+            );
+          } else {
+            resolve(false);
+          }
+        }
+      );
+    });
+  }
+
+  static createVideoFromImageAndAudio(
+    imagePath: string,
+    audioSourceVideoPath: string,
+    outputVideoPath: string,
+    durationSec = 15
+  ): Promise<boolean> {
+    if (!FFMPEG_BIN || !fs.existsSync(imagePath) || !fs.existsSync(audioSourceVideoPath)) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      execFile(
+        FFMPEG_BIN!,
+        [
+          '-y',
+          '-loop', '1', '-i', imagePath,
+          '-i', audioSourceVideoPath,
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          '-t', String(durationSec),
+          '-vf', "scale='min(1080,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+          '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac', '-b:a', '128k',
+          '-shortest',
+          '-movflags', '+faststart',
+          outputVideoPath
+        ],
+        { timeout: 3 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+        (err) => {
+          resolve(!err && fs.existsSync(outputVideoPath) && fs.statSync(outputVideoPath).size > 0);
+        }
+      );
+    });
   }
 }

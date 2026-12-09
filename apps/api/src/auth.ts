@@ -19,7 +19,7 @@ declare global {
   }
 }
 
-export function generateToken(payload: AuthUser, expiresIn = '24h'): string {
+export function generateToken(payload: AuthUser, expiresIn = '30d'): string {
   return jwt.sign(payload, JWT_SECRET, { expiresIn } as any);
 }
 
@@ -31,16 +31,26 @@ export function verifyToken(token: string): AuthUser | null {
   }
 }
 
-export function authMiddleware(req: Request, res: Response, next: NextFunction) {
+export function extractTokenUser(req: Request): AuthUser | null {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication token required. Please sign in.' });
+  let token = '';
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.split(' ')[1];
+  } else if (typeof req.query.token === 'string' && req.query.token.trim()) {
+    token = req.query.token.trim();
   }
+  if (!token) return null;
+  return verifyToken(token);
+}
 
-  const token = authHeader.split(' ')[1];
-
-  const user = verifyToken(token);
+export function authMiddleware(req: Request, res: Response, next: NextFunction) {
+  const user = extractTokenUser(req);
   if (!user) {
+    const authHeader = req.headers.authorization;
+    const hasToken = (authHeader && authHeader.startsWith('Bearer ')) || Boolean(req.query.token);
+    if (!hasToken) {
+      return res.status(401).json({ error: 'Authentication token required. Please sign in.' });
+    }
     return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   }
 
