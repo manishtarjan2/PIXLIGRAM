@@ -252,7 +252,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [momentViewer, setMomentViewer] = useState<{ groupIndex: number; itemIndex: number } | null>(null);
   const [momentReplyText, setMomentReplyText] = useState('');
   const [sendingMomentReply, setSendingMomentReply] = useState(false);
-  const [momentProgress, setMomentProgress] = useState(0);
   const [profilesList, setProfilesList] = useState<any[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [peopleSearch, setPeopleSearch] = useState('');
@@ -1656,32 +1655,39 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const activeMomentItem = activeMomentGroup ? activeMomentGroup.items?.[momentViewer!.itemIndex] : null;
 
   const goNextMoment = () => {
-    if (!momentViewer || !activeMomentGroup) return;
-    if (momentViewer.itemIndex + 1 < (activeMomentGroup.items?.length || 0)) {
-      setMomentViewer({ groupIndex: momentViewer.groupIndex, itemIndex: momentViewer.itemIndex + 1 });
-    } else if (momentViewer.groupIndex + 1 < momentGroups.length) {
-      setMomentViewer({ groupIndex: momentViewer.groupIndex + 1, itemIndex: 0 });
-    } else {
-      setMomentViewer(null);
-    }
+    setMomentViewer(curr => {
+      if (!curr) return null;
+      const grp = momentGroups[curr.groupIndex];
+      if (!grp) return null;
+      if (curr.itemIndex + 1 < (grp.items?.length || 0)) {
+        return { groupIndex: curr.groupIndex, itemIndex: curr.itemIndex + 1 };
+      }
+      if (curr.groupIndex + 1 < momentGroups.length) {
+        return { groupIndex: curr.groupIndex + 1, itemIndex: 0 };
+      }
+      return null;
+    });
   };
 
   const goPrevMoment = () => {
-    if (!momentViewer) return;
-    if (momentViewer.itemIndex > 0) {
-      setMomentViewer({ groupIndex: momentViewer.groupIndex, itemIndex: momentViewer.itemIndex - 1 });
-    } else if (momentViewer.groupIndex > 0) {
-      const prevGrp = momentGroups[momentViewer.groupIndex - 1];
-      setMomentViewer({
-        groupIndex: momentViewer.groupIndex - 1,
-        itemIndex: Math.max(0, (prevGrp?.items?.length || 1) - 1)
-      });
-    }
+    setMomentViewer(curr => {
+      if (!curr) return null;
+      if (curr.itemIndex > 0) {
+        return { groupIndex: curr.groupIndex, itemIndex: curr.itemIndex - 1 };
+      }
+      if (curr.groupIndex > 0) {
+        const prevGrp = momentGroups[curr.groupIndex - 1];
+        return {
+          groupIndex: curr.groupIndex - 1,
+          itemIndex: Math.max(0, (prevGrp?.items?.length || 1) - 1)
+        };
+      }
+      return curr;
+    });
   };
 
   useEffect(() => {
     if (!activeMomentItem) return;
-    setMomentProgress(0);
 
     // Record view & mark unseen ring seen
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1710,23 +1716,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         );
       })
       .catch(() => { });
-
-    if (activeMomentItem.type === 'video') return;
-
-    const totalMs = 6000;
-    const stepMs = 60;
-    const timer = setInterval(() => {
-      setMomentProgress(prev => {
-        const next = prev + (stepMs / totalMs) * 100;
-        if (next >= 100) {
-          clearInterval(timer);
-          goNextMoment();
-          return 100;
-        }
-        return next;
-      });
-    }, stepMs);
-    return () => clearInterval(timer);
   }, [activeMomentItem?.id]);
 
   const handleDeleteActiveMoment = async (momentItem: any) => {
@@ -7631,7 +7620,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         activeMomentGroup={activeMomentGroup}
         activeMomentItem={activeMomentItem}
         momentViewerItemIndex={momentViewer?.itemIndex || 0}
-        momentProgress={momentProgress}
         profilesList={profilesList}
         momentReplyText={momentReplyText}
         sendingMomentReply={sendingMomentReply}

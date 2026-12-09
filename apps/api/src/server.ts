@@ -6086,6 +6086,16 @@ app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response)
     mime_type: m.mime_type,
     stream_preview_key: m.stream_preview_key
   }, 'social');
+  if (!fs.existsSync(filePath) && m.media_type === 'video') {
+    if (m.stream_preview_key) {
+      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, m.stream_preview_key, 'video/mp4', undefined, 'social');
+      if (streamedPreview) return;
+    }
+    if (m.object_key) {
+      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type, undefined, 'social');
+      if (streamedOrig) return;
+    }
+  }
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
