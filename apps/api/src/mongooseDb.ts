@@ -96,6 +96,13 @@ const GuestShareSchema = new Schema({
   created_at: { type: String }
 });
 
+const SocialTombstoneSchema = new Schema({
+  _id: { type: String, required: true },
+  kind: { type: String, required: true, enum: ['post', 'moment'], index: true },
+  targetId: { type: String, required: true },
+  deletedAt: { type: Date, default: Date.now }
+});
+
 const OrderSchema = new Schema({
   id: { type: String, required: true, unique: true },
   buyer_id: { type: String },
@@ -171,6 +178,7 @@ export const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLo
 export const SqliteSnapshotModel = mongoose.models.SqliteSnapshot || mongoose.model('SqliteSnapshot', SqliteSnapshotSchema, 'app_sqlite_snapshots');
 export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('MediaBlob', MediaBlobSchema, 'app_media_blobs');
 export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('MediaChunk', MediaChunkSchema, 'app_media_chunks');
+export const SocialTombstoneModel = mongoose.models.SocialTombstone || mongoose.model('SocialTombstone', SocialTombstoneSchema, 'app_social_tombstones');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -441,6 +449,37 @@ export async function markGuestSharesDeletedInMongo(filter: Record<string, any>)
     await GuestShareModel.updateMany(filter, { $set: { deleted: true } });
   } catch (err: any) {
     console.warn('MongoDB GuestShare delete warning:', err?.message || err);
+  }
+}
+
+export async function recordSocialDeletionInMongo(kind: 'post' | 'moment', targetId: string): Promise<void> {
+  if (!isMongoConnected() || !targetId) return;
+  try {
+    await SocialTombstoneModel.findByIdAndUpdate(
+      `${kind}:${targetId}`,
+      { $set: { kind, targetId, deletedAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialTombstone record warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialTombstonesFromMongo(): Promise<{ postIds: string[]; momentIds: string[] }> {
+  if (!isMongoConnected()) return { postIds: [], momentIds: [] };
+  try {
+    const docs = await SocialTombstoneModel.find().select('kind targetId').lean<Array<{ kind: string; targetId: string }>>();
+    const postIds: string[] = [];
+    const momentIds: string[] = [];
+    for (const d of docs) {
+      if (!d?.targetId) continue;
+      if (d.kind === 'post') postIds.push(d.targetId);
+      else if (d.kind === 'moment') momentIds.push(d.targetId);
+    }
+    return { postIds, momentIds };
+  } catch (err: any) {
+    console.warn('MongoDB SocialTombstone fetch warning:', err?.message || err);
+    return { postIds: [], momentIds: [] };
   }
 }
 

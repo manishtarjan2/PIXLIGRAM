@@ -490,7 +490,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     try {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(`/api/v1/social/moments?viewerKey=${encodeURIComponent(myProfileKey)}`, { headers });
+      const res = await fetch(`/api/v1/social/moments?viewerKey=${encodeURIComponent(myProfileKey)}`, { headers, cache: 'no-store' });
       const data = await res.json();
       if (Array.isArray(data)) {
         setMomentGroups(data);
@@ -511,7 +511,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         viewerKey: myProfileKey,
         tab: tabParam
       });
-      const res = await fetch(`/api/v1/social/posts?${params.toString()}`, { headers });
+      const res = await fetch(`/api/v1/social/posts?${params.toString()}`, { headers, cache: 'no-store' });
       const data = await res.json();
       if (Array.isArray(data)) {
         setPosts(data);
@@ -543,7 +543,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         viewerKey: myProfileKey,
         tab: tabParam
       });
-      const res = await fetch(`/api/v1/social/bootstrap?${params.toString()}`, { headers });
+      const res = await fetch(`/api/v1/social/bootstrap?${params.toString()}`, { headers, cache: 'no-store' });
       if (!res.ok) {
         await Promise.all([loadMoments(), loadPosts(scope)]);
         return;
@@ -617,7 +617,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const viewerQuery = isLoggedIn ? myProfileKey : '';
       const res = await fetch(
         `/api/v1/social/profiles/${encodeURIComponent(targetKey)}?viewerKey=${encodeURIComponent(viewerQuery)}`,
-        { headers }
+        { headers, cache: 'no-store' }
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not load profile');
@@ -1734,6 +1734,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const res = await fetch(url, { method: 'DELETE', headers });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not delete moment');
+
+      lastFeedSyncRef.current.at = 0;
 
       // Immediately update local moment groups & localStorage cache (and advance or close smoothly)
       setMomentGroups(prev => {
@@ -3552,6 +3554,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not delete post');
+
+      lastFeedSyncRef.current.at = 0;
 
       setPosts(prev => {
         const nextPosts = prev.filter(p => p.id !== post.id);

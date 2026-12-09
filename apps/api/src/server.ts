@@ -33,7 +33,9 @@ import {
   upsertMediaAssetsToMongo,
   fetchMediaAssetsFromMongo,
   updateMediaAssetsInMongo,
-  markMediaAssetsDeletedInMongo
+  markMediaAssetsDeletedInMongo,
+  recordSocialDeletionInMongo,
+  fetchSocialTombstonesFromMongo
 } from './mongooseDb';
 import { MailService } from './mailService';
 
@@ -3982,6 +3984,56 @@ function formatSocialPostsBatch(posts: any[], voterKey?: string, viewerFollowKey
 const feedPostsCache = new Map<string, { version: number; json: string; data: any[] }>();
 const momentsCache = new Map<string, { version: number; expiresAt: number; json: string; data: any[] }>();
 
+let lastTombstoneSyncAt = 0;
+let tombstoneSyncPromise: Promise<void> | null = null;
+
+async function reconcileSocialTombstonesFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastTombstoneSyncAt < 400) return;
+  if (tombstoneSyncPromise) return tombstoneSyncPromise;
+
+  tombstoneSyncPromise = (async () => {
+    try {
+      const { postIds, momentIds } = await fetchSocialTombstonesFromMongo();
+      lastTombstoneSyncAt = Date.now();
+      if (postIds.length === 0 && momentIds.length === 0) return;
+
+      const rawSqlDb = getDb();
+      let removedAny = false;
+      for (const postId of postIds) {
+        const exists = db.prepare('SELECT 1 FROM social_posts WHERE id = ?').get(postId);
+        if (exists) {
+          rawSqlDb.run('DELETE FROM social_comment_likes WHERE comment_id IN (SELECT id FROM social_comments WHERE post_id = ?)', [postId]);
+          rawSqlDb.run('DELETE FROM social_comments WHERE post_id = ?', [postId]);
+          rawSqlDb.run('DELETE FROM social_likes WHERE post_id = ?', [postId]);
+          rawSqlDb.run('DELETE FROM social_saves WHERE post_id = ?', [postId]);
+          rawSqlDb.run('DELETE FROM social_reposts WHERE post_id = ?', [postId]);
+          rawSqlDb.run('DELETE FROM social_posts WHERE id = ?', [postId]);
+          removedAny = true;
+        }
+      }
+      for (const momentId of momentIds) {
+        const exists = db.prepare('SELECT 1 FROM social_moments WHERE id = ?').get(momentId);
+        if (exists) {
+          rawSqlDb.run('DELETE FROM social_moment_views WHERE moment_id = ?', [momentId]);
+          rawSqlDb.run('DELETE FROM social_moments WHERE id = ?', [momentId]);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        feedPostsCache.clear();
+        momentsCache.clear();
+      }
+    } catch (err) {
+      console.warn('reconcileSocialTombstonesFromMongo warning:', err);
+    } finally {
+      tombstoneSyncPromise = null;
+    }
+  })();
+
+  return tombstoneSyncPromise;
+}
+
 function getSocialFeedPostsCached(feedTab: string, voterKey: string, viewerKey: string, limit = 100, offset = 0) {
   const version = getDbVersion();
   const safeLimit = Math.min(100, Math.max(1, limit || 100));
@@ -4018,7 +4070,8 @@ function getSocialFeedPostsCached(feedTab: string, voterKey: string, viewerKey: 
 }
 
 // List Social Moments Feed
-app.get('/api/v1/social/posts', (req: Request, res: Response) => {
+app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
+  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -4028,12 +4081,13 @@ app.get('/api/v1/social/posts', (req: Request, res: Response) => {
 
   const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', !tokenUser && !voterKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.setHeader('Cache-Control', 'no-store');
   res.send(result.json);
 });
 
 // Single-roundtrip Feed + Moments bootstrap for fast initial paint
-app.get('/api/v1/social/bootstrap', (req: Request, res: Response) => {
+app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
+  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -4044,7 +4098,7 @@ app.get('/api/v1/social/bootstrap', (req: Request, res: Response) => {
   const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', !tokenUser && !voterKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.setHeader('Cache-Control', 'no-store');
   res.send(`{"posts":${postsResult.json},"moments":${momentsResult.json}}`);
 });
 
@@ -4361,6 +4415,8 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
       } catch { }
     }
 
+    feedPostsCache.clear();
+    await flushDbSync();
     const created = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
     res.status(201).json(formatSocialPost(created, tokenUser?.id || ownerKey, tokenUser?.id || ownerKey));
   } catch (err: any) {
@@ -4751,6 +4807,9 @@ app.delete('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
   })();
 
   if (!isMongoConnected()) await connectMongoDB();
+  feedPostsCache.clear();
+  momentsCache.clear();
+  await recordSocialDeletionInMongo('post', post.id);
   const socialRemovals = collectSocialBlobRemovals(post);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
   const previewChunks = socialRemovals
@@ -4860,7 +4919,8 @@ app.get('/api/v1/social/profiles', (req: Request, res: Response) => {
 });
 
 // Get Full Profile (Details, Posts, Followers, Following)
-app.get('/api/v1/social/profiles/:profileKey', (req: Request, res: Response) => {
+app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Response) => {
+  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || '').trim();
   const targetKey = decodeURIComponent(String(req.params.profileKey || '')).trim();
@@ -4964,6 +5024,7 @@ app.get('/api/v1/social/profiles/:profileKey', (req: Request, res: Response) => 
     }))
     : [];
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     ...summary,
     posts: summary.posts.map(p => formatSocialPost(p, viewerKey || undefined, viewerKey || undefined)),
@@ -6067,12 +6128,13 @@ function getSocialMomentsCached(viewerKey: string, isAdmin = false) {
 }
 
 // List active 24h Moments grouped by Creator (like Instagram Stories tray)
-app.get('/api/v1/social/moments', (req: Request, res: Response) => {
+app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
+  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   const result = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', !tokenUser && !viewerKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.setHeader('Cache-Control', 'no-store');
   res.send(result.json);
 });
 
@@ -6183,6 +6245,8 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
       VALUES (?, ?, ?, ?)
     `).run(authorProfileKey, authorName, buildUniqueHandleFromName(authorName, authorProfileKey), authorRole);
 
+    momentsCache.clear();
+    await flushDbSync();
     const created = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
     res.status(201).json(formatMomentItem(created, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
   } catch (err: any) {
@@ -6262,6 +6326,9 @@ app.delete('/api/v1/social/moments/:id', async (req: Request, res: Response) => 
   })();
 
   if (!isMongoConnected()) await connectMongoDB();
+  momentsCache.clear();
+  feedPostsCache.clear();
+  await recordSocialDeletionInMongo('moment', m.id);
   const socialRemovals = collectSocialBlobRemovals(m);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
   const previewChunks = socialRemovals
