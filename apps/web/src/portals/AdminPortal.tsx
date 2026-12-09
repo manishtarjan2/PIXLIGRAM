@@ -4,7 +4,7 @@ import {
   RefreshCw, Users, Sparkles, KeyRound,
   Edit3, Trash2, Film, Search, X, Plus,
   CreditCard, Layers, Database, Settings, HardDrive, Wallet,
-  CheckCircle2, Menu, ChevronRight, ChevronDown, Building2, User
+  CheckCircle2, Menu, ChevronRight, Building2, User
 } from 'lucide-react';
 import { PasswordInput } from '../components/PasswordInput';
 
@@ -35,8 +35,6 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
   const [loadingDash, setLoadingDash] = useState(false);
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [sidebarScope, setSidebarScope] = useState<'all' | 'events' | 'social'>('all');
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   // Search & Filters
   const [userSearch, setUserSearch] = useState('');
@@ -671,162 +669,159 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
   const totalGrossRevenue =
     (dashboard?.stats?.packageRevenueINR || 0) + (dashboard?.stats?.downloadRevenueINR || 0);
 
-  const sidebarGroups: Array<{
-    title: string;
-    items: Array<{ id: AdminSection; label: string; badge?: string | number; icon: any; accent?: string }>;
+  type MainCategoryId = 'overview' | 'events' | 'social' | 'users' | 'payments' | 'system';
+
+  const activeMainCategory: MainCategoryId =
+    activeSection === 'overview'
+      ? 'overview'
+      : activeSection === 'events' || activeSection === 'guests'
+        ? 'events'
+        : activeSection.startsWith('social-')
+          ? 'social'
+          : activeSection.startsWith('users-')
+            ? 'users'
+            : activeSection.startsWith('pay-')
+              ? 'payments'
+              : 'system';
+
+  const mainCategories: Array<{
+    id: MainCategoryId;
+    defaultSection: AdminSection;
+    label: string;
+    subtitle: string;
+    badge?: string | number;
+    icon: any;
+    accent?: string;
   }> = [
     {
-      title: 'Command Center',
-      items: [
-        { id: 'overview', label: 'Overview & Analytics', icon: Layers }
-      ]
+      id: 'overview',
+      defaultSection: 'overview',
+      label: 'Dashboard Overview',
+      subtitle: 'KPIs & quick health',
+      icon: Layers
     },
     {
-      title: 'PixLix Events',
-      items: [
-        { id: 'events', label: 'Event Galleries', badge: dashboard?.events?.length ?? 0, icon: Camera },
-        { id: 'guests', label: 'Guest QR Invites', badge: dashboard?.guestShares?.length ?? 0, icon: QrCode }
-      ]
+      id: 'events',
+      defaultSection: 'events',
+      label: 'PixLix Events',
+      subtitle: 'Galleries & QR invites',
+      badge: dashboard?.events?.length ?? 0,
+      icon: Camera
     },
     {
-      title: 'Pixligram Social Media',
-      items: [
-        { id: 'social-all', label: 'All Posts & Collages', badge: dashboard?.socialStats?.totalPosts ?? 0, icon: Sparkles },
-        { id: 'social-vybes', label: 'Vybe Reels', badge: dashboard?.socialStats?.vybesCount ?? 0, icon: Film },
-        { id: 'social-moments', label: '24h Moments', badge: dashboard?.socialStats?.activeMoments ?? 0, icon: RefreshCw },
-        { id: 'social-fitcheck', label: 'FitChecks', badge: dashboard?.socialStats?.fitChecksCount ?? 0, icon: CheckCircle2 }
-      ]
+      id: 'social',
+      defaultSection: 'social-all',
+      label: 'Pixligram Social',
+      subtitle: 'Posts, Vybes & Moments',
+      badge: dashboard?.socialStats?.totalPosts ?? 0,
+      icon: Sparkles
     },
     {
-      title: 'Users & Accounts',
-      items: [
-        { id: 'users-studios', label: 'Studios', badge: studiosCount, icon: Building2 },
-        { id: 'users-customers', label: 'Customers', badge: customersCount, icon: User },
-        { id: 'users-crew', label: 'Crew & Admins', badge: crewCount, icon: Users },
-        { id: 'users-all', label: 'All Accounts', badge: allUsers.length, icon: Search }
-      ]
+      id: 'users',
+      defaultSection: 'users-studios',
+      label: 'Users & Accounts',
+      subtitle: 'Studios, Customers & Crew',
+      badge: allUsers.length,
+      icon: Users
     },
     {
-      title: 'Payments & Pricing',
-      items: [
-        { id: 'pay-orders', label: 'Orders & Revenue', badge: dashboard?.transactions?.length ?? 0, icon: CreditCard },
-        {
-          id: 'pay-payouts',
-          label: 'Creator Payouts',
-          badge: dashboard?.socialStats?.pendingPayoutsCount || 0,
-          icon: Wallet,
-          accent: (dashboard?.socialStats?.pendingPayoutsCount || 0) > 0 ? 'text-amber-400' : undefined
-        },
-        { id: 'pay-packages', label: 'Hosting Packages', badge: dashboard?.packages?.length ?? 0, icon: Layers },
-        { id: 'pay-download-price', label: 'Download Pricing', badge: `₹${settingsForm.defaultDownloadPrice}`, icon: Download }
-      ]
+      id: 'payments',
+      defaultSection: 'pay-orders',
+      label: 'Payments & Pricing',
+      subtitle: 'Orders, Payouts & Tiers',
+      badge: dashboard?.transactions?.length ?? 0,
+      icon: CreditCard,
+      accent: (dashboard?.socialStats?.pendingPayoutsCount || 0) > 0 ? 'text-amber-400' : undefined
     },
     {
-      title: 'Infrastructure & Security',
-      items: [
-        { id: 'sys-storage', label: 'Cloud Storage & DB', badge: `${mongoUsedPct}%`, icon: HardDrive },
-        { id: 'sys-audit', label: 'Security Audit Log', badge: dashboard?.auditLogs?.length ?? 0, icon: ShieldCheck },
-        { id: 'sys-settings', label: 'Platform Settings', icon: Settings }
-      ]
+      id: 'system',
+      defaultSection: 'sys-storage',
+      label: 'System & Security',
+      subtitle: 'Cloud DB, Audit & Rules',
+      badge: `${mongoUsedPct}%`,
+      icon: ShieldCheck
     }
   ];
+
+  const subTabsByCategory: Record<MainCategoryId, Array<{ id: AdminSection; label: string; badge?: string | number; icon: any }>> = {
+    overview: [],
+    events: [
+      { id: 'events', label: 'Event Galleries', badge: dashboard?.events?.length ?? 0, icon: Camera },
+      { id: 'guests', label: 'Guest QR Invites', badge: dashboard?.guestShares?.length ?? 0, icon: QrCode }
+    ],
+    social: [
+      { id: 'social-all', label: 'All Posts & Collages', badge: dashboard?.socialStats?.totalPosts ?? 0, icon: Sparkles },
+      { id: 'social-vybes', label: 'Vybe Reels', badge: dashboard?.socialStats?.vybesCount ?? 0, icon: Film },
+      { id: 'social-moments', label: '24h Moments', badge: dashboard?.socialStats?.activeMoments ?? 0, icon: RefreshCw },
+      { id: 'social-fitcheck', label: 'FitChecks', badge: dashboard?.socialStats?.fitChecksCount ?? 0, icon: CheckCircle2 }
+    ],
+    users: [
+      { id: 'users-studios', label: 'Studios', badge: studiosCount, icon: Building2 },
+      { id: 'users-customers', label: 'Customers', badge: customersCount, icon: User },
+      { id: 'users-crew', label: 'Crew & Admins', badge: crewCount, icon: Users },
+      { id: 'users-all', label: 'All Accounts', badge: allUsers.length, icon: Search }
+    ],
+    payments: [
+      { id: 'pay-orders', label: 'Orders & Revenue', badge: dashboard?.transactions?.length ?? 0, icon: CreditCard },
+      { id: 'pay-payouts', label: 'Creator Payouts', badge: dashboard?.socialStats?.pendingPayoutsCount ?? 0, icon: Wallet },
+      { id: 'pay-packages', label: 'Hosting Packages', badge: dashboard?.packages?.length ?? 0, icon: Layers },
+      { id: 'pay-download-price', label: 'Download Pricing', badge: `₹${settingsForm.defaultDownloadPrice}`, icon: Download }
+    ],
+    system: [
+      { id: 'sys-storage', label: 'Cloud Storage & DB', badge: `${mongoUsedPct}%`, icon: HardDrive },
+      { id: 'sys-audit', label: 'Security Audit Log', badge: dashboard?.auditLogs?.length ?? 0, icon: ShieldCheck },
+      { id: 'sys-settings', label: 'Platform Settings', icon: Settings }
+    ]
+  };
 
   const selectSection = (id: AdminSection) => {
     setActiveSection(id);
     setMobileSidebarOpen(false);
   };
 
-  const toggleGroupCollapsed = (title: string) => {
-    setCollapsedGroups(prev => ({ ...prev, [title]: !prev[title] }));
-  };
-
-  const visibleSidebarGroups = sidebarGroups.filter(g => {
-    if (sidebarScope === 'events') {
-      return ['Command Center', 'PixLix Events', 'Users & Accounts', 'Payments & Pricing'].includes(g.title);
-    }
-    if (sidebarScope === 'social') {
-      return ['Command Center', 'Pixligram Social Media', 'Users & Accounts', 'Payments & Pricing'].includes(g.title);
-    }
-    return true;
-  });
-
   const renderSidebarNav = () => (
-    <nav className="space-y-3.5">
-      {/* Quick Scope Switcher: All || Events || Social */}
-      <div className="p-1 rounded-xl bg-slate-950 border border-slate-800 grid grid-cols-3 gap-1 text-[11px] font-bold">
-        {[
-          { id: 'all', label: 'All' },
-          { id: 'events', label: 'Events' },
-          { id: 'social', label: 'Social' }
-        ].map(sc => (
+    <nav className="space-y-1.5">
+      <div className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+        Platform Modules
+      </div>
+      {mainCategories.map(cat => {
+        const Icon = cat.icon;
+        const active = activeMainCategory === cat.id;
+        return (
           <button
-            key={sc.id}
-            type="button"
-            onClick={() => {
-              setSidebarScope(sc.id as any);
-              if (sc.id === 'events' && !activeSection.startsWith('events') && activeSection !== 'guests') {
-                setActiveSection('events');
-              } else if (sc.id === 'social' && !activeSection.startsWith('social-')) {
-                setActiveSection('social-all');
-              } else if (sc.id === 'all') {
-                setActiveSection('overview');
-              }
-            }}
-            className={`py-1.5 rounded-lg transition-colors ${
-              sidebarScope === sc.id
-                ? 'bg-rose-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
+            key={cat.id}
+            onClick={() => selectSection(cat.defaultSection)}
+            className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-2xl text-left transition-all ${
+              active
+                ? 'bg-rose-600/20 text-white border border-rose-500/50 shadow-sm'
+                : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
             }`}
           >
-            {sc.label}
+            <span className="flex items-center gap-3 min-w-0">
+              <span
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  active ? 'bg-rose-600 text-white' : 'bg-slate-950 border border-slate-800 text-slate-400'
+                }`}
+              >
+                <Icon className={`w-4 h-4 ${!active && cat.accent ? cat.accent : ''}`} />
+              </span>
+              <span className="min-w-0">
+                <span className="text-xs font-bold block truncate">{cat.label}</span>
+                <span className="text-[10px] text-slate-400 block truncate">{cat.subtitle}</span>
+              </span>
+            </span>
+            {cat.badge !== undefined && (
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono shrink-0 ${
+                  active
+                    ? 'bg-rose-500/30 text-rose-200'
+                    : 'bg-slate-950 text-slate-400 border border-slate-800'
+                }`}
+              >
+                {cat.badge}
+              </span>
+            )}
           </button>
-        ))}
-      </div>
-
-      {visibleSidebarGroups.map(group => {
-        const isCollapsed = Boolean(collapsedGroups[group.title]);
-        return (
-          <div key={group.title} className="space-y-1">
-            <button
-              type="button"
-              onClick={() => toggleGroupCollapsed(group.title)}
-              className="w-full px-2.5 py-1 flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider text-slate-400 hover:text-white transition-colors"
-            >
-              <span>{group.title}</span>
-              {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
-            {!isCollapsed && group.items.map(item => {
-              const Icon = item.icon;
-              const active = activeSection === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => selectSection(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition-all text-left ${
-                    active
-                      ? 'bg-rose-600/20 text-rose-300 border border-rose-500/40 shadow-sm'
-                      : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0 truncate">
-                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-rose-400' : item.accent || 'text-slate-400'}`} />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono shrink-0 ${
-                        active
-                          ? 'bg-rose-500/30 text-rose-200'
-                          : 'bg-slate-950 text-slate-400 border border-slate-800'
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
         );
       })}
     </nav>
@@ -908,25 +903,57 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
           {renderSidebarNav()}
         </aside>
 
-        {/* Mobile Quick Horizontal Section Bar */}
+        {/* Mobile Quick Main Category Bar */}
         <div className="flex md:hidden w-full gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-          {sidebarGroups.flatMap(g => g.items).map(item => (
+          {mainCategories.map(cat => (
             <button
-              key={item.id}
-              onClick={() => selectSection(item.id)}
+              key={cat.id}
+              onClick={() => selectSection(cat.defaultSection)}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap border ${
-                activeSection === item.id
+                activeMainCategory === cat.id
                   ? 'bg-rose-600/25 border-rose-500 text-rose-300'
                   : 'bg-slate-900 border-slate-800 text-slate-400'
               }`}
             >
-              {item.label}
+              {cat.label}
             </button>
           ))}
         </div>
 
         {/* Right Workspace Content */}
-        <div className="flex-1 min-w-0 w-full space-y-6">
+        <div className="flex-1 min-w-0 w-full space-y-5">
+          {/* Horizontal Sub-Category Bar for Active Main Category */}
+          {subTabsByCategory[activeMainCategory].length > 0 && (
+            <div className="flex items-center gap-2 overflow-x-auto pb-1 border-b border-slate-800 no-scrollbar">
+              {subTabsByCategory[activeMainCategory].map(sub => {
+                const SubIcon = sub.icon;
+                const active = activeSection === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    onClick={() => selectSection(sub.id)}
+                    className={`pb-2.5 pt-1 px-3.5 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap inline-flex items-center gap-2 transition-all ${
+                      active
+                        ? 'border-rose-500 text-rose-400'
+                        : 'border-transparent text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <SubIcon className="w-3.5 h-3.5" />
+                    <span>{sub.label}</span>
+                    {sub.badge !== undefined && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono ${
+                          active ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-900 text-slate-400 border border-slate-800'
+                        }`}
+                      >
+                        {sub.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {/* OVERVIEW */}
           {activeSection === 'overview' && (
             <div className="space-y-6">
