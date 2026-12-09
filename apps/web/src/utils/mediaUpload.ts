@@ -35,14 +35,15 @@ export function isRemoteVercelHost(): boolean {
 
 export async function compressImageForUpload(
   file: File,
-  options: { maxEdge?: number; targetMaxBytes?: number; quality?: number } = {}
+  options: { maxEdge?: number; targetMaxBytes?: number; quality?: number; minQuality?: number } = {}
 ): Promise<File> {
   if (isVideoFilename(file.name, file.type)) return file;
   if (file.type === 'image/gif') return file;
 
-  const maxEdge = options.maxEdge ?? 2048;
-  const targetMaxBytes = options.targetMaxBytes ?? 1.5 * 1024 * 1024;
-  const initialQuality = options.quality ?? 0.88;
+  const maxEdge = options.maxEdge ?? 3840;
+  const targetMaxBytes = options.targetMaxBytes ?? 3.1 * 1024 * 1024;
+  const initialQuality = options.quality ?? 0.94;
+  const minQuality = options.minQuality ?? 0.82;
 
   if (file.size <= targetMaxBytes) {
     return file;
@@ -68,9 +69,10 @@ export async function compressImageForUpload(
 
         let q = initialQuality;
         let outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
-        while (outBlob.size > targetMaxBytes && q > 0.56) {
-          q = Number((q - 0.1).toFixed(2));
+        while (outBlob.size > targetMaxBytes && q > minQuality) {
+          q = Number(Math.max(minQuality, q - 0.06).toFixed(2));
           outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+          if (q <= minQuality) break;
         }
         if (outBlob && outBlob.size < file.size) {
           return new File([outBlob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
@@ -109,9 +111,10 @@ export async function compressImageForUpload(
 
         let q = initialQuality;
         let outBlob = await toJpegBlob(q);
-        while (outBlob && outBlob.size > targetMaxBytes && q > 0.56) {
-          q = Number((q - 0.1).toFixed(2));
+        while (outBlob && outBlob.size > targetMaxBytes && q > minQuality) {
+          q = Number(Math.max(minQuality, q - 0.06).toFixed(2));
           outBlob = await toJpegBlob(q);
+          if (q <= minQuality) break;
         }
 
         URL.revokeObjectURL(objectUrl);
@@ -265,7 +268,7 @@ export async function compressVideoForUpload(
     signal?: AbortSignal;
   } = {}
 ): Promise<{ file: File; meta: VideoMetaResult; compressed: boolean }> {
-  const targetMaxBytes = options.targetMaxBytes ?? 3.2 * 1024 * 1024;
+  const targetMaxBytes = options.targetMaxBytes ?? 12 * 1024 * 1024;
   const fallbackMeta = await extractVideoMetadataAndPoster(file);
   if (file.size <= targetMaxBytes) {
     return { file, meta: fallbackMeta, compressed: false };
@@ -346,10 +349,10 @@ export async function compressVideoForUpload(
           return finishFallback();
         }
 
-        // Target bitrate sized toward 3.2 MB while preserving crisp >=360 kbps watchability
-        const rawTargetBps = Math.floor(((targetMaxBytes * 8) / Math.max(duration, 1)) - 72_000);
-        const videoBps = Math.max(360_000, Math.min(1_400_000, rawTargetBps));
-        const maxEdge = videoBps < 500_000 ? 854 : videoBps < 850_000 ? 1024 : 1280;
+        // Target high-clarity HD bitrate (1.2 - 4.5 Mbps) and smooth 30fps without over-compressing
+        const rawTargetBps = Math.floor(((targetMaxBytes * 8) / Math.max(duration, 1)) - 140_000);
+        const videoBps = Math.max(1_200_000, Math.min(4_500_000, rawTargetBps));
+        const maxEdge = videoBps < 1_600_000 ? 1080 : videoBps < 2_600_000 ? 1280 : 1920;
         const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
         const dstW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
         const dstH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
@@ -362,7 +365,7 @@ export async function compressVideoForUpload(
           return finishFallback();
         }
 
-        const stream = canvas.captureStream(24);
+        const stream = canvas.captureStream(30);
         // Capture audio silently via WebAudio without playing through device speakers
         try {
           const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -384,7 +387,7 @@ export async function compressVideoForUpload(
           recorder = new MediaRecorder(stream, {
             mimeType: mimeChoice.mimeType,
             videoBitsPerSecond: videoBps,
-            audioBitsPerSecond: 64_000
+            audioBitsPerSecond: 128_000
           });
         } catch {
           recorder = new MediaRecorder(stream, { mimeType: mimeChoice.mimeType });
@@ -849,11 +852,11 @@ export async function uploadMediaQueue(params: {
         try {
           let fileToSend = origVideo;
           let meta: VideoMetaResult;
-          const shouldCompress = compressVideos && origVideo.size > 3.2 * 1024 * 1024;
+          const shouldCompress = compressVideos && origVideo.size > 12 * 1024 * 1024;
           if (shouldCompress) {
             emitProgress(`${origRawName} (0%)`, 'compressing');
             const compRes = await compressVideoForUpload(origVideo, {
-              targetMaxBytes: 3.2 * 1024 * 1024,
+              targetMaxBytes: 12 * 1024 * 1024,
               signal,
               onProgress: (pct) => {
                 activeWorkerRawBytes.set(workerId, Math.round(rawWeight * 0.25 * (pct / 100)));
@@ -900,14 +903,15 @@ export async function uploadMediaQueue(params: {
         continue;
       }
 
-      // Pipeline on-the-fly image optimization for this batch only (stays safely < 3.4 MB per request)
+      // Preserve originals up to 3.1 MB; only lightly optimize larger DSLR photos to fit Vercel request bounds
       const prepared: { file: File; rawSize: number }[] = [];
       for (const f of rawBatch) {
-        if (!isVideoFilename(f.name, f.type) && f.size > 1.15 * 1024 * 1024) {
+        if (!isVideoFilename(f.name, f.type) && f.size > 3.1 * 1024 * 1024) {
           const compressed = await compressImageForUpload(f, {
-            maxEdge: 2048,
-            targetMaxBytes: 1.05 * 1024 * 1024,
-            quality: 0.85
+            maxEdge: 3840,
+            targetMaxBytes: 3.0 * 1024 * 1024,
+            quality: 0.94,
+            minQuality: 0.84
           });
           rawNameMap.set(compressed, f.name);
           prepared.push({ file: compressed, rawSize: f.size });
@@ -973,4 +977,57 @@ export async function uploadMediaQueue(params: {
   });
 
   return { uploadedCount, skippedCount, failedCount, errors };
+}
+
+export async function uploadSocialChunkedFile(
+  file: File,
+  token: string,
+  onProgress?: (pct: number) => void
+): Promise<string> {
+  const chunkSize = 2.4 * 1024 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+  const dotIdx = file.name.lastIndexOf('.');
+  const rawExt = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : '.mp4';
+  const safeExt = /^[a-z0-9.]+$/i.test(rawExt) ? rawExt : '.mp4';
+  const randHex = Array.from(crypto.getRandomValues(new Uint8Array(8)))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+  const objectKey = `${Date.now()}_${randHex}_soc${safeExt}`;
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const slice = file.slice(start, end);
+    const fd = new FormData();
+    fd.append('chunk', slice, `chunk_${chunkIndex}${safeExt}`);
+    fd.append('objectKey', objectKey);
+    fd.append('chunkIndex', String(chunkIndex));
+    fd.append('totalChunks', String(totalChunks));
+    fd.append('chunkSize', String(chunkSize));
+    fd.append('totalSize', String(file.size));
+    fd.append('contentType', file.type || 'video/mp4');
+
+    const headers: Record<string, string> = {};
+    if (token && token !== 'null' && token !== 'undefined') {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch('/api/v1/social/upload-chunk', { method: 'POST', headers, body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Chunk upload failed (HTTP ${res.status})`);
+    onProgress?.(Math.min(99, Math.round(((chunkIndex + 1) / totalChunks) * 100)));
+  }
+  return objectKey;
+}
+
+export async function stageSocialPhoto(file: File, token: string): Promise<any> {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  const headers: Record<string, string> = {};
+  if (token && token !== 'null' && token !== 'undefined') {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch('/api/v1/social/stage-photo', { method: 'POST', headers, body: fd });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Photo staging failed (HTTP ${res.status})`);
+  return data;
 }

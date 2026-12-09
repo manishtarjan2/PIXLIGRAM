@@ -15,7 +15,9 @@ import {
   formatDuration,
   formatFileSize,
   isRemoteVercelHost,
-  isVideoFilename
+  isVideoFilename,
+  stageSocialPhoto,
+  uploadSocialChunkedFile
 } from '../utils/mediaUpload';
 
 import {
@@ -1079,8 +1081,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       let res: Response;
       if (attachFile) {
         const isImgAttach = String(attachFile.type || '').startsWith('image/');
-        const finalAttach = isImgAttach && isRemoteVercelHost()
-          ? await compressImageForUpload(attachFile, { maxEdge: 1920, targetMaxBytes: 1.4 * 1024 * 1024, quality: 0.86 })
+        const finalAttach = isImgAttach && isRemoteVercelHost() && attachFile.size > 2.9 * 1024 * 1024
+          ? await compressImageForUpload(attachFile, { maxEdge: 2560, targetMaxBytes: 2.8 * 1024 * 1024, quality: 0.92, minQuality: 0.82 })
           : attachFile;
         const fd = new FormData();
         fd.append('file', finalAttach);
@@ -2697,34 +2699,43 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const formData = new FormData();
       const rawUploadList = composerMode === 'moment' || composerMode === 'vybe' ? [composerFiles[0]] : composerFiles;
       const isRemoteHost = isRemoteVercelHost();
-      const photoCount = rawUploadList.filter(f => !isVideoFilename(f.name, f.type)).length;
-      const perPhotoBudget = isRemoteHost
-        ? Math.max(280 * 1024, Math.min(1.4 * 1024 * 1024, Math.floor((3.2 * 1024 * 1024) / Math.max(1, photoCount))))
-        : 10 * 1024 * 1024;
+      const perPhotoLimit = isRemoteHost ? 3.0 * 1024 * 1024 : 15 * 1024 * 1024;
+      const videoCompressThreshold = composerMode === 'moment' ? 8 * 1024 * 1024 : 14 * 1024 * 1024;
+      const videoTargetBytes = composerMode === 'moment' ? 7 * 1024 * 1024 : 12 * 1024 * 1024;
+
       const uploadList: File[] = [];
-      const videoTargetBytes = composerMode === 'moment' ? 1.8 * 1024 * 1024 : 3.2 * 1024 * 1024;
       for (const f of rawUploadList) {
-        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > videoTargetBytes) {
-          setUploadStatusText(`Compressing video ${f.name} for fast playback...`);
+        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > videoCompressThreshold) {
+          setUploadStatusText(`Optimizing video ${f.name}...`);
           const comp = await compressVideoForUpload(f, {
             targetMaxBytes: videoTargetBytes,
-            onProgress: (pct) => setUploadStatusText(`Compressing video (${pct}%): ${f.name}...`)
+            onProgress: (pct) => setUploadStatusText(`Optimizing video (${pct}%): ${f.name}...`)
           });
           uploadList.push(comp.file);
-        } else if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoBudget) {
-          setUploadStatusText(`Optimizing ${f.name} for upload...`);
-          uploadList.push(await compressImageForUpload(f, { maxEdge: 1920, targetMaxBytes: perPhotoBudget, quality: 0.86 }));
+        } else if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoLimit) {
+          setUploadStatusText(`Optimizing ${f.name} (high-res)...`);
+          uploadList.push(await compressImageForUpload(f, { maxEdge: 3840, targetMaxBytes: 2.9 * 1024 * 1024, quality: 0.94, minQuality: 0.84 }));
         } else {
           uploadList.push(f);
         }
       }
-      if (uploadList.length === 1) {
-        formData.append('file', uploadList[0]);
-      } else {
-        for (const f of uploadList) {
-          formData.append('files', f);
+
+      const totalPreparedBytes = uploadList.reduce((sum, f) => sum + (f.size || 0), 0);
+      const useSplitOrChunked = isRemoteHost && totalPreparedBytes > 3.1 * 1024 * 1024;
+
+      if (!useSplitOrChunked) {
+        if (uploadList.length === 1) {
+          formData.append('file', uploadList[0]);
+        } else {
+          for (const f of uploadList) {
+            formData.append('files', f);
+          }
+          formData.append('collageLayout', composerCollageLayout);
         }
-        formData.append('collageLayout', composerCollageLayout);
+      } else {
+        if (uploadList.length > 1) {
+          formData.append('collageLayout', composerCollageLayout);
+        }
       }
       formData.append('authorName', cleanAuthor);
       if (caption.trim()) formData.append('caption', caption.trim());
@@ -2787,10 +2798,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
 
       const videoMetaList: any[] = [];
+      const stagedItemsPayload: any[] = [];
+      const chunkedVideosPayload: any[] = [];
       let hasAnyVideo = false;
       for (let idx = 0; idx < uploadList.length; idx++) {
         const currentFile = uploadList[idx];
-        if (isVideoFilename(currentFile.name, currentFile.type)) {
+        const isVidItem = isVideoFilename(currentFile.name, currentFile.type);
+        if (isVidItem) {
           hasAnyVideo = true;
           setUploadStatusText(`Extracting video poster & duration (${idx + 1}/${uploadList.length})...`);
           const extracted = await extractVideoMetadataAndPoster(currentFile);
@@ -2800,13 +2814,45 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
             duration: extracted.duration
           };
           if (extracted.posterBlob) {
-            formData.append(uploadList.length === 1 ? 'poster' : `poster_${idx}`, extracted.posterBlob, `poster_${idx}.jpg`);
+            const posterField = useSplitOrChunked
+              ? `poster_${chunkedVideosPayload.length}`
+              : uploadList.length === 1
+                ? 'poster'
+                : `poster_${idx}`;
+            formData.append(posterField, extracted.posterBlob, `${posterField}.jpg`);
+          }
+          if (useSplitOrChunked) {
+            const objectKey = await uploadSocialChunkedFile(currentFile, token || '', (pct) => {
+              setUploadPercent(pct);
+              setUploadStatusText(`Uploading high-quality ${composerMode === 'vybe' ? 'Vybe' : 'video'} (${pct}%)...`);
+            });
+            chunkedVideosPayload.push({
+              objectKey,
+              rawName: currentFile.name,
+              mimeType: currentFile.type || 'video/mp4',
+              totalSize: currentFile.size,
+              width: extracted.width,
+              height: extracted.height,
+              duration: extracted.duration
+            });
           }
         } else {
           videoMetaList[idx] = {};
+          if (useSplitOrChunked) {
+            setUploadStatusText(`Uploading high-res photo (${idx + 1}/${uploadList.length})...`);
+            setUploadPercent(Math.min(95, Math.round(((idx + 0.5) / uploadList.length) * 100)));
+            const staged = await stageSocialPhoto(currentFile, token || '');
+            stagedItemsPayload.push(staged);
+          }
         }
       }
-      if (hasAnyVideo) {
+      if (stagedItemsPayload.length > 0) {
+        formData.append('stagedItems', JSON.stringify(stagedItemsPayload));
+      }
+      if (chunkedVideosPayload.length > 0) {
+        formData.append('chunkedVideos', JSON.stringify(chunkedVideosPayload));
+      }
+      if (hasAnyVideo && !useSplitOrChunked) {
         formData.append('metadata', JSON.stringify(uploadList.length === 1 ? videoMetaList[0] : videoMetaList));
       }
 

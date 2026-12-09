@@ -333,38 +333,38 @@ export class MediaService {
     const applyWatermark = options.watermark !== false;
 
     const thumbPromise = baseImage.clone()
-      .resize({ width: 520, height: 520, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 72, effort: 0 })
+      .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 82, effort: 0 })
       .toFile(destThumb)
       .catch(async () => {
         // Fallback if input image codec (e.g. HEIC/RAW) cannot be decoded by Sharp directly
         const safeName = escapeXml(path.basename(originalName, ext).slice(0, 26));
         const fallbackImgSvg = `<svg width="600" height="450" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="450" fill="#0f172a"/><text x="300" y="215" text-anchor="middle" fill="#22d3ee" font-family="sans-serif" font-size="22" font-weight="700">📷 ${safeName}</text><text x="300" y="250" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="14">Original stored safely</text></svg>`;
-        await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 75, effort: 0 }).toFile(destThumb);
+        await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 80, effort: 0 }).toFile(destThumb);
       });
 
     const previewPromise = (async () => {
       try {
         const resized = await baseImage.clone()
-          .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+          .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
           .toBuffer({ resolveWithObject: true });
 
         if (applyWatermark) {
           const wmBuf = buildWatermarkSvg(resized.info.width || width, resized.info.height || height);
           await sharp(resized.data)
             .composite([{ input: wmBuf, gravity: 'center' }])
-            .webp({ quality: 80, effort: 0 })
+            .webp({ quality: 88, effort: 0 })
             .toFile(destPreview);
         } else {
           await sharp(resized.data)
-            .webp({ quality: 80, effort: 0 })
+            .webp({ quality: 88, effort: 0 })
             .toFile(destPreview);
         }
       } catch {
         try {
           await baseImage.clone()
-            .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 80, effort: 0 })
+            .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 88, effort: 0 })
             .toFile(destPreview);
         } catch {
           await fs.promises.copyFile(destThumb, destPreview).catch(() => {});
@@ -490,13 +490,13 @@ export class MediaService {
           [
             '-y',
             '-i', origPath,
-            '-vf', "scale='min(1280,iw)':-2",
+            '-vf', "scale='min(1920,iw)':-2",
             '-c:v', 'libx264',
             '-preset', 'veryfast',
-            '-crf', '26',
+            '-crf', '21',
             '-pix_fmt', 'yuv420p',
             '-c:a', 'aac',
-            '-b:a', '128k',
+            '-b:a', '160k',
             '-movflags', '+faststart',
             tmpPath
           ],
@@ -642,12 +642,12 @@ export class MediaService {
         const posterImg = sharp(posterBuf, { failOnError: false });
         await Promise.all([
           posterImg.clone()
-            .resize({ width: 520, height: 520, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 72, effort: 0 })
+            .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 82, effort: 0 })
             .toFile(destThumb),
           posterImg.clone()
-            .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 78, effort: 0 })
+            .resize({ width: 1600, height: 1080, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 86, effort: 0 })
             .toFile(destPreview)
         ]);
         posterGenerated = true;
@@ -677,6 +677,32 @@ export class MediaService {
       `;
       await sharp(Buffer.from(fallbackSvg)).webp({ quality: 80 }).toFile(destThumb);
       await fs.promises.copyFile(destThumb, destPreview);
+    }
+  }
+
+  static async materializeChunkedFile(
+    key: string,
+    destPath: string,
+    scope: MediaScope = 'social'
+  ): Promise<boolean> {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      const meta = await getMediaChunkMetaFromMongo(key, scope);
+      if (!meta) return false;
+      const fd = await fs.promises.open(destPath, 'w');
+      try {
+        for (let idx = 0; idx < meta.totalChunks; idx++) {
+          const chunk = await loadMediaChunkFromMongo(key, idx, scope);
+          if (!chunk) return false;
+          await fd.write(chunk);
+        }
+      } finally {
+        await fd.close();
+      }
+      return true;
+    } catch (err) {
+      console.warn('materializeChunkedFile warning:', err);
+      return false;
     }
   }
 
@@ -941,8 +967,8 @@ export class MediaService {
             '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[aout]',
             '-map', '0:v:0',
             '-map', '[aout]',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-b:a', '128k',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '160k',
             '-shortest',
             '-movflags', '+faststart',
             outputVideoPath
@@ -953,8 +979,8 @@ export class MediaService {
             '-stream_loop', '-1', '-i', audioSourceVideoPath,
             '-map', '0:v:0',
             '-map', '1:a:0',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-b:a', '128k',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '160k',
             '-shortest',
             '-movflags', '+faststart',
             outputVideoPath
@@ -978,8 +1004,8 @@ export class MediaService {
                 '-i', targetVideoPath,
                 '-stream_loop', '-1', '-i', audioSourceVideoPath,
                 '-map', '0:v:0', '-map', '1:a:0',
-                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
-                '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart',
                 outputVideoPath
               ],
               { timeout: 5 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
@@ -1014,9 +1040,9 @@ export class MediaService {
           '-map', '0:v:0',
           '-map', '1:a:0',
           '-t', String(durationSec),
-          '-vf', "scale='min(1080,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
-          '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac', '-b:a', '128k',
+          '-vf', "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+          '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac', '-b:a', '160k',
           '-shortest',
           '-movflags', '+faststart',
           outputVideoPath

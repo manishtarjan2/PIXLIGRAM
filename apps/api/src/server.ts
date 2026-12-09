@@ -4171,6 +4171,85 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
   res.send(`{"posts":${postsResult.json},"moments":${momentsResult.json}}`);
 });
 
+// Chunked cloud upload for Social Media & Vybe Reels (>3.2MB) without over-compressing
+app.post('/api/v1/social/upload-chunk', authMiddleware, upload.single('chunk'), async (req: Request, res: Response) => {
+  const chunkFile = req.file;
+  if (!chunkFile) {
+    return res.status(400).json({ error: 'Missing video chunk payload' });
+  }
+  try {
+    const objectKey = path.basename(String(req.body.objectKey || '').trim());
+    const chunkIndex = parseInt(String(req.body.chunkIndex ?? '-1'), 10);
+    const totalChunks = parseInt(String(req.body.totalChunks ?? '0'), 10);
+    const chunkSize = parseInt(String(req.body.chunkSize ?? '0'), 10);
+    const totalSize = parseInt(String(req.body.totalSize ?? '0'), 10);
+    const contentType = String(req.body.contentType || 'video/mp4').trim() || 'video/mp4';
+
+    if (!objectKey || chunkIndex < 0 || totalChunks <= 0 || chunkIndex >= totalChunks || chunkSize <= 0 || totalSize <= 0) {
+      return res.status(400).json({ error: 'Invalid video chunk metadata' });
+    }
+
+    const buffer = await fs.promises.readFile(chunkFile.path);
+    if (!isMongoConnected()) await connectMongoDB();
+
+    if (isMongoConnected()) {
+      const saved = await saveMediaChunkToMongo({
+        scope: 'social',
+        key: objectKey,
+        chunkIndex,
+        totalChunks,
+        chunkSize,
+        totalSize,
+        contentType,
+        buffer
+      });
+      if (!saved) {
+        return res.status(500).json({ error: 'Failed to persist social chunk to cloud storage' });
+      }
+    } else {
+      const destOrig = path.join(MEDIA_SCOPE_DIRS.social.originals, objectKey);
+      if (chunkIndex === 0) {
+        await fs.promises.writeFile(destOrig, buffer);
+      } else {
+        await fs.promises.appendFile(destOrig, buffer);
+      }
+    }
+
+    res.json({ ok: true, objectKey, chunkIndex });
+  } catch (err: any) {
+    console.error('Social chunk upload error:', err);
+    res.status(500).json({ error: err?.message || 'Chunk upload failed' });
+  } finally {
+    fs.unlink(chunkFile.path, () => { });
+  }
+});
+
+// Stage a single high-resolution Social Photo (for multi-photo collages > 3.2MB total without crushing individual photos)
+app.post('/api/v1/social/stage-photo', authMiddleware, upload.single('file'), async (req: Request, res: Response) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'Missing photo file' });
+  try {
+    const assetDetails = await MediaService.processImage(file.path, file.originalname, { watermark: false, scope: 'social' });
+    fs.unlink(file.path, () => { });
+    const resolvedMime = MediaService.getMimeType(file.originalname, file.mimetype);
+    res.json({
+      type: 'photo',
+      object_key: assetDetails.objectKey,
+      thumbnail_key: assetDetails.thumbnailKey,
+      preview_key: assetDetails.previewKey,
+      stream_preview_key: null,
+      mime_type: resolvedMime,
+      size: assetDetails.originalSize || file.size,
+      width: assetDetails.width,
+      height: assetDetails.height,
+      duration: 0
+    });
+  } catch (err: any) {
+    fs.unlink(file.path, () => { });
+    res.status(500).json({ error: err?.message || 'Failed to stage photo' });
+  }
+});
+
 // Upload a Photo/Video or Multi-Picture Collage Post to Social Feed
 app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Response) => {
   const allFiles = (req.files as Express.Multer.File[]) || [];
@@ -4186,13 +4265,29 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
     }
   }
 
+  let stagedItems: any[] = [];
+  if (req.body?.stagedItems) {
+    try {
+      const parsed = typeof req.body.stagedItems === 'string' ? JSON.parse(req.body.stagedItems) : req.body.stagedItems;
+      if (Array.isArray(parsed)) stagedItems = parsed.slice(0, 10);
+    } catch { }
+  }
+
+  let chunkedVideos: any[] = [];
+  if (req.body?.chunkedVideos) {
+    try {
+      const parsed = typeof req.body.chunkedVideos === 'string' ? JSON.parse(req.body.chunkedVideos) : req.body.chunkedVideos;
+      if (Array.isArray(parsed)) chunkedVideos = parsed.slice(0, 4);
+    } catch { }
+  }
+
   const cleanupTempUploads = () => {
     for (const f of allFiles) {
       if (f?.path) fs.unlink(f.path, () => { });
     }
   };
 
-  if (mediaFiles.length === 0) {
+  if (mediaFiles.length === 0 && stagedItems.length === 0 && chunkedVideos.length === 0) {
     cleanupTempUploads();
     return res.status(400).json({ error: 'Please select a photo or video to post' });
   }
@@ -4414,6 +4509,128 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
         height: assetDetails.height,
         duration: assetDetails.duration || 0
       });
+    }
+
+    // Include pre-staged high-resolution photos (for multi-photo collages > 3.2MB)
+    for (let sIdx = 0; sIdx < stagedItems.length && processedItems.length < 10; sIdx++) {
+      const st = stagedItems[sIdx];
+      if (!st || !st.object_key) continue;
+      processedItems.push({
+        id: `${postId}_st_${sIdx}`,
+        type: 'photo',
+        object_key: path.basename(String(st.object_key)),
+        thumbnail_key: st.thumbnail_key ? path.basename(String(st.thumbnail_key)) : null,
+        preview_key: st.preview_key ? path.basename(String(st.preview_key)) : null,
+        stream_preview_key: null,
+        mime_type: String(st.mime_type || 'image/jpeg'),
+        size: Number(st.size) || 0,
+        width: Number(st.width) || 1920,
+        height: Number(st.height) || 1080,
+        duration: 0
+      });
+    }
+
+    // Include chunked high-quality Vybe reels / videos (> 3.2MB)
+    for (let cIdx = 0; cIdx < chunkedVideos.length && processedItems.length < 10; cIdx++) {
+      const cv = chunkedVideos[cIdx];
+      const cleanObjectKey = path.basename(String(cv?.objectKey || '').trim());
+      if (!cleanObjectKey) continue;
+      const posterFile = posterFilesMap.get(cIdx) || posterFilesMap.get(0);
+      const rawName = String(cv.rawName || cleanObjectKey).trim();
+      const resolvedMime = MediaService.getMimeType(rawName, String(cv.mimeType || 'video/mp4'));
+      const totalSize = Math.max(1, Number(cv.totalSize) || 1);
+      const width = Math.max(1, Math.round(Number(cv.width) || 1080));
+      const height = Math.max(1, Math.round(Number(cv.height) || 1920));
+      const duration = Math.max(0, Number(Number(cv.duration || 0).toFixed(1)));
+
+      if (resolvedAudioSourcePath && cIdx === 0 && MediaService.hasFfmpeg()) {
+        const tmpAssembled = path.join(MEDIA_SCOPE_DIRS.social.tmp, `${postId}_chunked_src_${cleanObjectKey}`);
+        const localOrig = resolveStorageFile('originals', cleanObjectKey, 'social');
+        const hasLocal = (localOrig && fs.existsSync(localOrig))
+          || (await MediaService.materializeChunkedFile(cleanObjectKey, tmpAssembled, 'social'));
+        const srcPathForMux = (localOrig && fs.existsSync(localOrig)) ? localOrig : tmpAssembled;
+        if (hasLocal && fs.existsSync(srcPathForMux)) {
+          const tmpMux = path.join(MEDIA_SCOPE_DIRS.social.tmp, `${postId}_chunkmux_${cIdx}.mp4`);
+          const ok = await MediaService.mergeVideoWithSourceAudio(srcPathForMux, resolvedAudioSourcePath, tmpMux, audioMode);
+          if (srcPathForMux === tmpAssembled) fs.unlink(tmpAssembled, () => { });
+          if (ok && fs.existsSync(tmpMux)) {
+            const muxedDetails = await MediaService.processVideo(tmpMux, `${path.basename(rawName, path.extname(rawName))}.mp4`, posterFile?.path, { width, height, duration }, undefined, 'social');
+            if ((muxedDetails.originalSize || 0) > 4.4 * 1024 * 1024 && isMongoConnected()) {
+              const muxPath = resolveStorageFile('originals', muxedDetails.objectKey, 'social');
+              if (muxPath && fs.existsSync(muxPath)) {
+                const muxBuf = await fs.promises.readFile(muxPath);
+                const cSize = 2 * 1024 * 1024;
+                const totalChunks = Math.ceil(muxBuf.length / cSize);
+                for (let ci = 0; ci < totalChunks; ci++) {
+                  await saveMediaChunkToMongo({
+                    scope: 'social',
+                    key: muxedDetails.objectKey,
+                    chunkIndex: ci,
+                    totalChunks,
+                    chunkSize: cSize,
+                    totalSize: muxBuf.length,
+                    contentType: 'video/mp4',
+                    buffer: muxBuf.subarray(ci * cSize, Math.min(muxBuf.length, (ci + 1) * cSize))
+                  });
+                }
+              }
+            }
+            fs.unlink(tmpMux, () => { });
+            if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+            processedItems.push({
+              id: `${postId}_cv_${cIdx}`,
+              type: 'video',
+              object_key: muxedDetails.objectKey,
+              thumbnail_key: muxedDetails.thumbnailKey,
+              preview_key: muxedDetails.previewKey,
+              stream_preview_key: null,
+              mime_type: 'video/mp4',
+              size: muxedDetails.originalSize || totalSize,
+              width: muxedDetails.width,
+              height: muxedDetails.height,
+              duration: muxedDetails.duration || duration
+            });
+            continue;
+          }
+        }
+      }
+
+      const baseKey = cleanObjectKey.replace(/\.[^.]+$/, '');
+      const thumbKey = `${baseKey}_vthumb.webp`;
+      const previewKey = `${baseKey}_vprev.webp`;
+      const destThumb = path.join(MEDIA_SCOPE_DIRS.social.thumbnails, thumbKey);
+      const destPreview = path.join(MEDIA_SCOPE_DIRS.social.previews, previewKey);
+
+      let posterBuf: Buffer | null = null;
+      if (posterFile?.path && fs.existsSync(posterFile.path)) {
+        posterBuf = await fs.promises.readFile(posterFile.path).catch(() => null);
+        fs.unlink(posterFile.path, () => { });
+      }
+      await MediaService.writeVideoPosterPair(destThumb, destPreview, rawName, width, height, duration, posterBuf);
+      if (isMongoConnected()) {
+        await Promise.all([
+          syncFileToMongo('social', 'thumbnails', thumbKey, destThumb, 'image/webp'),
+          syncFileToMongo('social', 'previews', previewKey, destPreview, 'image/webp')
+        ]);
+      }
+
+      processedItems.push({
+        id: `${postId}_cv_${cIdx}`,
+        type: 'video',
+        object_key: cleanObjectKey,
+        thumbnail_key: thumbKey,
+        preview_key: previewKey,
+        stream_preview_key: null,
+        mime_type: resolvedMime,
+        size: totalSize,
+        width,
+        height,
+        duration
+      });
+    }
+
+    if (processedItems.length === 0) {
+      return res.status(400).json({ error: 'No valid media items were received' });
     }
 
     const cover = processedItems[0];
@@ -6213,7 +6430,15 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
   const mainFile = allFiles.find(f => f.fieldname === 'file' || f.fieldname === 'files');
   const posterFile = allFiles.find(f => f.fieldname === 'poster' || f.fieldname === 'poster_0');
 
-  if (!mainFile) {
+  let chunkedVideo: any = null;
+  if (req.body?.chunkedVideos) {
+    try {
+      const parsed = typeof req.body.chunkedVideos === 'string' ? JSON.parse(req.body.chunkedVideos) : req.body.chunkedVideos;
+      if (Array.isArray(parsed) && parsed[0]?.objectKey) chunkedVideo = parsed[0];
+    } catch { }
+  }
+
+  if (!mainFile && !chunkedVideo) {
     return res.status(400).json({ error: 'Please select a photo or short clip for your Moment' });
   }
 
@@ -6237,28 +6462,67 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
   }
 
   try {
-    const ext = path.extname(mainFile.originalname).toLowerCase();
-    const isVideo = mainFile.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
     const momentId = `mom_${uuidv4().slice(0, 8)}`;
     let inserted = false;
     let readyStreamKey: string | null = null;
+    let isVideo = false;
+    let resolvedMime = 'image/jpeg';
+    let finalSize = 0;
+    let assetDetails: any;
 
-    const assetDetails = isVideo
-      ? await MediaService.processVideo(mainFile.path, mainFile.originalname, posterFile?.path, meta, (compressedKey) => {
-        readyStreamKey = compressedKey;
-        if (inserted) {
-          try {
-            db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
-          } catch { }
-        }
-      }, 'social')
-      : await MediaService.processImage(mainFile.path, mainFile.originalname, { watermark: false, scope: 'social' });
+    if (chunkedVideo && !mainFile) {
+      isVideo = true;
+      const cleanObjectKey = path.basename(String(chunkedVideo.objectKey).trim());
+      const rawName = String(chunkedVideo.rawName || cleanObjectKey).trim();
+      resolvedMime = MediaService.getMimeType(rawName, String(chunkedVideo.mimeType || 'video/mp4'));
+      finalSize = Math.max(1, Number(chunkedVideo.totalSize) || 1);
+      const width = Math.max(1, Math.round(Number(chunkedVideo.width) || 1080));
+      const height = Math.max(1, Math.round(Number(chunkedVideo.height) || 1920));
+      const duration = Math.max(0, Number(Number(chunkedVideo.duration || 0).toFixed(1)));
+      const baseKey = cleanObjectKey.replace(/\.[^.]+$/, '');
+      const thumbKey = `${baseKey}_vthumb.webp`;
+      const previewKey = `${baseKey}_vprev.webp`;
+      const destThumb = path.join(MEDIA_SCOPE_DIRS.social.thumbnails, thumbKey);
+      const destPreview = path.join(MEDIA_SCOPE_DIRS.social.previews, previewKey);
 
-    fs.unlink(mainFile.path, () => { });
-    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+      let posterBuf: Buffer | null = null;
+      if (posterFile?.path && fs.existsSync(posterFile.path)) {
+        posterBuf = await fs.promises.readFile(posterFile.path).catch(() => null);
+        fs.unlink(posterFile.path, () => { });
+      }
+      await MediaService.writeVideoPosterPair(destThumb, destPreview, rawName, width, height, duration, posterBuf);
+      if (isMongoConnected()) {
+        await Promise.all([
+          syncFileToMongo('social', 'thumbnails', thumbKey, destThumb, 'image/webp'),
+          syncFileToMongo('social', 'previews', previewKey, destPreview, 'image/webp')
+        ]);
+      }
+      assetDetails = {
+        objectKey: cleanObjectKey,
+        thumbnailKey: thumbKey,
+        previewKey,
+        duration
+      };
+    } else {
+      const ext = path.extname(mainFile!.originalname).toLowerCase();
+      isVideo = mainFile!.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
+      assetDetails = isVideo
+        ? await MediaService.processVideo(mainFile!.path, mainFile!.originalname, posterFile?.path, meta, (compressedKey) => {
+          readyStreamKey = compressedKey;
+          if (inserted) {
+            try {
+              db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
+            } catch { }
+          }
+        }, 'social')
+        : await MediaService.processImage(mainFile!.path, mainFile!.originalname, { watermark: false, scope: 'social' });
 
-    const resolvedMime = MediaService.getMimeType(mainFile.originalname, mainFile.mimetype);
-    const finalSize = assetDetails.originalSize || mainFile.size;
+      fs.unlink(mainFile!.path, () => { });
+      if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+
+      resolvedMime = MediaService.getMimeType(mainFile!.originalname, mainFile!.mimetype);
+      finalSize = assetDetails.originalSize || mainFile!.size;
+    }
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
     let cleanStoryMeta: string | null = null;
@@ -6319,7 +6583,7 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
     const created = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
     res.status(201).json(formatMomentItem(created, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
   } catch (err: any) {
-    fs.unlink(mainFile.path, () => { });
+    if (mainFile?.path) fs.unlink(mainFile.path, () => { });
     if (posterFile?.path) fs.unlink(posterFile.path, () => { });
     res.status(500).json({ error: err.message || 'Failed to upload moment' });
   }
