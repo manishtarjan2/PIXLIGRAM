@@ -4310,6 +4310,16 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
     stream_preview_key: target.stream_preview_key
   }, 'social');
   const effectivePostType = target.type || post.media_type;
+  if (!fs.existsSync(filePath) && effectivePostType === 'video') {
+    if (target.stream_preview_key) {
+      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, target.stream_preview_key, 'video/mp4', undefined, 'social');
+      if (streamedPreview) return;
+    }
+    if (target.object_key) {
+      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, target.object_key, target.mime_type || post.mime_type, undefined, 'social');
+      if (streamedOrig) return;
+    }
+  }
   if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.preview_key || post.preview_key)) {
     const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
     if (fallbackPreview) {
@@ -4341,6 +4351,17 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
   let filename = `PixLix_${post.id}${suffix}${ext}`;
   let filePath = (await ensureStorageFile('originals', target.object_key, 'social')) || resolveStorageFileOrDefault('originals', target.object_key, 'social');
   let mimeType = target.mime_type || post.mime_type;
+  if (!fs.existsSync(filePath) && (target.type === 'video' || post.media_type === 'video')) {
+    const chunkKey = target.object_key || target.stream_preview_key;
+    if (chunkKey) {
+      const streamedChunk = await MediaService.streamMongoChunksWithRange(req, res, chunkKey, mimeType, filename, 'social');
+      if (streamedChunk) return;
+    }
+    if (target.stream_preview_key) {
+      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, target.stream_preview_key, 'video/mp4', filename, 'social');
+      if (streamedPreview) return;
+    }
+  }
   if (!fs.existsSync(filePath) && (target.preview_key || post.preview_key)) {
     const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
     if (fallbackPreview) {
