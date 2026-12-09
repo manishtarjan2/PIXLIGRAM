@@ -154,40 +154,59 @@ export interface PendingMongoBlob {
 export function buildWatermarkSvg(imgWidth: number, imgHeight: number): Buffer {
   const maxW = Math.max(1, Math.floor(imgWidth));
   const maxH = Math.max(1, Math.floor(imgHeight));
-  const desiredW = Math.min(maxW, Math.max(80, Math.floor(maxW * 0.68)));
-  const desiredH = Math.min(maxH, Math.max(20, Math.floor(desiredW * (38 / 156))));
-  const boxW = Math.min(maxW, Math.max(1, Math.round(desiredH * (156 / 38))));
-  const boxH = Math.min(maxH, Math.max(1, Math.round(boxW * (38 / 156))));
+  const desiredW = Math.min(maxW, Math.max(80, Math.floor(maxW * 0.56)));
+  const desiredH = Math.min(maxH, Math.max(20, Math.floor(desiredW * (44 / 184))));
+  const boxW = Math.min(maxW, Math.max(1, Math.round(desiredH * (184 / 44))));
+  const boxH = Math.min(maxH, Math.max(1, Math.round(boxW * (44 / 184))));
 
-  // Pure SVG vector paths (zero system-font dependency so serverless Linux never renders tofu boxes)
+  // Pure SVG vector paths (zero font dependency, completely transparent background)
   const glyphs = [
-    { d: 'M 1 13 V 1 H 6 C 8.2 1 8.2 7 6 7 H 1', adv: 12 },                        // P
-    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9 },                              // I
-    { d: 'M 1 1 L 7 13 M 7 1 L 1 13', adv: 12 },                                   // X
-    { d: 'M 1 1 V 13 H 7.2', adv: 11 },                                            // L
-    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9 },                              // I
-    { d: 'M 8 3.3 C 7 1.4 5.5 1 4.2 1 C 2 1 1 3.4 1 7 C 1 10.6 2 13 4.4 13 C 6.8 13 8.2 11.4 8.2 8.4 V 7.4 H 5', adv: 12.5 }, // G
-    { d: 'M 1 13 V 1 H 5.8 C 8 1 8 7 5.8 7 H 1 M 4.4 7 L 7.6 13', adv: 12 },      // R
-    { d: 'M 1 13 L 4.5 1 L 8 13 M 2.4 9 H 6.6', adv: 12.5 },                       // A
-    { d: 'M 1 13 V 1 L 5 8.2 L 9 1 V 13', adv: 11 }                                // M
+    { d: 'M 1 13 V 1 H 6 C 8.2 1 8.2 7 6 7 H 1', adv: 12.5 },                        // P
+    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9.5 },                              // I
+    { d: 'M 1 1 L 7 13 M 7 1 L 1 13', adv: 12.5 },                                   // X
+    { d: 'M 1 1 V 13 H 7.2', adv: 11.5 },                                            // L
+    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9.5 },                              // I
+    { d: 'M 8 3.3 C 7 1.4 5.5 1 4.2 1 C 2 1 1 3.4 1 7 C 1 10.6 2 13 4.4 13 C 6.8 13 8.2 11.4 8.2 8.4 V 7.4 H 5', adv: 13 }, // G
+    { d: 'M 1 13 V 1 H 5.8 C 8 1 8 7 5.8 7 H 1 M 4.4 7 L 7.6 13', adv: 12.5 },      // R
+    { d: 'M 1 13 L 4.5 1 L 8 13 M 2.4 9 H 6.6', adv: 13 },                         // A
+    { d: 'M 1 13 V 1 L 5 8.2 L 9 1 V 13', adv: 11 }                                  // M
   ];
 
-  let curX = 36;
+  let curX = 50;
   const glyphPaths = glyphs.map(g => {
-    const el = `<path d="${g.d}" transform="translate(${curX}, 12)" />`;
+    const el = `<path d="${g.d}" transform="translate(${curX}, 15)" />`;
     curX += g.adv;
     return el;
   }).join('');
 
   return Buffer.from(`
-    <svg width="${boxW}" height="${boxH}" viewBox="0 0 156 38" xmlns="http://www.w3.org/2000/svg">
-      <rect x="2" y="2" width="152" height="34" rx="8" fill="rgba(2,6,23,0.48)" stroke="rgba(255,255,255,0.26)" stroke-width="1.2"/>
-      <g transform="translate(17, 19)" fill="none">
-        <circle cx="0" cy="0" r="8.2" stroke="#22d3ee" stroke-width="1.8" opacity="0.9"/>
-        <circle cx="0" cy="0" r="3.4" stroke="#f472b6" stroke-width="1.8" opacity="0.95"/>
-        <circle cx="4.8" cy="-4.8" r="1.2" fill="#facc15" opacity="0.95"/>
+    <svg width="${boxW}" height="${boxH}" viewBox="0 0 184 44" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="wm_pxg_grad" x1="18" y1="12" x2="106" y2="108" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#22d3ee" />
+          <stop offset="35%" stop-color="#6366f1" />
+          <stop offset="70%" stop-color="#ec4899" />
+          <stop offset="100%" stop-color="#f59e0b" />
+        </linearGradient>
+      </defs>
+      <!-- Transparent Pixligram Emblem -->
+      <g transform="translate(8, 5) scale(0.285)" opacity="0.5">
+        <rect x="16" y="20" width="12" height="12" rx="3.2" fill="#67e8f9" />
+        <rect x="6" y="37" width="10" height="10" rx="2.8" fill="#a855f7" />
+        <rect x="19" y="42" width="14" height="14" rx="3.8" fill="#f472b6" />
+        <rect x="7" y="59" width="8.5" height="8.5" rx="2.5" fill="#fbbf24" />
+        <rect x="20" y="62" width="11" height="11" rx="3" fill="#ec4899" />
+        <path d="M48 16H71C93.5 16 109 31.5 109 53C109 74.5 93.5 90 71 90H57.5L43.5 104.5C40.2 107.9 35 105.5 35 100.8V29C35 21.8 40.8 16 48 16Z" fill="url(#wm_pxg_grad)" />
+        <circle cx="91" cy="31" r="4.2" fill="#ffffff" />
+        <circle cx="71" cy="53" r="22" fill="none" stroke="#ffffff" stroke-width="3.8" />
+        <circle cx="71" cy="53" r="8.5" fill="#ffffff" />
+        <path d="M71 31L79 46M89 41L77 52M89 65L74 60M71 75L63 60M53 65L65 54M53 41L68 46" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
       </g>
-      <g fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Dual-stroke translucent PIXLIGRAM wordmark (legible on both dark & bright areas, no box) -->
+      <g fill="none" stroke="rgba(15,23,42,0.32)" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
+        ${glyphPaths}
+      </g>
+      <g fill="none" stroke="rgba(255,255,255,0.58)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
         ${glyphPaths}
       </g>
     </svg>
