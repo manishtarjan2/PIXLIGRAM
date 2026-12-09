@@ -154,24 +154,40 @@ export interface PendingMongoBlob {
 function buildWatermarkSvg(imgWidth: number, imgHeight: number): Buffer {
   const safeW = Math.max(120, Math.floor(imgWidth));
   const safeH = Math.max(50, Math.floor(imgHeight));
-  const boxW = Math.min(safeW, Math.max(180, Math.floor(safeW * 0.84)));
-  const boxH = Math.min(safeH, Math.max(54, Math.floor(boxW * 0.24)));
-  const titleSize = Math.max(16, Math.min(54, Math.round(boxH * 0.42)));
-  const subSize = Math.max(9, Math.min(20, Math.round(boxH * 0.16)));
-  const letterSpacing = Math.max(2, Math.round(titleSize * 0.16));
-  const titleY = Math.round(boxH * 0.50);
-  const subY = Math.round(boxH * 0.78);
-  const rx = Math.max(8, Math.round(boxH * 0.14));
+  const boxW = Math.min(safeW, Math.max(180, Math.floor(safeW * 0.68)));
+  const boxH = Math.min(safeH, Math.max(44, Math.floor(boxW * (38 / 156))));
+
+  // Pure SVG vector paths (zero system-font dependency so serverless Linux never renders tofu boxes)
+  const glyphs = [
+    { d: 'M 1 13 V 1 H 6 C 8.2 1 8.2 7 6 7 H 1', adv: 12 },                        // P
+    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9 },                              // I
+    { d: 'M 1 1 L 7 13 M 7 1 L 1 13', adv: 12 },                                   // X
+    { d: 'M 1 1 V 13 H 7.2', adv: 11 },                                            // L
+    { d: 'M 1 1 H 5 M 3 1 V 13 M 1 13 H 5', adv: 9 },                              // I
+    { d: 'M 8 3.3 C 7 1.4 5.5 1 4.2 1 C 2 1 1 3.4 1 7 C 1 10.6 2 13 4.4 13 C 6.8 13 8.2 11.4 8.2 8.4 V 7.4 H 5', adv: 12.5 }, // G
+    { d: 'M 1 13 V 1 H 5.8 C 8 1 8 7 5.8 7 H 1 M 4.4 7 L 7.6 13', adv: 12 },      // R
+    { d: 'M 1 13 L 4.5 1 L 8 13 M 2.4 9 H 6.6', adv: 12.5 },                       // A
+    { d: 'M 1 13 V 1 L 5 8.2 L 9 1 V 13', adv: 11 }                                // M
+  ];
+
+  let curX = 36;
+  const glyphPaths = glyphs.map(g => {
+    const el = `<path d="${g.d}" transform="translate(${curX}, 12)" />`;
+    curX += g.adv;
+    return el;
+  }).join('');
 
   return Buffer.from(`
-    <svg width="${boxW}" height="${boxH}" xmlns="http://www.w3.org/2000/svg">
-      <rect x="0" y="0" width="${boxW}" height="${boxH}" rx="${rx}" fill="rgba(2,6,23,0.42)" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
-      <text x="50%" y="${titleY}" text-anchor="middle" fill="rgba(255,255,255,0.78)" font-size="${titleSize}" font-family="Arial, Helvetica, sans-serif" font-weight="900" letter-spacing="${letterSpacing}">
-        PIXLIGRAM
-      </text>
-      <text x="50%" y="${subY}" text-anchor="middle" fill="rgba(226,232,240,0.72)" font-size="${subSize}" font-family="Arial, Helvetica, sans-serif" font-weight="700" letter-spacing="2">
-        PREVIEW - UNLOCK ORIGINAL
-      </text>
+    <svg width="${boxW}" height="${boxH}" viewBox="0 0 156 38" xmlns="http://www.w3.org/2000/svg">
+      <rect x="2" y="2" width="152" height="34" rx="8" fill="rgba(2,6,23,0.48)" stroke="rgba(255,255,255,0.26)" stroke-width="1.2"/>
+      <g transform="translate(17, 19)" fill="none">
+        <circle cx="0" cy="0" r="8.2" stroke="#22d3ee" stroke-width="1.8" opacity="0.9"/>
+        <circle cx="0" cy="0" r="3.4" stroke="#f472b6" stroke-width="1.8" opacity="0.95"/>
+        <circle cx="4.8" cy="-4.8" r="1.2" fill="#facc15" opacity="0.95"/>
+      </g>
+      <g fill="none" stroke="rgba(255,255,255,0.88)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        ${glyphPaths}
+      </g>
     </svg>
   `);
 }
