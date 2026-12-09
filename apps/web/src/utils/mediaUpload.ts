@@ -418,7 +418,27 @@ export async function uploadMediaQueue(params: {
       const rawWeight = rawBatch.reduce((s, f) => s + (f.size || 0), 0);
 
       if (!isRemoteHost) {
-        await sendSubBatch(workerId, rawBatch, rawWeight);
+        try {
+          await sendSubBatch(workerId, rawBatch, rawWeight);
+        } catch (err: any) {
+          if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
+          activeWorkerRawBytes.delete(workerId);
+          completedRawBytes += rawWeight;
+          completedFiles += rawBatch.length;
+          failedCount += rawBatch.length;
+          errors.push(`${rawBatch[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
+          emitProgress(rawBatch[0]?.name, 'uploading');
+        }
+        continue;
+      }
+
+      // On Vercel cloud, fail fast cleanly on single videos > 4.4 MB without crashing remaining photos
+      if (rawBatch.length === 1 && isVideoFilename(rawBatch[0].name, rawBatch[0].type) && rawBatch[0].size > 4.4 * 1024 * 1024) {
+        completedRawBytes += rawWeight;
+        completedFiles += 1;
+        failedCount += 1;
+        errors.push(`${rawBatch[0].name}: Video exceeds cloud 4.5 MB upload limit (${formatFileSize(rawBatch[0].size)}).`);
+        emitProgress(rawBatch[0].name, 'uploading');
         continue;
       }
 
@@ -443,7 +463,17 @@ export async function uploadMediaQueue(params: {
       let chunkRaw = 0;
       for (const item of prepared) {
         if (chunkFiles.length > 0 && chunkWire + item.file.size > 3.4 * 1024 * 1024) {
-          await sendSubBatch(workerId, chunkFiles, chunkRaw);
+          try {
+            await sendSubBatch(workerId, chunkFiles, chunkRaw);
+          } catch (err: any) {
+            if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
+            activeWorkerRawBytes.delete(workerId);
+            completedRawBytes += chunkRaw;
+            completedFiles += chunkFiles.length;
+            failedCount += chunkFiles.length;
+            errors.push(`${chunkFiles[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
+            emitProgress(chunkFiles[0]?.name, 'uploading');
+          }
           chunkFiles = [];
           chunkWire = 0;
           chunkRaw = 0;
@@ -453,7 +483,17 @@ export async function uploadMediaQueue(params: {
         chunkRaw += item.rawSize;
       }
       if (chunkFiles.length > 0) {
-        await sendSubBatch(workerId, chunkFiles, chunkRaw);
+        try {
+          await sendSubBatch(workerId, chunkFiles, chunkRaw);
+        } catch (err: any) {
+          if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
+          activeWorkerRawBytes.delete(workerId);
+          completedRawBytes += chunkRaw;
+          completedFiles += chunkFiles.length;
+          failedCount += chunkFiles.length;
+          errors.push(`${chunkFiles[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
+          emitProgress(chunkFiles[0]?.name, 'uploading');
+        }
       }
     }
   };

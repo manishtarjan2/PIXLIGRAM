@@ -157,6 +157,8 @@ const WATERMARK_SVG_BUF = Buffer.from(`
   </svg>
 `);
 
+const VIDEO_BLOB_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.3gp']);
+
 export async function collectMongoBlob(
   scope: MediaScope,
   bucket: StorageBucket,
@@ -166,9 +168,11 @@ export async function collectMongoBlob(
 ): Promise<PendingMongoBlob | null> {
   try {
     const stat = await fs.promises.stat(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const isVideoFile = VIDEO_BLOB_EXTS.has(ext) || Boolean(mime && mime.startsWith('video/'));
     const maxBytes = bucket === 'originals'
-      ? (scope === 'social' ? 2 * 1024 * 1024 : 512 * 1024)
-      : 4 * 1024 * 1024;
+      ? (isVideoFile ? 4.5 * 1024 * 1024 : scope === 'social' ? 2 * 1024 * 1024 : 512 * 1024)
+      : 4.5 * 1024 * 1024;
     if (stat.size > 0 && stat.size <= maxBytes) {
       const buffer = await fs.promises.readFile(filePath);
       return {
@@ -413,6 +417,7 @@ export class MediaService {
                 const stat = await fs.promises.stat(tmpPath);
                 if (stat.size > 0) {
                   await this.moveFileSafe(tmpPath, finalPath);
+                  await syncFileToMongo(scope, 'previews', streamPreviewKey, finalPath, 'video/mp4');
                   onCompressedReady?.(streamPreviewKey);
                 } else {
                   await fs.promises.unlink(tmpPath).catch(() => {});
@@ -439,7 +444,8 @@ export class MediaService {
     posterPath?: string | null,
     meta?: { width?: number; height?: number; duration?: number },
     onCompressedReady?: (streamPreviewKey: string) => void,
-    scope: MediaScope = 'events'
+    scope: MediaScope = 'events',
+    options: { deferMongoSync?: boolean } = {}
   ) {
     const dirs = MEDIA_SCOPE_DIRS[scope];
     const ext = path.extname(originalName).toLowerCase() || '.mp4';
@@ -483,12 +489,12 @@ export class MediaService {
         const posterImg = sharp(posterBuf, { failOnError: false });
         await Promise.all([
           posterImg.clone()
-            .resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 76, effort: 2 })
+            .resize({ width: 520, height: 520, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 72, effort: 0 })
             .toFile(destThumb),
           posterImg.clone()
             .resize({ width: 1280, height: 720, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 82, effort: 2 })
+            .webp({ quality: 78, effort: 0 })
             .toFile(destPreview)
         ]);
         posterGenerated = true;
@@ -523,12 +529,21 @@ export class MediaService {
     // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
     this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
 
-    if (isMongoConnected()) {
-      await Promise.all([
-        syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-        syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp'),
-        syncFileToMongo(scope, 'originals', origKey, destOrig)
+    const pendingBlobs: PendingMongoBlob[] = [];
+    if (options.deferMongoSync) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
+        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
       ]);
+      for (const b of collected) if (b) pendingBlobs.push(b);
+    } else if (isMongoConnected()) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
+        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
+      ]);
+      await saveMediaBlobsBulk(collected.filter((b): b is PendingMongoBlob => Boolean(b)));
     }
 
     return {
@@ -539,7 +554,8 @@ export class MediaService {
       width,
       height,
       duration,
-      originalSize: origStat.size
+      originalSize: origStat.size,
+      pendingBlobs
     };
   }
 

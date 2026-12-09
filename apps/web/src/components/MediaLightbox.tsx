@@ -36,6 +36,11 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   const hasNext = currentIndex >= 0 && currentIndex < items.length - 1;
   const dragStartX = useRef<number | null>(null);
   const [dragOffsetX, setDragOffsetX] = useState(0);
+  const [videoError, setVideoError] = useState(false);
+
+  useEffect(() => {
+    setVideoError(false);
+  }, [currentItem.id]);
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, video, a')) return;
@@ -144,16 +149,37 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
           )}
 
           {isVideo ? (
-            <video
-              key={currentItem.id}
-              src={streamUrlFor(currentItem)}
-              poster={currentItem.thumbnailUrl || currentItem.previewUrl || undefined}
-              controls
-              autoPlay
-              playsInline
-              preload="metadata"
-              className="max-h-[64vh] max-w-full w-full rounded-xl bg-black shadow-2xl outline-none"
-            />
+            videoError ? (
+              <div className="max-w-md w-full p-6 rounded-2xl bg-slate-900 border border-slate-700 text-center space-y-3">
+                <Film className="w-10 h-10 text-cyan-400 mx-auto" />
+                <p className="text-sm font-bold text-white">Video preview could not be streamed in browser</p>
+                <p className="text-xs text-slate-400">
+                  This may be a large local studio video or a camera codec (such as HEVC/MOV) not supported by inline browser playback.
+                </p>
+                {canDownload && dlUrl && (
+                  <a
+                    href={dlUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs hover:brightness-110"
+                  >
+                    <Download className="w-4 h-4" /> Download Video File
+                  </a>
+                )}
+              </div>
+            ) : (
+              <video
+                key={currentItem.id}
+                src={streamUrlFor(currentItem)}
+                poster={currentItem.thumbnailUrl || currentItem.previewUrl || undefined}
+                controls
+                autoPlay
+                playsInline
+                preload="metadata"
+                onError={() => setVideoError(true)}
+                className="max-h-[64vh] max-w-full w-full rounded-xl bg-black shadow-2xl outline-none"
+              />
+            )
           ) : (
             <img
               key={currentItem.id}

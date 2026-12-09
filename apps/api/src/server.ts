@@ -1494,6 +1494,8 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     readyStreamKey: string | null;
   }> = [];
   const pendingBlobs: PendingMongoBlob[] = [];
+  const insertedIds = new Set<string>();
+  const readyStreamKeyByMedia = new Map<string, string>();
 
   const CONCURRENCY = 6;
   for (let i = 0; i < files.length; i += CONCURRENCY) {
@@ -1508,20 +1510,18 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           const meta = metadataList[fileIndex] || {};
 
           const mediaId = `med_${uuidv4().slice(0, 8)}`;
-          let inserted = false;
-          let readyStreamKey: string | null = null;
 
           const assetDetails: any = isVideo
             ? await MediaService.processVideo(file.path, file.originalname, posterFile?.path, meta, (compressedKey) => {
-              readyStreamKey = compressedKey;
-              if (inserted) {
+              readyStreamKeyByMedia.set(mediaId, compressedKey);
+              if (insertedIds.has(mediaId)) {
                 try {
                   db.prepare('UPDATE media_assets SET stream_preview_key = ? WHERE id = ?').run(compressedKey, mediaId);
                 } catch (e) {
                   console.warn('Failed to update stream_preview_key:', e);
                 }
               }
-            }, 'events')
+            }, 'events', { deferMongoSync: true })
             : await MediaService.processImage(file.path, file.originalname, { scope: 'events', deferMongoSync: true });
 
           // Ensure tmp cleanup
@@ -1547,7 +1547,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
             duration: assetDetails.duration || 0,
             thumbnailKey: assetDetails.thumbnailKey,
             previewKey: assetDetails.previewKey,
-            readyStreamKey
+            readyStreamKey: readyStreamKeyByMedia.get(mediaId) || null
           });
 
           return {
@@ -1585,12 +1585,14 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     `);
     db.transaction(() => {
       for (const item of pendingInserts) {
+        const effectiveStreamKey = readyStreamKeyByMedia.get(item.mediaId) || item.readyStreamKey;
         insertStmt.run(
           item.mediaId, eventId, req.user!.id, item.origKey, item.originalFilename,
           item.type, item.resolvedMime, item.finalSize,
           item.width, item.height, item.duration,
-          item.thumbnailKey, item.previewKey, item.readyStreamKey, targetFolder
+          item.thumbnailKey, item.previewKey, effectiveStreamKey, targetFolder
         );
+        insertedIds.add(item.mediaId);
       }
       if (event.status === 'awaiting_payment' || event.status === 'uploading') {
         db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
@@ -1680,7 +1682,7 @@ app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, re
     await ensureStorageFile('previews', media.stream_preview_key, 'events');
   }
   let { filePath, mimeType } = resolveStreamFile(media);
-  if (!fs.existsSync(filePath) && media.preview_key) {
+  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
     const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
     if (prevPath) {
       filePath = prevPath;
@@ -1710,7 +1712,7 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
   let filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
   let downloadMime = media.mime_type;
   let downloadName = media.original_filename;
-  if (!fs.existsSync(filePath) && media.preview_key) {
+  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
     const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
     if (fallbackPreview) {
       filePath = fallbackPreview;
@@ -2203,7 +2205,7 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
     await ensureStorageFile('previews', media.stream_preview_key, 'events');
   }
   let { filePath, mimeType } = resolveStreamFile(media);
-  if (!fs.existsSync(filePath) && media.preview_key) {
+  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
     const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
     if (prevPath) {
       filePath = prevPath;
@@ -3756,14 +3758,15 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
     mime_type: target.mime_type,
     stream_preview_key: target.stream_preview_key
   }, 'social');
-  if (!fs.existsSync(filePath) && (target.preview_key || post.preview_key)) {
+  const effectivePostType = target.type || post.media_type;
+  if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.preview_key || post.preview_key)) {
     const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
     if (fallbackPreview) {
       filePath = fallbackPreview;
       mimeType = 'image/webp';
     }
   }
-  if (!fs.existsSync(filePath) && (target.thumbnail_key || post.thumbnail_key)) {
+  if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.thumbnail_key || post.thumbnail_key)) {
     const fallbackThumb = await ensureStorageFile('thumbnails', target.thumbnail_key || post.thumbnail_key, 'social');
     if (fallbackThumb) {
       filePath = fallbackThumb;
