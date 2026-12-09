@@ -153,22 +153,30 @@ export async function uploadMediaQueue(params: {
   const totalFiles = files.length;
   const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
 
-  // Group into smart batches: videos or large files (>10MB) go 1-by-1; smaller photos go 5 at a time
+  // Group into smart batches: respect Vercel serverless ~4.5MB limit in deployed origins
+  const isRemoteHost = typeof window !== 'undefined' && !['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const maxBatchBytes = isRemoteHost ? 3.2 * 1024 * 1024 : 25 * 1024 * 1024;
+  const maxBatchCount = isRemoteHost ? 4 : 5;
   const batches: File[][] = [];
   let photoBatch: File[] = [];
+  let photoBatchBytes = 0;
   for (const file of files) {
-    if (isVideoFilename(file.name, file.type) || file.size > 10 * 1024 * 1024) {
+    const fSize = file.size || 0;
+    if (isVideoFilename(file.name, file.type) || fSize > maxBatchBytes) {
       if (photoBatch.length > 0) {
         batches.push(photoBatch);
         photoBatch = [];
+        photoBatchBytes = 0;
       }
       batches.push([file]);
     } else {
-      photoBatch.push(file);
-      if (photoBatch.length >= 5) {
+      if (photoBatch.length > 0 && (photoBatch.length >= maxBatchCount || photoBatchBytes + fSize > maxBatchBytes)) {
         batches.push(photoBatch);
         photoBatch = [];
+        photoBatchBytes = 0;
       }
+      photoBatch.push(file);
+      photoBatchBytes += fSize;
     }
   }
   if (photoBatch.length > 0) batches.push(photoBatch);

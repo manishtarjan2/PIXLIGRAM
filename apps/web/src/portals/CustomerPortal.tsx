@@ -114,6 +114,8 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   }, [currentUser, activeAuthToken]);
 
   useEffect(() => {
+    setSelectedMediaIds([]);
+    setSelectionMode(false);
     if (session?.event?.id && session?.token) {
       loadEventGallery(session.event.id);
       loadGuestShares(session.event.id, session.token);
@@ -126,6 +128,10 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [selectedMediaType, setSelectedMediaType] = useState<'all' | 'photo' | 'video'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedPhotoModal, setSelectedPhotoModal] = useState<any>(null);
+  const [selectedMediaIds, setSelectedMediaIds] = useState<string[]>([]);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [downloadingBatch, setDownloadingBatch] = useState(false);
+  const [downloadProgressText, setDownloadProgressText] = useState('');
 
   // Generate Guest Share State (SRS 4.5)
   const [shareTitle, setShareTitle] = useState('Family & Relatives Guest Code');
@@ -338,6 +344,73 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     if (selectedMediaType !== 'all' && item.type !== selectedMediaType) return false;
     return true;
   });
+
+  const toggleMediaSelection = (mediaId: string) => {
+    setSelectedMediaIds(prev =>
+      prev.includes(mediaId) ? prev.filter(id => id !== mediaId) : [...prev, mediaId]
+    );
+  };
+
+  const allFilteredSelected =
+    filteredMedia.length > 0 && filteredMedia.every(m => selectedMediaIds.includes(m.id));
+
+  const handleToggleSelectAll = () => {
+    if (allFilteredSelected) {
+      const filteredSet = new Set(filteredMedia.map(m => m.id));
+      setSelectedMediaIds(prev => prev.filter(id => !filteredSet.has(id)));
+    } else {
+      const merged = new Set(selectedMediaIds);
+      for (const m of filteredMedia) merged.add(m.id);
+      setSelectedMediaIds(Array.from(merged));
+    }
+  };
+
+  const handleBatchDownload = async () => {
+    if (!session?.token || selectedMediaIds.length === 0 || downloadingBatch) return;
+    const selectedSet = new Set(selectedMediaIds);
+    const itemsToDownload = media.filter(m => selectedSet.has(m.id));
+    if (itemsToDownload.length === 0) return;
+
+    setDownloadingBatch(true);
+    let successCount = 0;
+    let failCount = 0;
+    try {
+      for (let i = 0; i < itemsToDownload.length; i++) {
+        const item = itemsToDownload[i];
+        setDownloadProgressText(`Downloading ${i + 1} / ${itemsToDownload.length}...`);
+        try {
+          const url = `/api/v1/customer/media/${encodeURIComponent(item.id)}/original?token=${encodeURIComponent(session.token)}`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = item.original_filename || `PixLix_${item.id}`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+          successCount++;
+          if (i < itemsToDownload.length - 1) {
+            await new Promise(resolve => setTimeout(resolve, 220));
+          }
+        } catch {
+          failCount++;
+        }
+      }
+      if (successCount > 0 && failCount === 0) {
+        showToast(`Downloaded ${successCount} original file(s)!`);
+      } else if (successCount > 0) {
+        showToast(`Downloaded ${successCount} file(s); ${failCount} failed.`, 'error');
+      } else {
+        showToast('Failed to download selected files. Please try again.', 'error');
+      }
+    } finally {
+      setDownloadingBatch(false);
+      setDownloadProgressText('');
+    }
+  };
 
   if (!session) {
     if (isCustomerAccount) {
@@ -682,16 +755,88 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
               })()}
             </div>
 
-            <div className="w-full sm:w-64">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <input
                 type="text"
                 placeholder="Search ceremony, photo, or video..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                className="flex-1 sm:w-56 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
               />
+              {filteredMedia.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectionMode || selectedMediaIds.length > 0) {
+                      setSelectionMode(false);
+                      setSelectedMediaIds([]);
+                    } else {
+                      setSelectionMode(true);
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all inline-flex items-center gap-1.5 shrink-0 ${selectionMode || selectedMediaIds.length > 0
+                    ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  <span>{selectionMode || selectedMediaIds.length > 0 ? 'Done' : 'Select'}</span>
+                </button>
+              )}
             </div>
           </div>
+
+          {/* Multi-Select Batch Download Bar */}
+          {(selectionMode || selectedMediaIds.length > 0) && filteredMedia.length > 0 && (
+            <div className="sticky top-20 z-30 p-3 sm:p-3.5 rounded-2xl bg-cyan-950/95 backdrop-blur-md border border-cyan-700 shadow-2xl flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 text-cyan-200 text-xs font-bold">
+                <CheckSquare className="w-4 h-4 text-cyan-300 shrink-0" />
+                <span>
+                  {selectedMediaIds.length > 0
+                    ? `${selectedMediaIds.length} item(s) selected`
+                    : 'Tap photos or videos to select'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleSelectAll}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 border border-cyan-800 text-cyan-200 hover:text-white text-xs font-semibold"
+                >
+                  {allFilteredSelected ? 'Deselect All' : `Select All (${filteredMedia.length})`}
+                </button>
+
+                {selectedMediaIds.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={downloadingBatch}
+                    onClick={handleBatchDownload}
+                    className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-lg shadow-cyan-500/20"
+                  >
+                    <Download className={`w-3.5 h-3.5 ${downloadingBatch ? 'animate-bounce' : ''}`} />
+                    <span>
+                      {downloadingBatch
+                        ? downloadProgressText || 'Downloading...'
+                        : `Download Selected (${selectedMediaIds.length})`}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={downloadingBatch}
+                  onClick={() => {
+                    setSelectedMediaIds([]);
+                    setSelectionMode(false);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Photo & Video Grid */}
           {filteredMedia.length === 0 ? (
@@ -704,12 +849,39 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
               {filteredMedia.map(m => {
                 const isVid = m.type === 'video';
+                const isSelected = selectedMediaIds.includes(m.id);
                 return (
                   <div
                     key={m.id}
-                    className="group relative rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 hover:border-cyan-500/60 transition-all shadow-md cursor-pointer"
-                    onClick={() => setSelectedPhotoModal(m)}
+                    className={`group relative rounded-2xl overflow-hidden bg-slate-900 border transition-all shadow-md cursor-pointer ${isSelected
+                      ? 'border-cyan-400 ring-2 ring-cyan-400/50'
+                      : 'border-slate-800 hover:border-cyan-500/60'
+                      }`}
+                    onClick={() => {
+                      if (selectionMode || selectedMediaIds.length > 0) {
+                        toggleMediaSelection(m.id);
+                      } else {
+                        setSelectedPhotoModal(m);
+                      }
+                    }}
                   >
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        toggleMediaSelection(m.id);
+                      }}
+                      title={isSelected ? 'Deselect' : 'Select for download'}
+                      aria-label={isSelected ? 'Deselect photo' : 'Select photo for download'}
+                      className={`absolute top-2 right-2 z-30 p-1.5 rounded-lg backdrop-blur-md border transition-all ${isSelected
+                        ? 'bg-cyan-500 text-slate-950 border-cyan-300 opacity-100 shadow-lg'
+                        : selectionMode || selectedMediaIds.length > 0
+                          ? 'bg-black/70 text-white border-white/30 opacity-100'
+                          : 'bg-black/65 text-white/90 border-white/25 opacity-90 sm:opacity-0 sm:group-hover:opacity-100'
+                        }`}
+                    >
+                      {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                    </button>
                     <div className="relative aspect-[4/3] bg-slate-950 overflow-hidden">
                       {m.thumbnailUrl || m.previewUrl || m.thumbnail_key ? (
                         <img

@@ -3,8 +3,9 @@ import path from 'path';
 import fs from 'fs';
 import {
   connectMongoDB,
+  getSqliteSnapshotUpdatedAt,
   isMongoConnected,
-  loadSqliteSnapshotFromMongo,
+  loadSqliteSnapshotWithMeta,
   saveSqliteSnapshotToMongo
 } from './mongooseDb';
 
@@ -20,10 +21,14 @@ try {
 const dbPath = path.join(dbDir, 'pixnex.sqlite');
 
 let sqlDb: Database;
+let cachedSqlConstructor: any = null;
 let inTransaction = false;
-let pendingSyncChain: Promise<void> = Promise.resolve();
+let syncInFlight: Promise<void> | null = null;
+let localSyncTimer: NodeJS.Timeout | null = null;
 let needsCloudSync = false;
 let dbVersion = 1;
+let loadedCloudUpdatedAt = 0;
+let lastFreshnessCheckAt = 0;
 
 export function getDbVersion(): number {
   return dbVersion;
@@ -33,28 +38,82 @@ export function bumpDbVersion() {
   dbVersion += 1;
 }
 
-function queueMongoSync(buffer: Buffer) {
-  if (!isMongoConnected()) {
-    needsCloudSync = true;
-    return;
-  }
-  needsCloudSync = false;
-  pendingSyncChain = pendingSyncChain
-    .then(() => saveSqliteSnapshotToMongo(buffer))
-    .catch(err => console.warn('MongoDB sync queue warning:', err));
+async function runCoalescedMongoSync(): Promise<void> {
+  if (syncInFlight) return syncInFlight;
+  syncInFlight = (async () => {
+    try {
+      while (needsCloudSync && sqlDb) {
+        needsCloudSync = false;
+        if (!isMongoConnected()) {
+          await connectMongoDB();
+        }
+        if (!isMongoConnected()) {
+          needsCloudSync = true;
+          break;
+        }
+        const buffer = Buffer.from(sqlDb.export());
+        const savedAt = await saveSqliteSnapshotToMongo(buffer);
+        if (savedAt > 0) {
+          loadedCloudUpdatedAt = savedAt;
+        } else {
+          needsCloudSync = true;
+          break;
+        }
+      }
+    } catch (err) {
+      console.warn('MongoDB sync queue warning:', err);
+    } finally {
+      syncInFlight = null;
+    }
+  })();
+  return syncInFlight;
+}
+
+function scheduleMongoSync() {
+  needsCloudSync = true;
+  if (isVercel) return; // Serverless awaits flushDbSync() at end of request
+  if (localSyncTimer) clearTimeout(localSyncTimer);
+  localSyncTimer = setTimeout(() => {
+    localSyncTimer = null;
+    void runCoalescedMongoSync();
+  }, 200);
 }
 
 export async function flushDbSync(): Promise<void> {
-  if (needsCloudSync && sqlDb) {
-    if (!isMongoConnected()) {
-      await connectMongoDB();
-    }
-    if (isMongoConnected()) {
-      const buffer = Buffer.from(sqlDb.export());
-      queueMongoSync(buffer);
-    }
+  if (localSyncTimer) {
+    clearTimeout(localSyncTimer);
+    localSyncTimer = null;
   }
-  await pendingSyncChain;
+  await runCoalescedMongoSync();
+}
+
+export async function syncLatestFromMongoIfNewer(force = false): Promise<boolean> {
+  if (!sqlDb || !cachedSqlConstructor || needsCloudSync || syncInFlight) return false;
+  const now = Date.now();
+  if (!force && now - lastFreshnessCheckAt < 2000) return false;
+  lastFreshnessCheckAt = now;
+
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
+  if (!isMongoConnected()) return false;
+
+  const remoteUpdatedAt = await getSqliteSnapshotUpdatedAt();
+  if (!remoteUpdatedAt || remoteUpdatedAt <= loadedCloudUpdatedAt) {
+    return false;
+  }
+
+  const snapshot = await loadSqliteSnapshotWithMeta();
+  if (!snapshot?.data || snapshot.data.length === 0) return false;
+  if (needsCloudSync || syncInFlight) return false;
+
+  sqlDb = new cachedSqlConstructor.Database(snapshot.data);
+  try {
+    fs.writeFileSync(dbPath, snapshot.data);
+  } catch { }
+  loadedCloudUpdatedAt = snapshot.updatedAt || remoteUpdatedAt;
+  dbVersion += 1;
+  return true;
 }
 
 export function getDb() {
@@ -68,7 +127,7 @@ export function saveDb() {
       const data = sqlDb.export();
       const buffer = Buffer.from(data);
       fs.writeFileSync(dbPath, buffer);
-      queueMongoSync(buffer);
+      scheduleMongoSync();
     } catch (err) {
       console.warn('saveDb warning:', err);
     }
@@ -146,16 +205,19 @@ export async function initDatabase() {
       ? ({ wasmBinary: wasmBinary.buffer.slice(wasmBinary.byteOffset, wasmBinary.byteOffset + wasmBinary.byteLength) } as any)
       : undefined
   );
+  cachedSqlConstructor = SQL;
 
-  const mongoSnapshot = await loadSqliteSnapshotFromMongo();
+  const mongoSnapshot = await loadSqliteSnapshotWithMeta();
   let loadedFromMongo = false;
 
   if (isVercel) {
-    if (mongoSnapshot && mongoSnapshot.length > 0) {
-      sqlDb = new SQL.Database(mongoSnapshot);
-      fs.writeFileSync(dbPath, mongoSnapshot);
+    if (mongoSnapshot?.data && mongoSnapshot.data.length > 0) {
+      sqlDb = new SQL.Database(mongoSnapshot.data);
+      fs.writeFileSync(dbPath, mongoSnapshot.data);
       loadedFromMongo = true;
-      console.log(`🍃 Loaded SQLite database from MongoDB Atlas (${mongoSnapshot.length} bytes)`);
+      loadedCloudUpdatedAt = mongoSnapshot.updatedAt || Date.now();
+      lastFreshnessCheckAt = Date.now();
+      console.log(`🍃 Loaded SQLite database from MongoDB Atlas (${mongoSnapshot.data.length} bytes)`);
     } else if (fs.existsSync(dbPath)) {
       const fileBuffer = fs.readFileSync(dbPath);
       sqlDb = new SQL.Database(fileBuffer);
@@ -166,10 +228,13 @@ export async function initDatabase() {
     if (fs.existsSync(dbPath)) {
       const fileBuffer = fs.readFileSync(dbPath);
       sqlDb = new SQL.Database(fileBuffer);
-    } else if (mongoSnapshot && mongoSnapshot.length > 0) {
-      sqlDb = new SQL.Database(mongoSnapshot);
-      fs.writeFileSync(dbPath, mongoSnapshot);
-      console.log(`🍃 Restored local SQLite database from MongoDB Atlas (${mongoSnapshot.length} bytes)`);
+      loadedCloudUpdatedAt = mongoSnapshot?.updatedAt || 0;
+    } else if (mongoSnapshot?.data && mongoSnapshot.data.length > 0) {
+      sqlDb = new SQL.Database(mongoSnapshot.data);
+      fs.writeFileSync(dbPath, mongoSnapshot.data);
+      loadedFromMongo = true;
+      loadedCloudUpdatedAt = mongoSnapshot.updatedAt || Date.now();
+      console.log(`🍃 Restored local SQLite database from MongoDB Atlas (${mongoSnapshot.data.length} bytes)`);
     } else {
       sqlDb = new SQL.Database();
     }

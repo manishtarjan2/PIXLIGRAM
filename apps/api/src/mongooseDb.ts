@@ -199,22 +199,44 @@ export function isMongoConnected(): boolean {
   return mongoose.connection.readyState === 1;
 }
 
-export async function loadSqliteSnapshotFromMongo(): Promise<Buffer | null> {
+export async function getSqliteSnapshotUpdatedAt(): Promise<number> {
+  if (!isMongoConnected()) return 0;
+  try {
+    const doc = await SqliteSnapshotModel.findById('primary').select('updatedAt').lean<{ updatedAt?: Date | string } | null>();
+    if (!doc?.updatedAt) return 0;
+    const ms = new Date(doc.updatedAt).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function loadSqliteSnapshotWithMeta(): Promise<{ data: Buffer; updatedAt: number } | null> {
   if (!isMongoConnected()) return null;
   try {
-    const doc = await SqliteSnapshotModel.findById('primary').lean<{ data?: any } | null>();
+    const doc = await SqliteSnapshotModel.findById('primary').lean<{ data?: any; updatedAt?: Date | string } | null>();
     if (!doc?.data) return null;
-    if (Buffer.isBuffer(doc.data)) return doc.data;
-    if (doc.data?.buffer) return Buffer.from(doc.data.buffer);
-    return Buffer.from(doc.data);
+    const buf = Buffer.isBuffer(doc.data)
+      ? doc.data
+      : doc.data?.buffer
+        ? Buffer.from(doc.data.buffer)
+        : Buffer.from(doc.data);
+    const updatedAt = doc.updatedAt ? new Date(doc.updatedAt).getTime() : 0;
+    return { data: buf, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 };
   } catch (err: any) {
     console.warn('MongoDB SQLite snapshot load warning:', err?.message || err);
     return null;
   }
 }
 
-export async function saveSqliteSnapshotToMongo(buffer: Buffer): Promise<void> {
-  if (!isMongoConnected()) return;
+export async function loadSqliteSnapshotFromMongo(): Promise<Buffer | null> {
+  const res = await loadSqliteSnapshotWithMeta();
+  return res ? res.data : null;
+}
+
+export async function saveSqliteSnapshotToMongo(buffer: Buffer): Promise<number> {
+  if (!isMongoConnected()) return 0;
+  const now = new Date();
   try {
     await SqliteSnapshotModel.findByIdAndUpdate(
       'primary',
@@ -222,13 +244,15 @@ export async function saveSqliteSnapshotToMongo(buffer: Buffer): Promise<void> {
         $set: {
           data: buffer,
           sizeBytes: buffer.length,
-          updatedAt: new Date()
+          updatedAt: now
         }
       },
       { upsert: true }
     );
+    return now.getTime();
   } catch (err: any) {
     console.warn('MongoDB SQLite snapshot save warning:', err?.message || err);
+    return 0;
   }
 }
 

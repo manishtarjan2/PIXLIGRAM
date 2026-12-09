@@ -1,5 +1,5 @@
 import { app, ensureAppReady } from '../src/server';
-import { flushDbSync } from '../src/db';
+import { flushDbSync, syncLatestFromMongoIfNewer } from '../src/db';
 import { connectMongoDB, isMongoConnected } from '../src/mongooseDb';
 
 export default async function handler(req: any, res: any) {
@@ -7,8 +7,13 @@ export default async function handler(req: any, res: any) {
     await ensureAppReady();
     const method = String(req?.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
-    if (!isReadOnly && !isMongoConnected()) {
-      await connectMongoDB();
+    if (!isReadOnly) {
+      if (!isMongoConnected()) {
+        await connectMongoDB();
+      }
+      await syncLatestFromMongoIfNewer(true);
+    } else {
+      await syncLatestFromMongoIfNewer(false);
     }
     await new Promise<void>((resolve) => {
       res.once('finish', resolve);

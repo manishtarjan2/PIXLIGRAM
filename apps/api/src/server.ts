@@ -1633,7 +1633,14 @@ app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, re
   if (media.stream_preview_key) {
     await ensureStorageFile('previews', media.stream_preview_key, 'events');
   }
-  const { filePath, mimeType } = resolveStreamFile(media);
+  let { filePath, mimeType } = resolveStreamFile(media);
+  if (!fs.existsSync(filePath) && media.preview_key) {
+    const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
+    if (prevPath) {
+      filePath = prevPath;
+      mimeType = 'image/webp';
+    }
+  }
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
@@ -1654,8 +1661,19 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
     }
   }
 
-  const filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
-  return MediaService.streamFileWithRange(req, res, filePath, media.mime_type, media.original_filename);
+  let filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
+  let downloadMime = media.mime_type;
+  let downloadName = media.original_filename;
+  if (!fs.existsSync(filePath) && media.preview_key) {
+    const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
+    if (fallbackPreview) {
+      filePath = fallbackPreview;
+      downloadMime = 'image/webp';
+      const base = path.basename(media.original_filename || media.id, path.extname(media.original_filename || ''));
+      downloadName = `${base}_HD.webp`;
+    }
+  }
+  return MediaService.streamFileWithRange(req, res, filePath, downloadMime, downloadName);
 });
 
 // List media for an event (with scoped visibility)
@@ -1686,6 +1704,7 @@ app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
     };
   });
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json(items);
 });
 

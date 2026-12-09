@@ -139,7 +139,10 @@ async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: st
   if (!isMongoConnected()) return;
   try {
     const stat = await fs.promises.stat(filePath);
-    if (stat.size > 0 && stat.size <= 12 * 1024 * 1024) {
+    const maxBytes = bucket === 'originals'
+      ? (scope === 'social' ? 2 * 1024 * 1024 : 512 * 1024)
+      : 4 * 1024 * 1024;
+    if (stat.size > 0 && stat.size <= maxBytes) {
       const buf = await fs.promises.readFile(filePath);
       await saveMediaBlobToMongo(scope, bucket, key, buf, mime || MediaService.getMimeType(filePath));
     }
@@ -276,13 +279,12 @@ export class MediaService {
       fs.promises.stat(destPreview)
     ]);
 
-    const syncTasks = Promise.all([
-      syncFileToMongo(scope, 'originals', origKey, destOrig),
-      syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-      syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp')
-    ]);
-    if (process.env.VERCEL) {
-      await syncTasks;
+    if (isMongoConnected()) {
+      await Promise.all([
+        syncFileToMongo(scope, 'originals', origKey, destOrig),
+        syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp')
+      ]);
     }
 
     return {
@@ -472,6 +474,14 @@ export class MediaService {
 
     // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
     this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+
+    if (isMongoConnected()) {
+      await Promise.all([
+        syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp'),
+        syncFileToMongo(scope, 'originals', origKey, destOrig)
+      ]);
+    }
 
     return {
       objectKey: origKey,
