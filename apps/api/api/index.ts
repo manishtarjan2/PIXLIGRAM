@@ -5,7 +5,9 @@ import { connectMongoDB, isMongoConnected } from '../src/mongooseDb';
 export default async function handler(req: any, res: any) {
   try {
     await ensureAppReady();
-    if (!isMongoConnected()) {
+    const method = String(req?.method || 'GET').toUpperCase();
+    const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+    if (!isReadOnly && !isMongoConnected()) {
       await connectMongoDB();
     }
     await new Promise<void>((resolve) => {
@@ -13,7 +15,9 @@ export default async function handler(req: any, res: any) {
       res.once('close', resolve);
       app(req, res);
     });
-    await flushDbSync();
+    if (!isReadOnly) {
+      await flushDbSync();
+    }
   } catch (err: any) {
     console.error('Vercel API handler error:', err);
     if (!res.headersSent) {

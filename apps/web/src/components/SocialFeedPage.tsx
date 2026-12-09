@@ -30,6 +30,23 @@ import {
   PING_EMOJI_GROUPS, generatePingEmojis, getOrCreateLocalKey, formatTimeAgo
 } from './social/socialConstants';
 import { VisualEffectsAndStickersLayer, StoryOverlayLayer } from './social/VisualOverlays';
+
+function readSocialCache<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(fallback) ? (Array.isArray(parsed) ? (parsed as unknown as T) : fallback) : (parsed as T);
+  } catch {
+    return fallback;
+  }
+}
+
+function writeSocialCache(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch { }
+}
 import { ExploreView } from './social/ExploreView';
 import { NotificationsView } from './social/NotificationsView';
 import { PingCallOverlay } from './social/PingCallOverlay';
@@ -84,8 +101,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   appTheme = 'midnight',
   onToggleTheme
 }) => {
-  const [posts, setPosts] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialCacheScope = currentUser?.id || 'anon';
+  const [posts, setPosts] = useState<any[]>(() =>
+    readSocialCache<any[]>(`pixligram_feed_posts_v1_${initialCacheScope}`, [])
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => readSocialCache<any[]>(`pixligram_feed_posts_v1_${initialCacheScope}`, []).length === 0
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [lightboxPost, setLightboxPost] = useState<any>(null);
   const [modalMediaIndex, setModalMediaIndex] = useState<number>(0);
@@ -223,7 +245,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [fcWithdrawUpi, setFcWithdrawUpi] = useState('');
   const [fcWithdrawAmt, setFcWithdrawAmt] = useState('');
   const [fcWithdrawSending, setFcWithdrawSending] = useState(false);
-  const [momentGroups, setMomentGroups] = useState<any[]>([]);
+  const [momentGroups, setMomentGroups] = useState<any[]>(() =>
+    readSocialCache<any[]>(`pixligram_feed_moments_v1_${initialCacheScope}`, [])
+  );
+  const lastFeedSyncRef = useRef<{ key: string; tab: string; at: number }>({ key: '', tab: '', at: 0 });
+  const lastAuxSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const [momentViewer, setMomentViewer] = useState<{ groupIndex: number; itemIndex: number } | null>(null);
   const [momentReplyText, setMomentReplyText] = useState('');
   const [sendingMomentReply, setSendingMomentReply] = useState(false);
@@ -467,32 +493,80 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(`/api/v1/social/moments?viewerKey=${encodeURIComponent(myProfileKey)}`, { headers });
       const data = await res.json();
-      if (Array.isArray(data)) setMomentGroups(data);
+      if (Array.isArray(data)) {
+        setMomentGroups(data);
+        writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, data.slice(0, 30));
+      }
     } catch { }
   };
 
   const loadPosts = async (scope: 'all' | 'following' | 'fitcheck' | 'clips' | 'people' | 'notifications' | 'messages' = feedScope) => {
     if (scope === 'messages' || scope === 'notifications') return;
+    const tabParam = scope === 'following' ? 'following' : scope === 'fitcheck' ? 'fitcheck' : 'all';
     try {
-      setLoading(true);
+      if (posts.length === 0) setLoading(true);
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const params = new URLSearchParams({
         voterKey,
         viewerKey: myProfileKey,
-        tab: scope === 'following' ? 'following' : scope === 'fitcheck' ? 'fitcheck' : 'all'
+        tab: tabParam
       });
       const res = await fetch(`/api/v1/social/posts?${params.toString()}`, { headers });
       const data = await res.json();
       if (Array.isArray(data)) {
         setPosts(data);
+        if (tabParam === 'all') {
+          writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, data.slice(0, 30));
+        }
+        lastFeedSyncRef.current = { key: `${voterKey}|${myProfileKey}`, tab: tabParam, at: Date.now() };
         if (initialPostId) {
           const found = data.find(p => p.id === initialPostId);
           if (found) setLightboxPost(found);
         }
       }
     } catch {
-      showToast('Failed to load Moments feed', 'error');
+      if (posts.length === 0) showToast('Failed to load Moments feed', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadFeedBootstrap = async (scope: 'all' | 'following' | 'fitcheck' | 'clips' | 'people' | 'notifications' | 'messages' = feedScope) => {
+    if (scope === 'messages' || scope === 'notifications') return;
+    const tabParam = scope === 'following' ? 'following' : scope === 'fitcheck' ? 'fitcheck' : 'all';
+    try {
+      if (posts.length === 0) setLoading(true);
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const params = new URLSearchParams({
+        voterKey,
+        viewerKey: myProfileKey,
+        tab: tabParam
+      });
+      const res = await fetch(`/api/v1/social/bootstrap?${params.toString()}`, { headers });
+      if (!res.ok) {
+        await Promise.all([loadMoments(), loadPosts(scope)]);
+        return;
+      }
+      const data = await res.json();
+      if (Array.isArray(data?.posts)) {
+        setPosts(data.posts);
+        if (tabParam === 'all') {
+          writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, data.posts.slice(0, 30));
+        }
+        if (initialPostId) {
+          const found = data.posts.find((p: any) => p.id === initialPostId);
+          if (found) setLightboxPost(found);
+        }
+      }
+      if (Array.isArray(data?.moments)) {
+        setMomentGroups(data.moments);
+        writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, data.moments.slice(0, 30));
+      }
+      lastFeedSyncRef.current = { key: `${voterKey}|${myProfileKey}`, tab: tabParam, at: Date.now() };
+    } catch {
+      if (posts.length === 0) showToast('Failed to load Moments feed', 'error');
     } finally {
       setLoading(false);
     }
@@ -1493,12 +1567,34 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       setVybePausedMap({});
     }
-    loadMoments();
-    loadPosts(feedScope);
-    loadInbox(true);
-    loadNotifications(feedScope !== 'notifications', feedScope === 'notifications');
-    if (feedScope === 'people' || feedScope === 'messages') {
+    const identityKey = `${voterKey}|${myProfileKey}`;
+    const tabParam = feedScope === 'following' ? 'following' : feedScope === 'fitcheck' ? 'fitcheck' : 'all';
+    const now = Date.now();
+
+    if (feedScope !== 'messages' && feedScope !== 'notifications') {
+      const sameIdentity = lastFeedSyncRef.current.key === identityKey;
+      const sameTab = lastFeedSyncRef.current.tab === tabParam;
+      const isFresh = sameIdentity && sameTab && now - lastFeedSyncRef.current.at < 15000 && posts.length > 0;
+      if (!isFresh) {
+        loadFeedBootstrap(feedScope);
+      }
+    }
+
+    const auxFresh = lastAuxSyncRef.current.key === identityKey && now - lastAuxSyncRef.current.at < 15000;
+    if (feedScope === 'messages') {
+      loadInbox(true);
       loadProfilesList();
+    } else if (feedScope === 'notifications') {
+      loadNotifications(false, true);
+    } else {
+      if (!auxFresh) {
+        lastAuxSyncRef.current = { key: identityKey, at: now };
+        loadInbox(true);
+        loadNotifications(true, false);
+      }
+      if (feedScope === 'people' && profilesList.length === 0) {
+        loadProfilesList();
+      }
     }
   }, [voterKey, myProfileKey, feedScope]);
 
@@ -5531,6 +5627,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                   src={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || activeFeedItem.streamUrl}
                                   alt={post.caption || post.author_name}
                                   loading="lazy"
+                                  decoding="async"
                                   style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
                                   className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
                                 />
@@ -5623,6 +5720,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                               src={post.previewUrl || post.thumbnailUrl}
                               alt={post.caption || post.author_name}
                               loading="lazy"
+                              decoding="async"
                               style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
                               className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
                             />

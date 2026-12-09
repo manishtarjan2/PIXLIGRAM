@@ -23,6 +23,15 @@ let sqlDb: Database;
 let inTransaction = false;
 let pendingSyncChain: Promise<void> = Promise.resolve();
 let needsCloudSync = false;
+let dbVersion = 1;
+
+export function getDbVersion(): number {
+  return dbVersion;
+}
+
+export function bumpDbVersion() {
+  dbVersion += 1;
+}
 
 function queueMongoSync(buffer: Buffer) {
   if (!isMongoConnected()) {
@@ -53,6 +62,7 @@ export function getDb() {
 }
 
 export function saveDb() {
+  dbVersion += 1;
   if (sqlDb && !inTransaction) {
     try {
       const data = sqlDb.export();

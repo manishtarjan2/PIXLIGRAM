@@ -11,7 +11,7 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import qrcode from 'qrcode';
 
-import { initDatabase, db, saveDb, flushDbSync, getDb } from './db';
+import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
 import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile } from './media';
 import { PaymentService } from './payment';
@@ -1058,6 +1058,8 @@ function cleanupMediaFiles(media: {
   }
 }
 
+const previewSizeCache = new Map<string, number | null>();
+
 function getPreviewFileSize(media: {
   type?: string;
   preview_key?: string | null;
@@ -1065,9 +1067,20 @@ function getPreviewFileSize(media: {
 }, scope: MediaScope = 'events'): number | null {
   try {
     const key = media.type === 'video' ? media.stream_preview_key : media.preview_key;
+    if (!key) return null;
+    const cacheKey = `${scope}:${key}`;
+    if (previewSizeCache.has(cacheKey)) {
+      return previewSizeCache.get(cacheKey) ?? null;
+    }
     const filePath = resolveStorageFile('previews', key, scope);
-    if (!filePath) return null;
-    return fs.statSync(filePath).size;
+    if (!filePath) {
+      previewSizeCache.set(cacheKey, null);
+      return null;
+    }
+    const size = fs.statSync(filePath).size;
+    if (previewSizeCache.size > 2000) previewSizeCache.clear();
+    previewSizeCache.set(cacheKey, size);
+    return size;
   } catch {
     return null;
   }
@@ -2884,12 +2897,385 @@ function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string
   };
 }
 
-// List Social Moments Feed
-app.get('/api/v1/social/posts', (req: Request, res: Response) => {
-  const tokenUser = extractTokenUser(req);
-  const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
-  const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
-  const feedTab = String(req.query.tab || 'all').trim();
+function formatSocialPostsBatch(posts: any[], voterKey?: string, viewerFollowKey?: string) {
+  if (!posts.length) return [];
+
+  const postIds = posts.map(p => String(p.id));
+  const postPlaceholders = postIds.map(() => '?').join(',');
+  const effectiveFollowKey = viewerFollowKey || voterKey;
+  const effectiveActorKey = voterKey || viewerFollowKey;
+  const commentVoterKey = voterKey || viewerFollowKey;
+
+  const postProfileKeys = Array.from(new Set(posts.map(p => resolvePostProfileKey(p))));
+
+  // 1. Batch comments for all posts
+  const rawComments = db.prepare(`
+    SELECT id, post_id, parent_id, author_key, author_name, author_role, body, COALESCE(likes_count, 0) as likes_count, created_at
+    FROM social_comments
+    WHERE post_id IN (${postPlaceholders})
+    ORDER BY created_at ASC
+  `).all(...postIds) as any[];
+
+  const commentIds = rawComments.map(c => String(c.id));
+  const commentLikedSet = new Set<string>();
+  if (commentVoterKey && commentIds.length > 0) {
+    const cPlaceholders = commentIds.map(() => '?').join(',');
+    const cLikes = db.prepare(
+      `SELECT comment_id FROM social_comment_likes WHERE voter_key = ? AND comment_id IN (${cPlaceholders})`
+    ).all(commentVoterKey, ...commentIds) as { comment_id: string }[];
+    for (const row of cLikes) commentLikedSet.add(row.comment_id);
+  }
+
+  // 2. Batch likes, saves, reposts
+  const postLikedSet = new Set<string>();
+  if (voterKey) {
+    const rows = db.prepare(
+      `SELECT post_id FROM social_likes WHERE voter_key = ? AND post_id IN (${postPlaceholders})`
+    ).all(voterKey, ...postIds) as { post_id: string }[];
+    for (const r of rows) postLikedSet.add(r.post_id);
+  }
+
+  const savesCountMap = new Map<string, number>();
+  for (const r of db.prepare(
+    `SELECT post_id, COUNT(*) as cnt FROM social_saves WHERE post_id IN (${postPlaceholders}) GROUP BY post_id`
+  ).all(...postIds) as { post_id: string; cnt: number }[]) {
+    savesCountMap.set(r.post_id, r.cnt);
+  }
+
+  const savedSet = new Set<string>();
+  if (effectiveActorKey) {
+    const rows = db.prepare(
+      `SELECT post_id FROM social_saves WHERE saver_key = ? AND post_id IN (${postPlaceholders})`
+    ).all(effectiveActorKey, ...postIds) as { post_id: string }[];
+    for (const r of rows) savedSet.add(r.post_id);
+  }
+
+  const repostsCountMap = new Map<string, number>();
+  for (const r of db.prepare(
+    `SELECT post_id, COUNT(*) as cnt FROM social_reposts WHERE post_id IN (${postPlaceholders}) GROUP BY post_id`
+  ).all(...postIds) as { post_id: string; cnt: number }[]) {
+    repostsCountMap.set(r.post_id, r.cnt);
+  }
+
+  const repostedSet = new Set<string>();
+  if (effectiveActorKey) {
+    const rows = db.prepare(
+      `SELECT post_id FROM social_reposts WHERE reposter_key = ? AND post_id IN (${postPlaceholders})`
+    ).all(effectiveActorKey, ...postIds) as { post_id: string }[];
+    for (const r of rows) repostedSet.add(r.post_id);
+  }
+
+  // 3. Batch fusions
+  const fusionRowsAll = db.prepare(`
+    SELECT post_id, collaborator_key, status
+    FROM social_fusions
+    WHERE post_id IN (${postPlaceholders}) AND status IN ('accepted', 'pending')
+    ORDER BY created_at ASC
+  `).all(...postIds) as { post_id: string; collaborator_key: string; status: string }[];
+  const fusionsByPost = new Map<string, { collaborator_key: string; status: string }[]>();
+  for (const f of fusionRowsAll) {
+    const list = fusionsByPost.get(f.post_id);
+    if (list) list.push(f);
+    else fusionsByPost.set(f.post_id, [f]);
+  }
+
+  // 4. Batch profiles + fallback users
+  const allProfileKeysSet = new Set<string>(postProfileKeys);
+  for (const c of rawComments) {
+    if (c.author_key) allProfileKeysSet.add(String(c.author_key));
+  }
+  for (const f of fusionRowsAll) {
+    allProfileKeysSet.add(String(f.collaborator_key));
+  }
+  const allProfileKeys = Array.from(allProfileKeysSet);
+  const profileMap = new Map<string, { display_name?: string; username?: string; avatar_key?: string }>();
+  const userNameMap = new Map<string, string>();
+  if (allProfileKeys.length > 0) {
+    const pPlaceholders = allProfileKeys.map(() => '?').join(',');
+    for (const row of db.prepare(
+      `SELECT profile_key, display_name, username, avatar_key FROM social_profiles WHERE profile_key IN (${pPlaceholders})`
+    ).all(...allProfileKeys) as any[]) {
+      profileMap.set(row.profile_key, row);
+    }
+    const missingUserKeys = allProfileKeys.filter(k => !profileMap.has(k));
+    if (missingUserKeys.length > 0) {
+      const uPlaceholders = missingUserKeys.map(() => '?').join(',');
+      for (const u of db.prepare(
+        `SELECT id, name FROM users WHERE id IN (${uPlaceholders})`
+      ).all(...missingUserKeys) as { id: string; name: string }[]) {
+        userNameMap.set(u.id, u.name);
+      }
+    }
+  }
+
+  // 5. Batch followers & following status for author profiles
+  const followersCountMap = new Map<string, number>();
+  const followingAuthorSet = new Set<string>();
+  if (postProfileKeys.length > 0) {
+    const kPlaceholders = postProfileKeys.map(() => '?').join(',');
+    for (const row of db.prepare(
+      `SELECT following_key, COUNT(*) as cnt FROM social_follows WHERE following_key IN (${kPlaceholders}) GROUP BY following_key`
+    ).all(...postProfileKeys) as { following_key: string; cnt: number }[]) {
+      followersCountMap.set(row.following_key, row.cnt);
+    }
+    if (effectiveFollowKey) {
+      for (const row of db.prepare(
+        `SELECT following_key FROM social_follows WHERE follower_key = ? AND following_key IN (${kPlaceholders})`
+      ).all(effectiveFollowKey, ...postProfileKeys) as { following_key: string }[]) {
+        followingAuthorSet.add(row.following_key);
+      }
+    }
+  }
+
+  // 6. Map formatted comments per post
+  const commentsByPost = new Map<string, any[]>();
+  for (const c of rawComments) {
+    const savedProfile = c.author_key ? profileMap.get(String(c.author_key)) : undefined;
+    const formatted = {
+      ...c,
+      author_name: savedProfile?.display_name || c.author_name,
+      author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+      parent_id: c.parent_id || null,
+      likes_count: c.likes_count || 0,
+      likedByMe: Boolean(commentVoterKey && commentLikedSet.has(c.id))
+    };
+    const arr = commentsByPost.get(c.post_id);
+    if (arr) arr.push(formatted);
+    else commentsByPost.set(c.post_id, [formatted]);
+  }
+
+  // 7. Batch FitCheck aggregates for FitCheck posts
+  const fitCheckPostIds = posts.filter(p => Boolean(p.fit_check_meta)).map(p => String(p.id));
+  const fcRatingMap = new Map<string, { cnt: number; avg_score: number }>();
+  const fcMyRatingMap = new Map<string, number>();
+  const fcTipAggMap = new Map<string, { cnt: number; total_inr: number }>();
+  const fcRecentTipsMap = new Map<string, any[]>();
+  if (fitCheckPostIds.length > 0) {
+    const fcPlaceholders = fitCheckPostIds.map(() => '?').join(',');
+    for (const r of db.prepare(`
+      SELECT post_id, COUNT(*) as cnt, COALESCE(AVG(score), 0) as avg_score
+      FROM fit_check_ratings
+      WHERE post_id IN (${fcPlaceholders})
+      GROUP BY post_id
+    `).all(...fitCheckPostIds) as { post_id: string; cnt: number; avg_score: number }[]) {
+      fcRatingMap.set(r.post_id, { cnt: r.cnt, avg_score: r.avg_score });
+    }
+    if (effectiveActorKey) {
+      for (const r of db.prepare(
+        `SELECT post_id, score FROM fit_check_ratings WHERE rater_key = ? AND post_id IN (${fcPlaceholders})`
+      ).all(effectiveActorKey, ...fitCheckPostIds) as { post_id: string; score: number }[]) {
+        fcMyRatingMap.set(r.post_id, r.score);
+      }
+    }
+    for (const t of db.prepare(`
+      SELECT post_id, COUNT(*) as cnt, COALESCE(SUM(amount_inr), 0) as total_inr
+      FROM fit_check_tips
+      WHERE post_id IN (${fcPlaceholders}) AND status = 'completed'
+      GROUP BY post_id
+    `).all(...fitCheckPostIds) as { post_id: string; cnt: number; total_inr: number }[]) {
+      fcTipAggMap.set(t.post_id, { cnt: t.cnt, total_inr: t.total_inr });
+    }
+    for (const t of db.prepare(`
+      SELECT post_id, tipper_key, tipper_name, amount_inr, super_rating, message, created_at
+      FROM fit_check_tips
+      WHERE post_id IN (${fcPlaceholders}) AND status = 'completed'
+      ORDER BY created_at DESC
+    `).all(...fitCheckPostIds) as any[]) {
+      const arr = fcRecentTipsMap.get(t.post_id) || [];
+      if (arr.length < 3) {
+        arr.push({
+          tipperKey: t.tipper_key,
+          tipperName: t.tipper_name || 'Pixligram Fan',
+          amountInr: t.amount_inr,
+          superRating: t.super_rating,
+          message: t.message || '',
+          createdAt: t.created_at
+        });
+        fcRecentTipsMap.set(t.post_id, arr);
+      }
+    }
+  }
+
+  return posts.map(post => {
+    const profileKey = resolvePostProfileKey(post);
+    const savedProfile = profileMap.get(profileKey);
+    const comments = commentsByPost.get(post.id) || [];
+    const previewSize = getPreviewFileSize({
+      type: post.media_type,
+      preview_key: post.preview_key,
+      stream_preview_key: post.stream_preview_key
+    }, 'social');
+
+    const fusionRows = fusionsByPost.get(post.id) || [];
+    const fusionPartners = fusionRows
+      .filter(f => f.status === 'accepted' && f.collaborator_key !== profileKey)
+      .map(f => {
+        const fp = profileMap.get(f.collaborator_key);
+        const dName = fp?.display_name || userNameMap.get(f.collaborator_key) || 'Creator';
+        return {
+          profileKey: f.collaborator_key,
+          displayName: dName,
+          username: fp?.username || buildUniqueHandleFromName(dName, f.collaborator_key),
+          avatarUrl: fp?.avatar_key ? `/api/v1/storage/thumbnails/${fp.avatar_key}` : null
+        };
+      });
+
+    const fusionPendingPartners = fusionRows
+      .filter(f => f.status === 'pending' && f.collaborator_key !== profileKey)
+      .map(f => {
+        const fp = profileMap.get(f.collaborator_key);
+        const dName = fp?.display_name || 'Creator';
+        return {
+          profileKey: f.collaborator_key,
+          displayName: dName,
+          username: fp?.username || buildUniqueHandleFromName(dName, f.collaborator_key),
+          avatarUrl: fp?.avatar_key ? `/api/v1/storage/thumbnails/${fp.avatar_key}` : null
+        };
+      });
+
+    const myFusionRow = effectiveActorKey
+      ? fusionRows.find(f => f.collaborator_key === effectiveActorKey)
+      : undefined;
+
+    let fitCheck: any = null;
+    if (post.fit_check_meta) {
+      try {
+        const parsedFc = typeof post.fit_check_meta === 'string' ? JSON.parse(post.fit_check_meta) : post.fit_check_meta;
+        if (parsedFc?.isFitCheck) {
+          const ratingAgg = fcRatingMap.get(post.id);
+          const tipAgg = fcTipAggMap.get(post.id);
+          const products = Array.isArray(parsedFc.products) ? sanitizeFitCheckProducts(parsedFc.products) : [];
+          const totalCostInr =
+            typeof parsedFc.totalCostInr === 'number' && parsedFc.totalCostInr > 0
+              ? parsedFc.totalCostInr
+              : products.reduce((sum: number, item: any) => sum + (item.priceInr || 0), 0);
+          fitCheck = {
+            isFitCheck: true,
+            outfitTitle: String(parsedFc.outfitTitle || 'Outfit Look'),
+            vibe: String(parsedFc.vibe || 'Streetwear'),
+            brands: String(parsedFc.brands || ''),
+            products,
+            totalCostInr,
+            avgScore: ratingAgg?.cnt ? Number(Number(ratingAgg.avg_score).toFixed(1)) : 0,
+            ratingsCount: ratingAgg?.cnt || 0,
+            myScore: fcMyRatingMap.get(post.id) || 0,
+            totalEarnedInr: tipAgg?.total_inr || 0,
+            tipsCount: tipAgg?.cnt || 0,
+            recentTips: fcRecentTipsMap.get(post.id) || []
+          };
+        }
+      } catch { }
+    }
+
+    const { collageLayout, rawItems } = parseSocialMediaPayload(post);
+    const mediaItems = rawItems.map((it: any, idx: number) => {
+      const itemType = it.type || post.media_type || 'photo';
+      return {
+        id: it.id || `${post.id}_${idx}`,
+        index: idx,
+        type: itemType,
+        size: it.size || 0,
+        previewSize: getPreviewFileSize({
+          type: itemType,
+          preview_key: it.preview_key,
+          stream_preview_key: it.stream_preview_key
+        }, 'social'),
+        width: it.width || post.width || 1080,
+        height: it.height || post.height || 1080,
+        duration: it.duration || 0,
+        thumbnailUrl: it.thumbnail_key ? `/api/v1/storage/thumbnails/${it.thumbnail_key}` : null,
+        previewUrl: it.preview_key ? `/api/v1/storage/previews/${it.preview_key}` : null,
+        streamUrl: `/api/v1/social/posts/${post.id}/stream${idx > 0 ? `?index=${idx}` : ''}`,
+        downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`
+      };
+    });
+
+    let parsedAudioMeta: { sourcePostId?: string; musicTrackId?: string; title?: string; authorName?: string; authorProfileKey?: string } | null = null;
+    if (post.audio_meta) {
+      try {
+        parsedAudioMeta = typeof post.audio_meta === 'string' ? JSON.parse(post.audio_meta) : post.audio_meta;
+      } catch { }
+    }
+    let visualMeta: { look?: string; effect?: string; stickers?: { id: string; label: string; pos?: string }[] } | null = null;
+    if (post.visual_meta) {
+      try {
+        visualMeta = typeof post.visual_meta === 'string' ? JSON.parse(post.visual_meta) : post.visual_meta;
+      } catch { }
+    }
+    const hasVideoTrack = post.media_type === 'video' || rawItems.some((it: any) => it?.type === 'video');
+    const displayName = savedProfile?.display_name || post.author_name;
+    const audio =
+      parsedAudioMeta || hasVideoTrack
+        ? {
+          sourcePostId: parsedAudioMeta?.sourcePostId || (parsedAudioMeta?.musicTrackId ? undefined : post.id),
+          musicTrackId: parsedAudioMeta?.musicTrackId || undefined,
+          title: parsedAudioMeta?.title || `Original Audio • ${displayName}`,
+          authorName: parsedAudioMeta?.authorName || displayName,
+          authorProfileKey: parsedAudioMeta?.authorProfileKey || profileKey,
+          streamUrl: parsedAudioMeta?.musicTrackId
+            ? `/api/v1/social/music/${encodeURIComponent(parsedAudioMeta.musicTrackId)}`
+            : `/api/v1/social/posts/${parsedAudioMeta?.sourcePostId || post.id}/audio`
+        }
+        : null;
+
+    return {
+      id: post.id,
+      profileKey,
+      author_id: post.author_id,
+      owner_key: post.owner_key,
+      author_name: displayName,
+      author_username: savedProfile?.username || buildUniqueHandleFromName(displayName, profileKey),
+      author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+      author_role: post.author_role,
+      authorFollowersCount: followersCountMap.get(profileKey) || 0,
+      isFollowingAuthor: Boolean(effectiveFollowKey && effectiveFollowKey !== profileKey && followingAuthorSet.has(profileKey)),
+      fusionPartners,
+      fusionPendingPartners,
+      myFusionStatus: myFusionRow?.status || null,
+      fitCheck,
+      audio,
+      visualMeta,
+      collageLayout,
+      mediaItems,
+      location: post.location,
+      event_tag: post.event_tag,
+      caption: post.caption,
+      type: post.media_type,
+      media_type: post.media_type,
+      size: post.size,
+      previewSize,
+      width: post.width,
+      height: post.height,
+      duration: post.duration || 0,
+      likes_count: post.likes_count || 0,
+      likedByMe: Boolean(voterKey && postLikedSet.has(post.id)),
+      saves_count: savesCountMap.get(post.id) || 0,
+      savedByMe: Boolean(effectiveActorKey && savedSet.has(post.id)),
+      reposts_count: repostsCountMap.get(post.id) || 0,
+      repostedByMe: Boolean(effectiveActorKey && repostedSet.has(post.id)),
+      comments,
+      comments_count: comments.length,
+      thumbnailUrl: post.thumbnail_key ? `/api/v1/storage/thumbnails/${post.thumbnail_key}` : null,
+      previewUrl: post.preview_key ? `/api/v1/storage/previews/${post.preview_key}` : null,
+      streamUrl: `/api/v1/social/posts/${post.id}/stream`,
+      downloadUrl: `/api/v1/social/posts/${post.id}/download`,
+      created_at: post.created_at
+    };
+  });
+}
+
+const feedPostsCache = new Map<string, { version: number; json: string; data: any[] }>();
+const momentsCache = new Map<string, { version: number; expiresAt: number; json: string; data: any[] }>();
+
+function getSocialFeedPostsCached(feedTab: string, voterKey: string, viewerKey: string, limit = 100, offset = 0) {
+  const version = getDbVersion();
+  const safeLimit = Math.min(100, Math.max(1, limit || 100));
+  const safeOffset = Math.max(0, offset || 0);
+  const cacheKey = `${feedTab}|${voterKey}|${viewerKey}|${safeLimit}|${safeOffset}`;
+  const cached = feedPostsCache.get(cacheKey);
+  if (cached && cached.version === version) {
+    return cached;
+  }
 
   let posts = db.prepare(`
     SELECT * FROM social_posts
@@ -2908,7 +3294,43 @@ app.get('/api/v1/social/posts', (req: Request, res: Response) => {
     posts = posts.filter(p => Boolean(p.fit_check_meta));
   }
 
-  res.json(posts.map(p => formatSocialPost(p, voterKey || undefined, viewerKey || undefined)));
+  const sliced = posts.slice(safeOffset, safeOffset + safeLimit);
+  const formatted = formatSocialPostsBatch(sliced, voterKey || undefined, viewerKey || undefined);
+  const entry = { version, data: formatted, json: JSON.stringify(formatted) };
+  if (feedPostsCache.size > 60) feedPostsCache.clear();
+  feedPostsCache.set(cacheKey, entry);
+  return entry;
+}
+
+// List Social Moments Feed
+app.get('/api/v1/social/posts', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
+  const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
+  const feedTab = String(req.query.tab || 'all').trim();
+  const limit = Number(req.query.limit || 100) || 100;
+  const offset = Number(req.query.offset || 0) || 0;
+
+  const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', !tokenUser && !voterKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.send(result.json);
+});
+
+// Single-roundtrip Feed + Moments bootstrap for fast initial paint
+app.get('/api/v1/social/bootstrap', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
+  const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
+  const feedTab = String(req.query.tab || 'all').trim();
+  const limit = Number(req.query.limit || 100) || 100;
+  const offset = Number(req.query.offset || 0) || 0;
+
+  const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
+  const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', !tokenUser && !voterKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.send(`{"posts":${postsResult.json},"moments":${momentsResult.json}}`);
 });
 
 // Upload a Photo/Video or Multi-Picture Collage Post to Social Feed
@@ -4713,12 +5135,16 @@ function formatMomentItem(m: any, viewerKey?: string, isAdmin = false) {
   };
 }
 
-// List active 24h Moments grouped by Creator (like Instagram Stories tray)
-app.get('/api/v1/social/moments', (req: Request, res: Response) => {
-  const tokenUser = extractTokenUser(req);
-  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
-  const nowIso = new Date().toISOString();
+function getSocialMomentsCached(viewerKey: string, isAdmin = false) {
+  const version = getDbVersion();
+  const now = Date.now();
+  const cacheKey = `${viewerKey}|${isAdmin ? 1 : 0}`;
+  const cached = momentsCache.get(cacheKey);
+  if (cached && cached.version === version && cached.expiresAt > now) {
+    return cached;
+  }
 
+  const nowIso = new Date(now).toISOString();
   const rows = db.prepare(`
     SELECT * FROM social_moments
     WHERE expires_at > ?
@@ -4726,9 +5152,75 @@ app.get('/api/v1/social/moments', (req: Request, res: Response) => {
     LIMIT 200
   `).all(nowIso) as any[];
 
+  const momentIds = rows.map(r => String(r.id));
+  const profileKeys = Array.from(new Set(rows.map(r => resolvePostProfileKey(r))));
+  const profileMap = new Map<string, { display_name?: string; username?: string; avatar_key?: string }>();
+  if (profileKeys.length > 0) {
+    const pPlaceholders = profileKeys.map(() => '?').join(',');
+    for (const p of db.prepare(
+      `SELECT profile_key, display_name, username, avatar_key FROM social_profiles WHERE profile_key IN (${pPlaceholders})`
+    ).all(...profileKeys) as any[]) {
+      profileMap.set(p.profile_key, p);
+    }
+  }
+
+  const viewsCountMap = new Map<string, number>();
+  const viewedSet = new Set<string>();
+  if (momentIds.length > 0) {
+    const mPlaceholders = momentIds.map(() => '?').join(',');
+    for (const r of db.prepare(
+      `SELECT moment_id, COUNT(*) as cnt FROM social_moment_views WHERE moment_id IN (${mPlaceholders}) GROUP BY moment_id`
+    ).all(...momentIds) as { moment_id: string; cnt: number }[]) {
+      viewsCountMap.set(r.moment_id, r.cnt);
+    }
+    if (viewerKey) {
+      for (const r of db.prepare(
+        `SELECT moment_id FROM social_moment_views WHERE viewer_key = ? AND moment_id IN (${mPlaceholders})`
+      ).all(viewerKey, ...momentIds) as { moment_id: string }[]) {
+        viewedSet.add(r.moment_id);
+      }
+    }
+  }
+
   const groupsMap = new Map<string, any>();
-  for (const row of rows) {
-    const item = formatMomentItem(row, viewerKey || undefined, tokenUser?.role === 'admin');
+  for (const m of rows) {
+    const profileKey = resolvePostProfileKey(m);
+    const savedProfile = profileMap.get(profileKey);
+    const isOwn = Boolean(
+      isAdmin ||
+      (viewerKey && m.author_id && m.author_id === viewerKey) ||
+      (viewerKey && !m.author_id && isGuestOwnKey(viewerKey) && m.owner_key === viewerKey)
+    );
+    let parsedStoryMeta: any = null;
+    if (m.story_meta) {
+      try {
+        const raw = typeof m.story_meta === 'string' ? JSON.parse(m.story_meta) : m.story_meta;
+        if (raw && typeof raw === 'object') parsedStoryMeta = raw;
+      } catch { }
+    }
+    const item = {
+      id: m.id,
+      profileKey,
+      author_id: m.author_id,
+      author_name: savedProfile?.display_name || m.author_name,
+      author_username: savedProfile?.username || buildUniqueHandleFromName(savedProfile?.display_name || m.author_name, profileKey),
+      author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
+      author_role: m.author_role,
+      caption: m.caption,
+      storyMeta: parsedStoryMeta,
+      type: m.media_type,
+      media_type: m.media_type,
+      duration: m.duration || 0,
+      viewsCount: viewsCountMap.get(m.id) || 0,
+      viewedByMe: Boolean(viewerKey && viewedSet.has(m.id)),
+      isOwn,
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+      streamUrl: `/api/v1/social/moments/${m.id}/stream`,
+      expires_at: m.expires_at,
+      created_at: m.created_at
+    };
+
     let group = groupsMap.get(item.profileKey);
     if (!group) {
       group = {
@@ -4758,7 +5250,20 @@ app.get('/api/v1/social/moments', (req: Request, res: Response) => {
     return String(b.latestAt).localeCompare(String(a.latestAt));
   });
 
-  res.json(groups);
+  const entry = { version, expiresAt: now + 15000, data: groups, json: JSON.stringify(groups) };
+  if (momentsCache.size > 60) momentsCache.clear();
+  momentsCache.set(cacheKey, entry);
+  return entry;
+}
+
+// List active 24h Moments grouped by Creator (like Instagram Stories tray)
+app.get('/api/v1/social/moments', (req: Request, res: Response) => {
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const result = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', !tokenUser && !viewerKey ? 'public, max-age=5, stale-while-revalidate=30' : 'private, no-cache');
+  res.send(result.json);
 });
 
 // Upload a new 24h Moment (Story) — strictly separate from Feed Posts
