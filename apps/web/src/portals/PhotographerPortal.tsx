@@ -20,7 +20,7 @@ import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { SocialFeedPage, PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from '../components/SocialFeedPage';
 import { PasswordInput } from '../components/PasswordInput';
-import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { uploadMediaQueue, compressImageForUpload, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
@@ -82,6 +82,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [editCustomerUsername, setEditCustomerUsername] = useState('');
   const [custVerifyResult, setCustVerifyResult] = useState<{ status: 'idle' | 'checking' | 'ok' | 'err'; message?: string }>({ status: 'idle' });
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [editModalMedia, setEditModalMedia] = useState<any[]>([]);
+  const [isUpdatingCover, setIsUpdatingCover] = useState(false);
 
   const verifyCustomerHandleInput = async (rawHandle: string) => {
     const q = rawHandle.trim();
@@ -499,6 +501,65 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     }
   };
 
+  const loadEditEventPhotos = async (eventId: string) => {
+    try {
+      const res = await fetch(`/api/v1/events/${eventId}/media`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setEditModalMedia(Array.isArray(data) ? data.filter((m: any) => m.thumbnail_key) : []);
+      }
+    } catch { }
+  };
+
+  const handleSetEventCover = async (
+    eventId: string,
+    opts: { file?: File; mediaId?: string; reset?: boolean }
+  ) => {
+    setIsUpdatingCover(true);
+    try {
+      let res: Response;
+      if (opts.file) {
+        const compressed = await compressImageForUpload(opts.file, {
+          maxEdge: 1024,
+          targetMaxBytes: 600 * 1024,
+          quality: 0.86
+        });
+        const form = new FormData();
+        form.append('cover', compressed, compressed.name);
+        res = await fetch(`/api/v1/photographer/events/${eventId}/cover`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: form
+        });
+      } else {
+        res = await fetch(`/api/v1/photographer/events/${eventId}/cover`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ mediaId: opts.mediaId, reset: opts.reset })
+        });
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update event thumbnail');
+      const updatedEvt = data.event;
+      if (updatedEvt) {
+        setEvents(prev => prev.map(ev => (ev.id === eventId ? updatedEvt : ev)));
+        setEditingEvent((prev: any) => (prev && prev.id === eventId ? updatedEvt : prev));
+        setSelectedEventWorkspace((prev: any) => (prev && prev.id === eventId ? updatedEvt : prev));
+      }
+      showToast(opts.reset ? 'Event thumbnail reset to automatic!' : 'Event thumbnail updated!');
+      fetchEvents();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to update thumbnail', 'error');
+    } finally {
+      setIsUpdatingCover(false);
+    }
+  };
+
   const openEditModal = (evt: any) => {
     setEditingEvent(evt);
     setEditTitle(evt.title || '');
@@ -509,6 +570,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     setEditPassword('');
     setEditCustomerUsername(evt.invited_customer_username || '');
     setCustVerifyResult({ status: 'idle' });
+    setEditModalMedia([]);
+    loadEditEventPhotos(evt.id);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -898,7 +961,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
                       {/* Passport-Size Cover Photo + Event Title & Details */}
                       <div className="flex items-center gap-4">
-                        <div className="relative w-20 h-24 sm:w-[88px] sm:h-[112px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5">
+                        <div className="relative w-20 h-24 sm:w-[88px] sm:h-[112px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5 group/thumb">
                           {evt.coverUrl || evt.cover_thumbnail_key ? (
                             <img
                               src={evt.coverUrl || `/api/v1/storage/thumbnails/${evt.cover_thumbnail_key}`}
@@ -912,6 +975,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                               <span className="text-[9px] leading-tight font-medium text-slate-500">No photo</span>
                             </div>
                           )}
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); openEditModal(evt); }}
+                            title="Edit Event Thumbnail"
+                            className="absolute bottom-1 right-1 z-10 px-1.5 py-0.5 rounded-md bg-black/75 hover:bg-cyan-500 text-slate-200 hover:text-slate-950 border border-white/15 text-[9px] font-bold flex items-center gap-1 backdrop-blur-sm sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
+                          >
+                            <Camera className="w-2.5 h-2.5" /> Edit
+                          </button>
                         </div>
 
                         <div className="min-w-0 flex-1 space-y-1.5">
@@ -1202,7 +1273,10 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-4 pt-2 sm:pt-3 border-t border-slate-800/80">
               <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                <div className="w-12 h-14 sm:w-16 sm:h-20 shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md">
+                <label
+                  title="Click to upload/change event thumbnail"
+                  className="relative w-12 h-14 sm:w-16 sm:h-20 shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md cursor-pointer group/wthumb"
+                >
                   {selectedEventWorkspace.coverUrl || selectedEventWorkspace.cover_thumbnail_key || eventMediaList.find(m => m.thumbnail_key)?.thumbnail_key ? (
                     <img
                       src={
@@ -1217,7 +1291,20 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                       <Camera className="w-4 h-4 sm:w-5 sm:h-5" />
                     </div>
                   )}
-                </div>
+                  <span className="absolute inset-x-0 bottom-0 bg-black/75 text-[9px] font-bold text-cyan-300 py-0.5 text-center opacity-0 group-hover/wthumb:opacity-100 transition-opacity">
+                    Edit Cover
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleSetEventCover(selectedEventWorkspace.id, { file });
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5 mb-0.5 sm:mb-1">
                     <span className="px-2 py-0.5 rounded-md bg-cyan-950 border border-cyan-800 text-cyan-300 font-mono text-[10px] sm:text-xs font-bold">
@@ -1865,6 +1952,26 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           </span>
                         )}
 
+                        {/* 1-Click Set as Event Cover Thumbnail */}
+                        {m.thumbnail_key && selectedEventWorkspace && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSetEventCover(selectedEventWorkspace.id, { mediaId: m.id });
+                            }}
+                            disabled={isUpdatingCover}
+                            title="Set as Event Cover Thumbnail"
+                            className={`absolute bottom-2 right-2 z-20 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-md border transition-all flex items-center gap-1 ${selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key
+                              ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow'
+                              : 'bg-black/75 text-slate-200 hover:bg-cyan-500 hover:text-slate-950 border-white/15 opacity-0 group-hover:opacity-100'
+                              }`}
+                          >
+                            <Camera className="w-3 h-3" />
+                            {selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key ? 'Cover' : 'Set Cover'}
+                          </button>
+                        )}
+
                         {/* Zoom / Play overlay hint */}
                         <div className="absolute inset-0 z-10 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
                           <span className="px-3 py-1.5 rounded-full bg-black/75 text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/15">
@@ -2476,6 +2583,92 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
             </div>
 
             <form onSubmit={handleSaveEdit} className="space-y-4">
+              {/* Event Cover Thumbnail Editor */}
+              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-16 h-20 shrink-0 rounded-xl overflow-hidden bg-slate-900 border border-slate-700/80 shadow">
+                    {editingEvent.coverUrl || editingEvent.cover_thumbnail_key ? (
+                      <img
+                        src={editingEvent.coverUrl || `/api/v1/storage/thumbnails/${editingEvent.cover_thumbnail_key}`}
+                        alt={editingEvent.title}
+                        className="w-full h-full object-cover object-[50%_20%]"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-slate-600">
+                        <Camera className="w-5 h-5" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <span className="text-xs font-bold text-white block">Event Thumbnail / Cover Photo</span>
+                      <span className="text-[11px] text-slate-400">
+                        {editingEvent.custom_cover_thumbnail_key ? 'Custom cover set' : 'Auto cover from gallery'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className={`px-3 py-1.5 rounded-xl bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-all ${isUpdatingCover ? 'opacity-50 pointer-events-none' : ''}`}>
+                        {isUpdatingCover ? <RefreshCw className="w-3 h-3 animate-spin" /> : <UploadCloud className="w-3 h-3" />}
+                        <span>Upload Cover Photo</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          disabled={isUpdatingCover}
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleSetEventCover(editingEvent.id, { file });
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      {editingEvent.custom_cover_thumbnail_key && (
+                        <button
+                          type="button"
+                          disabled={isUpdatingCover}
+                          onClick={() => handleSetEventCover(editingEvent.id, { reset: true })}
+                          className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-semibold"
+                        >
+                          Reset Auto
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {editModalMedia.length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Or pick thumbnail from gallery photos
+                    </span>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {editModalMedia.slice(0, 24).map((m) => {
+                        const isCurrent = editingEvent.cover_thumbnail_key === m.thumbnail_key;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={isUpdatingCover}
+                            onClick={() => handleSetEventCover(editingEvent.id, { mediaId: m.id })}
+                            title={`Use ${m.original_filename}`}
+                            className={`relative w-12 h-12 shrink-0 rounded-lg overflow-hidden border-2 transition-all ${isCurrent
+                              ? 'border-cyan-400 ring-2 ring-cyan-500/40 scale-105'
+                              : 'border-slate-800 hover:border-slate-500 opacity-85 hover:opacity-100'
+                              }`}
+                          >
+                            <img
+                              src={m.thumbnailUrl || `/api/v1/storage/thumbnails/${m.thumbnail_key}`}
+                              alt={m.original_filename}
+                              className="w-full h-full object-cover object-[50%_20%]"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="text-xs text-slate-300 font-semibold">Event Title / Couple Name</label>
                 <input

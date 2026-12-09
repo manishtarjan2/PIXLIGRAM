@@ -525,6 +525,21 @@ export class MediaService {
   }
 
   /**
+   * Process uploaded image using sharp for custom Event cover thumbnail (520px WebP saved in events/thumbnails + MongoDB)
+   */
+  static async saveCustomCoverThumbnail(filePath: string): Promise<string> {
+    const coverKey = `${Date.now()}_${crypto.randomBytes(12).toString('hex')}_evcover.webp`;
+    const destThumb = path.join(MEDIA_SCOPE_DIRS.events.thumbnails, coverKey);
+    await sharp(filePath, { failOnError: false })
+      .rotate()
+      .resize({ width: 520, height: 640, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 80, effort: 0 })
+      .toFile(destThumb);
+    await syncFileToMongo('events', 'thumbnails', coverKey, destThumb, 'image/webp');
+    return coverKey;
+  }
+
+  /**
    * Generate thumbnail (520px WebP) and preview (1280px WebP) poster files from a client poster buffer or fallback SVG.
    */
   static async writeVideoPosterPair(

@@ -54,6 +54,7 @@ const EventSchema = new Schema({
   status: { type: String, default: 'draft' },
   package_id: { type: String },
   customer_password_hash: { type: String },
+  cover_thumbnail_key: { type: String },
   retention_until: { type: Date },
   created_at: { type: Date, default: Date.now }
 });
@@ -338,6 +339,55 @@ export async function saveMediaBlobsBulk(
     await MediaBlobModel.bulkWrite(ops, { ordered: false });
   } catch (err: any) {
     console.warn('MongoDB media bulk save warning:', err?.message || err);
+  }
+}
+
+export async function saveEventCoverToMongo(
+  eventRow: {
+    id: string;
+    public_event_code?: string;
+    photographer_id?: string;
+    title?: string;
+    event_date?: string;
+    type?: string;
+    venue?: string;
+    status?: string;
+  },
+  coverKey: string | null
+): Promise<void> {
+  if (!isMongoConnected() || !eventRow?.id) return;
+  try {
+    await EventModel.findOneAndUpdate(
+      { id: eventRow.id },
+      {
+        $set: { cover_thumbnail_key: coverKey ?? '' },
+        $setOnInsert: {
+          public_event_code: eventRow.public_event_code || eventRow.id,
+          photographer_id: eventRow.photographer_id || '',
+          title: eventRow.title || 'Event',
+          event_date: eventRow.event_date || '',
+          type: eventRow.type || 'wedding',
+          venue: eventRow.venue || '',
+          status: eventRow.status || 'published'
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB event cover sync warning:', err?.message || err);
+  }
+}
+
+export async function fetchEventCoversFromMongo(): Promise<Array<{ id: string; cover_thumbnail_key?: string }>> {
+  if (!isMongoConnected()) return [];
+  try {
+    const docs = await EventModel.find({ cover_thumbnail_key: { $exists: true } })
+      .select('id cover_thumbnail_key')
+      .lean<Array<{ id: string; cover_thumbnail_key?: string }>>();
+    return docs || [];
+  } catch (err: any) {
+    console.warn('MongoDB event cover fetch warning:', err?.message || err);
+    return [];
   }
 }
 

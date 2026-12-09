@@ -24,6 +24,8 @@ import {
   saveMediaBlobsBulk,
   saveMediaChunkToMongo,
   deleteMediaChunksFromMongo,
+  saveEventCoverToMongo,
+  fetchEventCoversFromMongo,
   upsertMediaAssetsToMongo,
   fetchMediaAssetsFromMongo,
   updateMediaAssetsInMongo,
@@ -614,7 +616,29 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
   }
   if (!isMongoConnected()) return;
 
-  const cloudDocs = await fetchMediaAssetsFromMongo(eventId);
+  const [cloudDocs, cloudCovers] = await Promise.all([
+    fetchMediaAssetsFromMongo(eventId),
+    fetchEventCoversFromMongo()
+  ]);
+
+  if (cloudCovers.length > 0) {
+    const localEvs = (eventId
+      ? db.prepare('SELECT id, cover_thumbnail_key FROM events WHERE id = ?').all(eventId)
+      : db.prepare('SELECT id, cover_thumbnail_key FROM events').all()) as Array<{ id: string; cover_thumbnail_key?: string | null }>;
+    const evMap = new Map<string, string>();
+    for (const ev of localEvs) evMap.set(ev.id, ev.cover_thumbnail_key || '');
+    const updCoverStmt = db.prepare('UPDATE events SET cover_thumbnail_key = ? WHERE id = ?');
+    db.transaction(() => {
+      for (const c of cloudCovers) {
+        if (!c?.id || !evMap.has(c.id)) continue;
+        const desired = c.cover_thumbnail_key || '';
+        if (evMap.get(c.id) !== desired) {
+          updCoverStmt.run(desired || null, c.id);
+        }
+      }
+    })();
+  }
+
   if (!cloudDocs.length) return;
 
   const localRows = (eventId
@@ -809,15 +833,18 @@ function attachEventInviteMeta(ev: any) {
   };
 }
 
+const EVENT_COVER_KEY_SQL = `COALESCE(NULLIF(e.cover_thumbnail_key, ''), (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1))`;
+
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   await reconcileEventMediaFromMongo();
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
+      NULLIF(e.cover_thumbnail_key, '') as custom_cover_thumbnail_key,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
       (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
-      (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
+      ${EVENT_COVER_KEY_SQL} as cover_thumbnail_key
     FROM events e
     LEFT JOIN packages p ON e.package_id = p.id
     WHERE e.photographer_id = ?
@@ -901,8 +928,8 @@ app.post('/api/v1/photographer/events/:id/publish', authMiddleware, requireRole(
 });
 
 // Update / Edit Event Details (Studio & Admin)
-app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
-  const eventId = req.params.id;
+app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
 
@@ -910,7 +937,7 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
     return res.status(403).json({ error: 'Not authorized to modify this event' });
   }
 
-  const { title, event_date, venue, type, package_id, status, customer_password, customer_username } = req.body;
+  const { title, event_date, venue, type, package_id, status, customer_password, customer_username, cover_thumbnail_key } = req.body;
 
   let invitedUser: ReturnType<typeof findUserByUsernameHandle> = null;
   if (customer_username !== undefined && String(customer_username).trim()) {
@@ -947,6 +974,11 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
     updateFields.push('status = ?');
     updateParams.push(status.trim());
   }
+  if (cover_thumbnail_key !== undefined) {
+    const cleanCover = cover_thumbnail_key ? path.basename(String(cover_thumbnail_key).trim()) : null;
+    updateFields.push('cover_thumbnail_key = ?');
+    updateParams.push(cleanCover);
+  }
   if (customer_password !== undefined && customer_password.trim()) {
     const custHash = bcrypt.hashSync(customer_password.trim(), 10);
     updateFields.push('customer_password_hash = ?');
@@ -962,6 +994,11 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
   if (updateFields.length > 0) {
     updateParams.push(eventId);
     db.prepare(`UPDATE events SET ${updateFields.join(', ')} WHERE id = ?`).run(...updateParams);
+  }
+
+  if (cover_thumbnail_key !== undefined) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await saveEventCoverToMongo(event, cover_thumbnail_key ? path.basename(String(cover_thumbnail_key).trim()) : null);
   }
 
   if (customer_username !== undefined) {
@@ -990,11 +1027,12 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
 
   const updatedEvent = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
+      NULLIF(e.cover_thumbnail_key, '') as custom_cover_thumbnail_key,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
       (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
-      (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
+      ${EVENT_COVER_KEY_SQL} as cover_thumbnail_key
     FROM events e
     LEFT JOIN packages p ON e.package_id = p.id
     WHERE e.id = ?
@@ -1004,6 +1042,74 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
     success: true,
     event: attachEventInviteMeta(updatedEvent)
   });
+});
+
+// Edit / Set Custom Event Cover Thumbnail (upload new image, pick existing gallery photo, or reset to auto)
+app.post('/api/v1/photographer/events/:id/cover', authMiddleware, requireRole('photographer', 'admin'), upload.single('cover'), async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (!event) {
+    if (req.file?.path) fs.unlink(req.file.path, () => { });
+    return res.status(404).json({ error: 'Event not found' });
+  }
+  if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
+    if (req.file?.path) fs.unlink(req.file.path, () => { });
+    return res.status(403).json({ error: 'Not authorized to modify this event' });
+  }
+
+  try {
+    if (!isMongoConnected()) await connectMongoDB();
+    let newCoverKey: string | null = null;
+    const isReset = req.body?.reset === true || req.body?.reset === '1' || req.body?.reset === 'true';
+
+    if (req.file) {
+      newCoverKey = await MediaService.saveCustomCoverThumbnail(req.file.path);
+    } else if (!isReset && req.body?.mediaId) {
+      await reconcileEventMediaFromMongo(eventId, false);
+      const picked = db.prepare('SELECT thumbnail_key, preview_key FROM media_assets WHERE id = ? AND event_id = ?').get(String(req.body.mediaId), eventId) as any;
+      if (!picked || (!picked.thumbnail_key && !picked.preview_key)) {
+        return res.status(404).json({ error: 'Selected media thumbnail not found' });
+      }
+      newCoverKey = picked.thumbnail_key || picked.preview_key;
+    } else if (!isReset) {
+      return res.status(400).json({ error: 'Provide a cover image file, mediaId, or reset flag' });
+    }
+
+    // Remove older custom uploaded _evcover.webp thumbnail if replaced or reset
+    const prevCustomKey = event.cover_thumbnail_key ? path.basename(String(event.cover_thumbnail_key)) : '';
+    if (prevCustomKey && prevCustomKey.endsWith('_evcover.webp') && prevCustomKey !== newCoverKey) {
+      const oldPath = resolveStorageFile('thumbnails', prevCustomKey, 'events');
+      if (oldPath && fs.existsSync(oldPath)) fs.unlink(oldPath, () => { });
+      await markMediaAssetsDeletedInMongo({ id: '__none__' }, [{ scope: 'events', bucket: 'thumbnails', key: prevCustomKey }]);
+    }
+
+    db.prepare('UPDATE events SET cover_thumbnail_key = ? WHERE id = ?').run(newCoverKey, eventId);
+    saveDb();
+    await saveEventCoverToMongo(event, newCoverKey);
+
+    const updatedEvent = db.prepare(`
+      SELECT e.*, p.name as package_name, p.price as package_price,
+        NULLIF(e.cover_thumbnail_key, '') as custom_cover_thumbnail_key,
+        (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
+        (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
+        (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
+        (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
+        ${EVENT_COVER_KEY_SQL} as cover_thumbnail_key
+      FROM events e
+      LEFT JOIN packages p ON e.package_id = p.id
+      WHERE e.id = ?
+    `).get(eventId) as any;
+
+    res.json({
+      success: true,
+      event: attachEventInviteMeta(updatedEvent)
+    });
+  } catch (err: any) {
+    console.error('Event cover update error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to update event thumbnail' });
+  } finally {
+    if (req.file?.path) fs.unlink(req.file.path, () => { });
+  }
 });
 
 function moveFileIfInLegacyStorage(
@@ -1560,7 +1666,7 @@ app.get('/api/v1/uploader/assigned-events', authMiddleware, requireRole('uploade
            (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
            (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
            (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
-           (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1) as cover_thumbnail_key
+           ${EVENT_COVER_KEY_SQL} as cover_thumbnail_key
     FROM uploader_assignments ua
     JOIN events e ON ua.event_id = e.id
     LEFT JOIN photographer_profiles u ON e.photographer_id = u.user_id
@@ -2222,8 +2328,8 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
-      (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
-      (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+      COALESCE(NULLIF(e.cover_thumbnail_key, ''), (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_key,
+      COALESCE(CASE WHEN NULLIF(e.cover_thumbnail_key, '') IS NOT NULL THEN 'thumbnails' END, (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_folder
     FROM events e
     LEFT JOIN customer_event_links cel ON cel.event_id = e.id AND cel.customer_user_id = ?
     WHERE (cel.customer_user_id = ? OR e.customer_user_id = ?) AND e.status != 'suspended'
@@ -2252,8 +2358,8 @@ app.get('/api/v1/customer/event-invites', authMiddleware, (req: Request, res: Re
       u.name as studio_owner_name, pp.studio_name, sp.username as studio_username,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'video') as video_count,
-      (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_key,
-      (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1) as cover_folder
+      COALESCE(NULLIF(e.cover_thumbnail_key, ''), (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_key,
+      COALESCE(CASE WHEN NULLIF(e.cover_thumbnail_key, '') IS NOT NULL THEN 'thumbnails' END, (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_folder
     FROM customer_event_invites cei
     JOIN events e ON cei.event_id = e.id
     LEFT JOIN users u ON cei.studio_user_id = u.id

@@ -647,6 +647,9 @@ export async function initDatabase() {
     sqlDb.exec("ALTER TABLE events ADD COLUMN custom_password_set INTEGER DEFAULT 0");
   } catch (e) { }
   try {
+    sqlDb.exec("ALTER TABLE events ADD COLUMN cover_thumbnail_key TEXT");
+  } catch (e) { }
+  try {
     sqlDb.exec("ALTER TABLE media_assets ADD COLUMN stream_preview_key TEXT");
   } catch (e) { }
   try {
