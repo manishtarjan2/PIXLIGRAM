@@ -1219,6 +1219,7 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
     return res.status(403).json({ error: 'Not authorized to delete this event' });
   }
 
+  await reconcileEventMediaFromMongo(eventId, true);
   const assets = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId) as any[];
   const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
   for (const media of assets) {
@@ -1270,6 +1271,8 @@ app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware,
   if (updates.length === 0) {
     return res.status(400).json({ error: 'No fields provided to update' });
   }
+  const eventIdStr = Array.isArray(eventId) ? eventId[0] : String(eventId || '');
+  await reconcileEventMediaFromMongo(eventIdStr, true);
   params.push(mediaId, eventId);
   db.prepare(`UPDATE media_assets SET ${updates.join(', ')} WHERE id = ? AND event_id = ?`).run(...params);
   await updateMediaAssetsInMongo({ id: mediaId, event_id: eventId }, mongoSet);
@@ -1286,6 +1289,8 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
     return res.status(403).json({ error: 'Not authorized to modify this event' });
   }
 
+  const eventIdStr = Array.isArray(eventId) ? eventId[0] : String(eventId || '');
+  await reconcileEventMediaFromMongo(eventIdStr, true);
   const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mediaId, eventId) as any;
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
@@ -1315,6 +1320,8 @@ app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddlewar
     return res.status(400).json({ error: 'Valid mediaIds array and folderName are required' });
   }
 
+  const eventIdStr = Array.isArray(eventId) ? eventId[0] : String(eventId || '');
+  await reconcileEventMediaFromMongo(eventIdStr, true);
   const cleanFolder = String(folderName).trim();
   db.transaction(() => {
     for (const mid of mediaIds) {
@@ -1339,6 +1346,8 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
     return res.status(400).json({ error: 'Valid mediaIds array is required' });
   }
 
+  const eventIdStr = Array.isArray(eventId) ? eventId[0] : String(eventId || '');
+  await reconcileEventMediaFromMongo(eventIdStr, true);
   let deletedCount = 0;
   const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
   db.transaction(() => {
