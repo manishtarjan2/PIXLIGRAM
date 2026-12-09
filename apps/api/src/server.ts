@@ -904,6 +904,7 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
   await reconcileEventMediaFromMongo();
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
+      p.storage_quota_gb as package_storage_gb, p.file_limit as package_file_limit, p.retention_days as package_retention_days,
       NULLIF(e.cover_thumbnail_key, '') as custom_cover_thumbnail_key,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
@@ -3096,6 +3097,7 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
 
   const eventsList = db.prepare(`
     SELECT e.*, u.name as photographer_name, p.name as package_name,
+      p.storage_quota_gb as package_storage_gb, p.file_limit as package_file_limit,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
       (SELECT COUNT(*) FROM guest_shares WHERE event_id = e.id AND revoked_at IS NULL) as active_guest_links,

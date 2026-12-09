@@ -1001,17 +1001,61 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">
-                        <div>
-                          <span className="text-slate-500 block text-[10px] uppercase font-bold">Package</span>
-                          <span className="text-slate-300 font-semibold">{evt.package_name || 'Standard'}</span>
+                      <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <span className="text-slate-500 block text-[10px] uppercase font-bold">Package</span>
+                            <span className="text-slate-300 font-semibold block">{evt.package_name || 'Standard'}</span>
+                            <span className="text-[11px] text-emerald-400 font-mono font-bold">
+                              {evt.package_storage_gb || 50} GB • {evt.package_file_limit || 2000} files
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 block text-[10px] uppercase font-bold">Stored Media</span>
+                            <span className="text-cyan-400 font-semibold block">
+                              {evt.media_count} items ({evt.video_count || 0} vid)
+                            </span>
+                            {(() => {
+                              const usedBytes = Number(evt.storage_bytes || 0);
+                              const usedMB = usedBytes / (1024 * 1024);
+                              const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
+                              const quotaGB = Number(evt.package_storage_gb || 50);
+                              const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
+                              return (
+                                <span className={`text-[11px] font-mono font-semibold ${pct >= 90 ? 'text-rose-400' : pct >= 75 ? 'text-amber-400' : 'text-slate-400'}`}>
+                                  {usedFormatted} used
+                                </span>
+                              );
+                            })()}
+                          </div>
                         </div>
-                        <div>
-                          <span className="text-slate-500 block text-[10px] uppercase font-bold">Stored Media</span>
-                          <span className="text-cyan-400 font-semibold">
-                            {evt.media_count} items ({evt.video_count || 0} vid)
-                          </span>
-                        </div>
+
+                        {(() => {
+                          const usedBytes = Number(evt.storage_bytes || 0);
+                          const quotaGB = Number(evt.package_storage_gb || 50);
+                          const usedMB = usedBytes / (1024 * 1024);
+                          const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
+                          const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
+                          const pctLabel = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
+                          return (
+                            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-400">
+                                  Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB
+                                </span>
+                                <span className={`font-mono font-bold ${pct >= 90 ? 'text-rose-400' : pct >= 75 ? 'text-amber-400' : 'text-cyan-400'}`}>
+                                  {pctLabel}% full
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                                <div
+                                  className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-gradient-to-r from-cyan-500 to-emerald-400'}`}
+                                  style={{ width: `${usedBytes > 0 ? Math.max(2, pct) : 0}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -1321,7 +1365,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                     <span>📍 {selectedEventWorkspace.venue || 'No venue'}</span>
                     <span>📅 {selectedEventWorkspace.event_date}</span>
-                    <span className="hidden sm:inline">📦 {selectedEventWorkspace.package_name || 'Standard Tier'}</span>
+                    <span className="hidden sm:inline">
+                      📦 {selectedEventWorkspace.package_name || 'Standard Tier'} ({selectedEventWorkspace.package_storage_gb || 50} GB)
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1336,10 +1382,26 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   <span className="text-sm sm:text-lg font-black text-purple-400">{eventMediaList.filter(m => m.type === 'video').length}</span>
                 </div>
                 <div className="text-center px-1.5 sm:px-3">
-                  <span className="text-[9px] sm:text-[10px] uppercase font-bold text-slate-500 block">Storage</span>
-                  <span className="text-sm sm:text-lg font-black text-white">
-                    {(eventMediaList.reduce((acc, m) => acc + (m.size || 0), 0) / (1024 * 1024)).toFixed(1)} <span className="text-[9px] sm:text-[10px] font-normal text-slate-400">MB</span>
-                  </span>
+                  <span className="text-[9px] sm:text-[10px] uppercase font-bold text-slate-500 block">Storage Used</span>
+                  {(() => {
+                    const usedBytes = eventMediaList.reduce((acc, m) => acc + (m.size || 0), 0);
+                    const usedMB = usedBytes / (1024 * 1024);
+                    const quotaGB = Number(selectedEventWorkspace.package_storage_gb || 50);
+                    const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
+                    return (
+                      <>
+                        <span className="text-sm sm:text-lg font-black text-white block leading-tight">
+                          {usedMB >= 1024 ? (usedMB / 1024).toFixed(2) : usedMB.toFixed(1)}{' '}
+                          <span className="text-[9px] sm:text-[10px] font-normal text-slate-400">
+                            {usedMB >= 1024 ? 'GB' : 'MB'} / {quotaGB} GB
+                          </span>
+                        </span>
+                        <span className={`text-[9px] font-mono font-bold ${pct >= 90 ? 'text-rose-400' : pct >= 75 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                          {pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1)}% full
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </div>

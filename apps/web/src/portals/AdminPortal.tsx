@@ -1154,11 +1154,26 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                         </td>
                         <td className="p-3">
                           <span className="font-medium text-slate-200 block">{evt.photographer_name}</span>
-                          <span className="text-[11px] text-slate-500">{evt.package_name || 'Standard'}</span>
+                          <span className="text-[11px] text-slate-500">{evt.package_name || 'Standard'} ({evt.package_storage_gb || 50} GB)</span>
                         </td>
                         <td className="p-3">
-                          <span className="font-semibold text-cyan-300 block">{evt.media_count} items</span>
-                          <span className="text-[11px] text-slate-500 font-mono">{((evt.storage_bytes || 0) / (1024 * 1024)).toFixed(1)} MB</span>
+                          {(() => {
+                            const usedBytes = Number(evt.storage_bytes || 0);
+                            const quotaGB = Number(evt.package_storage_gb || 50);
+                            const usedMB = usedBytes / (1024 * 1024);
+                            const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
+                            return (
+                              <div className="space-y-1 min-w-[120px]">
+                                <span className="font-semibold text-cyan-300 block">{evt.media_count} items</span>
+                                <span className="text-[11px] text-slate-400 font-mono block">
+                                  {usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`} / {quotaGB} GB ({pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1)}%)
+                                </span>
+                                <div className="w-full h-1 rounded-full bg-slate-950 overflow-hidden">
+                                  <div className={`h-full rounded-full ${pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-cyan-500'}`} style={{ width: `${usedBytes > 0 ? Math.max(3, pct) : 0}%` }} />
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="p-3 font-mono text-slate-300">{evt.active_guest_links || 0} / {evt.total_guest_links || 0}</td>
                         <td className="p-3">
