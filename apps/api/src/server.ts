@@ -85,91 +85,99 @@ app.get('/api/v1/system/security-status', (req: Request, res: Response) => {
 async function start() {
   await connectMongoDB();
   await initDatabase();
-  seedDemoEventAndMedia();
-  await generateDemoMediaAssets();
 
-  // Remove anonymous own_* dummy profiles & automated test accounts while keeping real accounts intact
-  const tryExec = (sql: string, params: any[] = []) => {
+  const alreadyBootstrappedOnCloud = Boolean(
+    process.env.VERCEL &&
+    db.prepare("SELECT 1 as ok FROM users WHERE email = 'admin@pixligram.com' AND role = 'admin'").get()
+  );
+
+  if (!alreadyBootstrappedOnCloud) {
+    seedDemoEventAndMedia();
+    await generateDemoMediaAssets();
+
+    // Remove anonymous own_* dummy profiles & automated test accounts while keeping real accounts intact
+    const tryExec = (sql: string, params: any[] = []) => {
+      try {
+        db.prepare(sql).run(...params);
+      } catch { }
+    };
     try {
-      db.prepare(sql).run(...params);
-    } catch { }
-  };
-  try {
-    tryExec(`UPDATE social_posts SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
-    tryExec(`UPDATE social_moments SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
-    tryExec(`DELETE FROM social_posts WHERE author_id IS NULL AND (owner_key LIKE 'own_%' OR author_name = 'jjkk')`);
-    tryExec(`DELETE FROM social_moments WHERE author_id IS NULL AND owner_key LIKE 'own_%'`);
+      tryExec(`UPDATE social_posts SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
+      tryExec(`UPDATE social_moments SET owner_key = NULL WHERE author_id IS NOT NULL AND owner_key IS NOT NULL`);
+      tryExec(`DELETE FROM social_posts WHERE author_id IS NULL AND (owner_key LIKE 'own_%' OR author_name = 'jjkk')`);
+      tryExec(`DELETE FROM social_moments WHERE author_id IS NULL AND owner_key LIKE 'own_%'`);
 
-    const dummyUsers = db.prepare(`
-      SELECT id FROM users WHERE
-        email LIKE 'verify_cust_%@example.com' OR
-        email LIKE 'sep_cust_%@example.com' OR
-        email LIKE 'sep_studio_%@example.com' OR
-        email LIKE 'dual_%@example.com' OR
-        email LIKE 'iso_%@example.com' OR
-        email LIKE 'insta_%@example.com' OR
-        email LIKE 'mom_%@example.com'
-    `).all() as { id: string }[];
-    const dummyIds = dummyUsers.map(u => u.id);
+      const dummyUsers = db.prepare(`
+        SELECT id FROM users WHERE
+          email LIKE 'verify_cust_%@example.com' OR
+          email LIKE 'sep_cust_%@example.com' OR
+          email LIKE 'sep_studio_%@example.com' OR
+          email LIKE 'dual_%@example.com' OR
+          email LIKE 'iso_%@example.com' OR
+          email LIKE 'insta_%@example.com' OR
+          email LIKE 'mom_%@example.com'
+      `).all() as { id: string }[];
+      const dummyIds = dummyUsers.map(u => u.id);
 
-    tryExec(`DELETE FROM social_profiles WHERE profile_key LIKE 'own_%' OR profile_key LIKE 'voter_%' OR profile_key LIKE 'usr_msg_a_%'`);
-    tryExec(`DELETE FROM social_follows WHERE follower_key LIKE 'own_%' OR following_key LIKE 'own_%' OR follower_key LIKE 'usr_msg_a_%' OR following_key LIKE 'usr_msg_a_%'`);
-    tryExec(`DELETE FROM social_messages WHERE sender_key LIKE 'own_%' OR recipient_key LIKE 'own_%' OR sender_key LIKE 'usr_msg_a_%' OR recipient_key LIKE 'usr_msg_a_%'`);
-    tryExec(`DELETE FROM social_notification_reads WHERE viewer_key LIKE 'own_%' OR viewer_key LIKE 'usr_msg_a_%'`);
-    tryExec(`DELETE FROM social_fusions WHERE collaborator_key LIKE 'own_%' OR inviter_key LIKE 'own_%' OR collaborator_key LIKE 'usr_msg_a_%' OR inviter_key LIKE 'usr_msg_a_%'`);
+      tryExec(`DELETE FROM social_profiles WHERE profile_key LIKE 'own_%' OR profile_key LIKE 'voter_%' OR profile_key LIKE 'usr_msg_a_%'`);
+      tryExec(`DELETE FROM social_follows WHERE follower_key LIKE 'own_%' OR following_key LIKE 'own_%' OR follower_key LIKE 'usr_msg_a_%' OR following_key LIKE 'usr_msg_a_%'`);
+      tryExec(`DELETE FROM social_messages WHERE sender_key LIKE 'own_%' OR recipient_key LIKE 'own_%' OR sender_key LIKE 'usr_msg_a_%' OR recipient_key LIKE 'usr_msg_a_%'`);
+      tryExec(`DELETE FROM social_notification_reads WHERE viewer_key LIKE 'own_%' OR viewer_key LIKE 'usr_msg_a_%'`);
+      tryExec(`DELETE FROM social_fusions WHERE collaborator_key LIKE 'own_%' OR inviter_key LIKE 'own_%' OR collaborator_key LIKE 'usr_msg_a_%' OR inviter_key LIKE 'usr_msg_a_%'`);
 
-    for (const did of dummyIds) {
-      tryExec(`DELETE FROM social_profiles WHERE profile_key = ?`, [did]);
-      tryExec(`DELETE FROM social_follows WHERE follower_key = ? OR following_key = ?`, [did, did]);
-      tryExec(`DELETE FROM social_messages WHERE sender_key = ? OR recipient_key = ?`, [did, did]);
-      tryExec(`DELETE FROM social_notification_reads WHERE viewer_key = ?`, [did]);
-      tryExec(`DELETE FROM social_fusions WHERE collaborator_key = ? OR inviter_key = ?`, [did, did]);
-      tryExec(`DELETE FROM social_likes WHERE voter_key = ?`, [did]);
-      tryExec(`DELETE FROM social_saves WHERE saver_key = ?`, [did]);
-      tryExec(`DELETE FROM social_reposts WHERE reposter_key = ?`, [did]);
-      tryExec(`DELETE FROM social_comments WHERE author_key = ?`, [did]);
-      tryExec(`DELETE FROM photographer_profiles WHERE user_id = ?`, [did]);
-      tryExec(`DELETE FROM users WHERE id = ?`, [did]);
+      for (const did of dummyIds) {
+        tryExec(`DELETE FROM social_profiles WHERE profile_key = ?`, [did]);
+        tryExec(`DELETE FROM social_follows WHERE follower_key = ? OR following_key = ?`, [did, did]);
+        tryExec(`DELETE FROM social_messages WHERE sender_key = ? OR recipient_key = ?`, [did, did]);
+        tryExec(`DELETE FROM social_notification_reads WHERE viewer_key = ?`, [did]);
+        tryExec(`DELETE FROM social_fusions WHERE collaborator_key = ? OR inviter_key = ?`, [did, did]);
+        tryExec(`DELETE FROM social_likes WHERE voter_key = ?`, [did]);
+        tryExec(`DELETE FROM social_saves WHERE saver_key = ?`, [did]);
+        tryExec(`DELETE FROM social_reposts WHERE reposter_key = ?`, [did]);
+        tryExec(`DELETE FROM social_comments WHERE author_key = ?`, [did]);
+        tryExec(`DELETE FROM photographer_profiles WHERE user_id = ?`, [did]);
+        tryExec(`DELETE FROM users WHERE id = ?`, [did]);
+      }
+      saveDb();
+    } catch (cleanErr) {
+      console.warn('Cleanup dummy social accounts warning:', cleanErr);
     }
-    saveDb();
-  } catch (cleanErr) {
-    console.warn('Cleanup dummy social accounts warning:', cleanErr);
-  }
 
-  // Seed / migrate Initial Admin & Users to admin@pixligram.com
-  const existingLegacyAdmin = db.prepare("SELECT * FROM users WHERE (email = ? OR id = ?) AND role = 'admin'").get('admin@pixnex.com', 'usr_admin_1') as any;
-  const admin = db.prepare("SELECT * FROM users WHERE email = ? AND role = 'admin'").get('admin@pixligram.com');
-  if (!admin && existingLegacyAdmin) {
-    db.prepare("UPDATE users SET email = ? WHERE id = ?").run('admin@pixligram.com', existingLegacyAdmin.id);
-  } else if (!admin) {
-    const adminHash = bcrypt.hashSync('admin123', 10);
-    db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, role)
-      VALUES (?, 'Platform Admin', 'admin@pixligram.com', ?, 'admin')
-    `).run('usr_admin_1', adminHash);
-  }
+    // Seed / migrate Initial Admin & Users to admin@pixligram.com
+    const existingLegacyAdmin = db.prepare("SELECT * FROM users WHERE (email = ? OR id = ?) AND role = 'admin'").get('admin@pixnex.com', 'usr_admin_1') as any;
+    const admin = db.prepare("SELECT * FROM users WHERE email = ? AND role = 'admin'").get('admin@pixligram.com');
+    if (!admin && existingLegacyAdmin) {
+      db.prepare("UPDATE users SET email = ? WHERE id = ?").run('admin@pixligram.com', existingLegacyAdmin.id);
+    } else if (!admin) {
+      const adminHash = bcrypt.hashSync('admin123', 10);
+      db.prepare(`
+        INSERT INTO users (id, name, email, password_hash, role)
+        VALUES (?, 'Platform Admin', 'admin@pixligram.com', ?, 'admin')
+      `).run('usr_admin_1', adminHash);
+    }
 
-  const photog = db.prepare('SELECT * FROM users WHERE email = ?').get('raj@studio.com');
-  if (!photog) {
-    const photogHash = bcrypt.hashSync('raj123', 10);
-    db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, role)
-      VALUES (?, 'Rajesh Sharma', 'raj@studio.com', ?, 'photographer')
-    `).run('usr_photog_1', photogHash);
+    const photog = db.prepare('SELECT * FROM users WHERE email = ?').get('raj@studio.com');
+    if (!photog) {
+      const photogHash = bcrypt.hashSync('raj123', 10);
+      db.prepare(`
+        INSERT INTO users (id, name, email, password_hash, role)
+        VALUES (?, 'Rajesh Sharma', 'raj@studio.com', ?, 'photographer')
+      `).run('usr_photog_1', photogHash);
 
-    db.prepare(`
-      INSERT INTO photographer_profiles (user_id, studio_name, verification_status, business_details)
-      VALUES (?, 'Royal Heritage Studio Delhi', 'verified', 'High-end wedding & event photography')
-    `).run('usr_photog_1');
-  }
+      db.prepare(`
+        INSERT INTO photographer_profiles (user_id, studio_name, verification_status, business_details)
+        VALUES (?, 'Royal Heritage Studio Delhi', 'verified', 'High-end wedding & event photography')
+      `).run('usr_photog_1');
+    }
 
-  const uploader = db.prepare('SELECT * FROM users WHERE email = ?').get('cameraman@studio.com');
-  if (!uploader) {
-    const uploaderHash = bcrypt.hashSync('cam123', 10);
-    db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, role)
-      VALUES (?, 'Amit (Lead Cameraman)', 'cameraman@studio.com', ?, 'uploader')
-    `).run('usr_uploader_1', uploaderHash);
+    const uploader = db.prepare('SELECT * FROM users WHERE email = ?').get('cameraman@studio.com');
+    if (!uploader) {
+      const uploaderHash = bcrypt.hashSync('cam123', 10);
+      db.prepare(`
+        INSERT INTO users (id, name, email, password_hash, role)
+        VALUES (?, 'Amit (Lead Cameraman)', 'cameraman@studio.com', ?, 'uploader')
+      `).run('usr_uploader_1', uploaderHash);
+    }
   }
 
   if (!process.env.VERCEL) {
@@ -209,7 +217,9 @@ async function start() {
     } catch { }
   }
 
-  await flushDbSync();
+  if (!alreadyBootstrappedOnCloud) {
+    await flushDbSync();
+  }
 }
 
 let readyPromise: Promise<void> | null = null;

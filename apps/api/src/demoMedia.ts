@@ -17,6 +17,16 @@ const SAMPLE_PHOTOS = [
 export async function generateDemoMediaAssets() {
   const eventId = 'evt_demo_1';
 
+  // On serverless cold starts, skip heavy SVG rasterization if demo assets are already seeded in DB
+  if (process.env.VERCEL) {
+    try {
+      const cntRow = db.prepare("SELECT COUNT(*) as cnt FROM media_assets WHERE id LIKE 'med_demo_%'").get() as { cnt: number } | null;
+      if ((cntRow?.cnt || 0) >= SAMPLE_PHOTOS.length) {
+        return;
+      }
+    } catch { }
+  }
+
   for (let i = 0; i < SAMPLE_PHOTOS.length; i++) {
     const item = SAMPLE_PHOTOS[i];
     const mediaId = `med_demo_${i + 1}`;

@@ -148,11 +148,13 @@ export async function initDatabase() {
   );
 
   const mongoSnapshot = await loadSqliteSnapshotFromMongo();
+  let loadedFromMongo = false;
 
   if (isVercel) {
     if (mongoSnapshot && mongoSnapshot.length > 0) {
       sqlDb = new SQL.Database(mongoSnapshot);
       fs.writeFileSync(dbPath, mongoSnapshot);
+      loadedFromMongo = true;
       console.log(`🍃 Loaded SQLite database from MongoDB Atlas (${mongoSnapshot.length} bytes)`);
     } else if (fs.existsSync(dbPath)) {
       const fileBuffer = fs.readFileSync(dbPath);
@@ -669,5 +671,7 @@ export async function initDatabase() {
     console.warn('users table role-unique migration warning:', e);
   }
 
-  saveDb();
+  if (!(isVercel && loadedFromMongo)) {
+    saveDb();
+  }
 }
