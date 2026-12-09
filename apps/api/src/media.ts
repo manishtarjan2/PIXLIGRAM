@@ -140,7 +140,7 @@ export async function ensureStorageFile(
   }
 }
 
-async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
+export async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
   if (!isMongoConnected()) {
     await connectMongoDB();
   }

@@ -13,7 +13,7 @@ import qrcode from 'qrcode';
 
 import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
-import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile } from './media';
+import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo } from './media';
 import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
@@ -2156,7 +2156,14 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
   if (media.stream_preview_key) {
     await ensureStorageFile('previews', media.stream_preview_key, 'events');
   }
-  const { filePath, mimeType } = resolveStreamFile(media);
+  let { filePath, mimeType } = resolveStreamFile(media);
+  if (!fs.existsSync(filePath) && media.preview_key) {
+    const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
+    if (prevPath) {
+      filePath = prevPath;
+      mimeType = 'image/webp';
+    }
+  }
   return MediaService.streamFileWithRange(req, res, filePath, mimeType);
 });
 
@@ -4980,6 +4987,7 @@ app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, 
         const docKey = `${Date.now()}_${uuidv4().slice(0, 12)}_chat${safeExt}`;
         const destOrig = path.join(MEDIA_SCOPE_DIRS.social.originals, docKey);
         await MediaService.moveFileSafe(uploadedFile.path, destOrig);
+        await syncFileToMongo('social', 'originals', docKey, destOrig, uploadedFile.mimetype || 'application/octet-stream');
         attachmentMetaStr = JSON.stringify({
           kind: isAud ? 'audio' : 'file',
           fileName: uploadedFile.originalname,
@@ -5019,7 +5027,7 @@ app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, 
 });
 
 // Stream or Download Chat Message Attachment
-app.get('/api/v1/social/messages/:msgId/attachment', (req: Request, res: Response) => {
+app.get('/api/v1/social/messages/:msgId/attachment', async (req: Request, res: Response) => {
   const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
   if (!msg || !msg.attachment_meta) {
     return res.status(404).json({ error: 'Attachment not found' });
@@ -5040,13 +5048,21 @@ app.get('/api/v1/social/messages/:msgId/attachment', (req: Request, res: Respons
 
   const isDownload = req.query.download === '1' || req.query.download === 'true';
   if (!isDownload && raw.kind === 'video' && raw.stream_preview_key) {
-    const streamPath = resolveStorageFile('previews', raw.stream_preview_key, 'social');
+    const streamPath = (await ensureStorageFile('previews', raw.stream_preview_key, 'social')) || resolveStorageFile('previews', raw.stream_preview_key, 'social');
     if (streamPath) {
       return MediaService.streamFileWithRange(req, res, streamPath, 'video/mp4');
     }
   }
 
-  const filePath = resolveStorageFileOrDefault('originals', raw.object_key, 'social');
+  let filePath = (await ensureStorageFile('originals', raw.object_key, 'social')) || resolveStorageFileOrDefault('originals', raw.object_key, 'social');
+  let mimeType = raw.mimeType || 'application/octet-stream';
+  if (!fs.existsSync(filePath) && raw.preview_key) {
+    const prevPath = await ensureStorageFile('previews', raw.preview_key, 'social');
+    if (prevPath) {
+      filePath = prevPath;
+      mimeType = 'image/webp';
+    }
+  }
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'Attachment file missing from storage' });
   }
@@ -5054,7 +5070,7 @@ app.get('/api/v1/social/messages/:msgId/attachment', (req: Request, res: Respons
     req,
     res,
     filePath,
-    raw.mimeType || 'application/octet-stream',
+    mimeType,
     isDownload ? (raw.fileName || 'attachment') : undefined
   );
 });
