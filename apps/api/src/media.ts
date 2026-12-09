@@ -170,8 +170,12 @@ export async function collectMongoBlob(
     const stat = await fs.promises.stat(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const isVideoFile = VIDEO_BLOB_EXTS.has(ext) || Boolean(mime && mime.startsWith('video/'));
+    if (bucket === 'originals' && scope === 'events' && !isVideoFile) {
+      // Event photos use WebP previews on cloud (saves Atlas 512MB quota while originals stay on local disk)
+      return null;
+    }
     const maxBytes = bucket === 'originals'
-      ? (isVideoFile ? 4.5 * 1024 * 1024 : scope === 'social' ? 2 * 1024 * 1024 : 512 * 1024)
+      ? (isVideoFile ? 4.5 * 1024 * 1024 : 2 * 1024 * 1024)
       : 4.5 * 1024 * 1024;
     if (stat.size > 0 && stat.size <= maxBytes) {
       const buffer = await fs.promises.readFile(filePath);

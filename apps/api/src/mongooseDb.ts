@@ -60,7 +60,7 @@ const EventSchema = new Schema({
 
 const MediaAssetSchema = new Schema({
   id: { type: String, required: true, unique: true },
-  event_id: { type: String, required: true },
+  event_id: { type: String, required: true, index: true },
   uploaded_by: { type: String, required: true },
   object_key: { type: String, required: true },
   original_filename: { type: String, required: true },
@@ -73,9 +73,11 @@ const MediaAssetSchema = new Schema({
   folder_name: { type: String, default: 'All' },
   thumbnail_key: { type: String },
   preview_key: { type: String },
+  stream_preview_key: { type: String },
   processing_status: { type: String, default: 'ready' },
   download_price: { type: Number, default: 3.0 },
-  created_at: { type: Date, default: Date.now }
+  deleted: { type: Boolean, default: false },
+  created_at: { type: String }
 });
 
 const GuestShareSchema = new Schema({
@@ -322,6 +324,65 @@ export async function saveMediaBlobsBulk(
     await MediaBlobModel.bulkWrite(ops, { ordered: false });
   } catch (err: any) {
     console.warn('MongoDB media bulk save warning:', err?.message || err);
+  }
+}
+
+export async function upsertMediaAssetsToMongo(items: any[]): Promise<void> {
+  if (!isMongoConnected() || !items.length) return;
+  const ops = items.map(item => ({
+    updateOne: {
+      filter: { id: item.id },
+      update: {
+        $set: {
+          ...item,
+          deleted: false
+        }
+      },
+      upsert: true
+    }
+  }));
+  try {
+    await MediaAssetModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB MediaAsset upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchMediaAssetsFromMongo(eventId?: string): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    const query = eventId ? { event_id: eventId } : {};
+    return await MediaAssetModel.find(query).lean();
+  } catch (err: any) {
+    console.warn('MongoDB MediaAsset fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function updateMediaAssetsInMongo(filter: Record<string, any>, setFields: Record<string, any>): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await MediaAssetModel.updateMany(filter, { $set: setFields });
+  } catch (err: any) {
+    console.warn('MongoDB MediaAsset update warning:', err?.message || err);
+  }
+}
+
+export async function markMediaAssetsDeletedInMongo(
+  filter: Record<string, any>,
+  blobKeysToRemove: Array<{ scope: string; bucket: string; key?: string | null }> = []
+): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await MediaAssetModel.updateMany(filter, { $set: { deleted: true } });
+    const ids = blobKeysToRemove
+      .filter(b => Boolean(b.key))
+      .map(b => `${b.scope}/${b.bucket}/${String(b.key).replace(/^.*[\\/]/, '')}`);
+    if (ids.length > 0) {
+      await MediaBlobModel.deleteMany({ _id: { $in: ids } });
+    }
+  } catch (err: any) {
+    console.warn('MongoDB MediaAsset delete warning:', err?.message || err);
   }
 }
 

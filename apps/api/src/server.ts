@@ -18,7 +18,15 @@ import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
 
-import { connectMongoDB, isMongoConnected, saveMediaBlobsBulk } from './mongooseDb';
+import {
+  connectMongoDB,
+  isMongoConnected,
+  saveMediaBlobsBulk,
+  upsertMediaAssetsToMongo,
+  fetchMediaAssetsFromMongo,
+  updateMediaAssetsInMongo,
+  markMediaAssetsDeletedInMongo
+} from './mongooseDb';
 import { MailService } from './mailService';
 
 const app = express();
@@ -589,8 +597,93 @@ app.get('/api/v1/packages', (req: Request, res: Response) => {
 // 3. PHOTOGRAPHER PORTAL APIS (SRS 4.3, 5.2)
 // ==========================================
 
+// Reconcile atomic media_assets rows from MongoDB Atlas so parallel serverless uploads never overwrite each other
+const lastMediaReconcileAt = new Map<string, number>();
+
+async function reconcileEventMediaFromMongo(eventId?: string, force = false): Promise<void> {
+  const scopeKey = eventId || '__all__';
+  const now = Date.now();
+  const prev = lastMediaReconcileAt.get(scopeKey) || 0;
+  if (!force && now - prev < 1500) return;
+  lastMediaReconcileAt.set(scopeKey, now);
+
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
+  if (!isMongoConnected()) return;
+
+  const cloudDocs = await fetchMediaAssetsFromMongo(eventId);
+  if (!cloudDocs.length) return;
+
+  const localRows = (eventId
+    ? db.prepare('SELECT id, folder_name, original_filename, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId)
+    : db.prepare('SELECT id, folder_name, original_filename, stream_preview_key FROM media_assets').all()) as any[];
+  const localMap = new Map<string, any>();
+  for (const r of localRows) localMap.set(r.id, r);
+
+  const toUpsert: any[] = [];
+  const toDeleteIds: string[] = [];
+
+  for (const doc of cloudDocs) {
+    if (!doc?.id) continue;
+    const local = localMap.get(doc.id);
+    if (doc.deleted) {
+      if (local) toDeleteIds.push(doc.id);
+      continue;
+    }
+    if (
+      !local ||
+      local.folder_name !== (doc.folder_name || 'All') ||
+      local.original_filename !== doc.original_filename ||
+      (local.stream_preview_key || null) !== (doc.stream_preview_key || null)
+    ) {
+      toUpsert.push(doc);
+    }
+  }
+
+  if (toUpsert.length === 0 && toDeleteIds.length === 0) return;
+
+  const upsertStmt = db.prepare(`
+    INSERT OR REPLACE INTO media_assets (
+      id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
+      width, height, duration, folder_name, thumbnail_key, preview_key, stream_preview_key,
+      processing_status, download_price, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const deleteStmt = db.prepare('DELETE FROM media_assets WHERE id = ?');
+
+  db.transaction(() => {
+    for (const d of toUpsert) {
+      upsertStmt.run(
+        d.id,
+        d.event_id,
+        d.uploaded_by || 'usr_photog_1',
+        d.object_key,
+        d.original_filename,
+        d.type || 'photo',
+        d.mime_type || 'image/jpeg',
+        d.size || 0,
+        d.width || null,
+        d.height || null,
+        d.duration || 0,
+        d.folder_name || 'All',
+        d.thumbnail_key || null,
+        d.preview_key || null,
+        d.stream_preview_key || null,
+        d.processing_status || 'ready',
+        d.download_price ?? 3.0,
+        d.created_at || new Date().toISOString()
+      );
+    }
+    for (const id of toDeleteIds) {
+      deleteStmt.run(id);
+    }
+  })();
+}
+
 // Photographer dashboard stats & event management (SRS 4.3)
-app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await reconcileEventMediaFromMongo();
   const photographerId = req.user!.id;
   const profile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(photographerId) as any;
   const events = db.prepare('SELECT id, status FROM events WHERE photographer_id = ?').all(photographerId);
@@ -714,7 +807,8 @@ function attachEventInviteMeta(ev: any) {
   };
 }
 
-app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await reconcileEventMediaFromMongo();
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
@@ -1115,8 +1209,8 @@ function resolveStreamFile(media: {
 }
 
 // Delete Entire Event & Media Assets (Studio & Admin)
-app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
-  const eventId = req.params.id;
+app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  const eventId = String(req.params.id || '');
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
   if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
@@ -1124,8 +1218,15 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
   }
 
   const assets = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId) as any[];
+  const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
   for (const media of assets) {
     cleanupMediaFiles(media);
+    blobRemovals.push(
+      { scope: 'events', bucket: 'originals', key: media.object_key },
+      { scope: 'events', bucket: 'thumbnails', key: media.thumbnail_key },
+      { scope: 'events', bucket: 'previews', key: media.preview_key },
+      { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
+    );
   }
 
   db.transaction(() => {
@@ -1136,11 +1237,13 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
     db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
   })();
 
+  await markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals);
+
   res.json({ success: true, message: 'Event and all stored media deleted successfully' });
 });
 
 // Update Single Media Item (Rename or Move Folder)
-app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   const { eventId, mediaId } = req.params;
   const { folderName, originalFilename } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -1151,24 +1254,28 @@ app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware,
 
   const updates: string[] = [];
   const params: any[] = [];
+  const mongoSet: Record<string, any> = {};
   if (folderName !== undefined && folderName.trim()) {
     updates.push('folder_name = ?');
     params.push(folderName.trim());
+    mongoSet.folder_name = folderName.trim();
   }
   if (originalFilename !== undefined && originalFilename.trim()) {
     updates.push('original_filename = ?');
     params.push(originalFilename.trim());
+    mongoSet.original_filename = originalFilename.trim();
   }
   if (updates.length === 0) {
     return res.status(400).json({ error: 'No fields provided to update' });
   }
   params.push(mediaId, eventId);
   db.prepare(`UPDATE media_assets SET ${updates.join(', ')} WHERE id = ? AND event_id = ?`).run(...params);
+  await updateMediaAssetsInMongo({ id: mediaId, event_id: eventId }, mongoSet);
   res.json({ success: true });
 });
 
 // Delete Media Asset (Studio & Admin)
-app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   const { eventId, mediaId } = req.params;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
@@ -1183,12 +1290,18 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
   cleanupMediaFiles(media);
 
   db.prepare('DELETE FROM media_assets WHERE id = ?').run(mediaId);
+  await markMediaAssetsDeletedInMongo({ id: mediaId, event_id: eventId }, [
+    { scope: 'events', bucket: 'originals', key: media.object_key },
+    { scope: 'events', bucket: 'thumbnails', key: media.thumbnail_key },
+    { scope: 'events', bucket: 'previews', key: media.preview_key },
+    { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
+  ]);
 
   res.json({ success: true, message: 'Media item deleted successfully' });
 });
 
 // Batch Move Media to Folder (Studio & Admin)
-app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   const { eventId } = req.params;
   const { mediaIds, folderName } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -1200,15 +1313,19 @@ app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddlewar
     return res.status(400).json({ error: 'Valid mediaIds array and folderName are required' });
   }
 
-  for (const mid of mediaIds) {
-    db.prepare('UPDATE media_assets SET folder_name = ? WHERE id = ? AND event_id = ?').run(folderName.trim(), mid, eventId);
-  }
+  const cleanFolder = String(folderName).trim();
+  db.transaction(() => {
+    for (const mid of mediaIds) {
+      db.prepare('UPDATE media_assets SET folder_name = ? WHERE id = ? AND event_id = ?').run(cleanFolder, mid, eventId);
+    }
+  })();
+  await updateMediaAssetsInMongo({ id: { $in: mediaIds }, event_id: eventId }, { folder_name: cleanFolder });
 
-  res.json({ success: true, count: mediaIds.length, folderName: folderName.trim() });
+  res.json({ success: true, count: mediaIds.length, folderName: cleanFolder });
 });
 
 // Batch Delete Media (Studio & Admin)
-app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   const { eventId } = req.params;
   const { mediaIds } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -1221,14 +1338,24 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
   }
 
   let deletedCount = 0;
-  for (const mid of mediaIds) {
-    const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mid, eventId) as any;
-    if (media) {
-      cleanupMediaFiles(media);
-      db.prepare('DELETE FROM media_assets WHERE id = ?').run(mid);
-      deletedCount++;
+  const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
+  db.transaction(() => {
+    for (const mid of mediaIds) {
+      const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mid, eventId) as any;
+      if (media) {
+        cleanupMediaFiles(media);
+        db.prepare('DELETE FROM media_assets WHERE id = ?').run(mid);
+        blobRemovals.push(
+          { scope: 'events', bucket: 'originals', key: media.object_key },
+          { scope: 'events', bucket: 'thumbnails', key: media.thumbnail_key },
+          { scope: 'events', bucket: 'previews', key: media.preview_key },
+          { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
+        );
+        deletedCount++;
+      }
     }
-  }
+  })();
+  await markMediaAssetsDeletedInMongo({ id: { $in: mediaIds }, event_id: eventId }, blobRemovals);
 
   res.json({ success: true, deletedCount });
 });
@@ -1465,7 +1592,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     }
   }
 
-  let metadataList: Array<{ width?: number; height?: number; duration?: number }> = [];
+  let metadataList: Array<{ width?: number; height?: number; duration?: number; rawName?: string }> = [];
   if (req.body.metadata) {
     try {
       metadataList = JSON.parse(req.body.metadata);
@@ -1477,6 +1604,27 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
   }
 
   const targetFolder = (req.body.folder || 'All').trim() || 'All';
+  const skipDuplicates = req.body.skipDuplicates !== '0';
+
+  if (skipDuplicates) {
+    await reconcileEventMediaFromMongo(String(eventId), false);
+  }
+
+  const existingNameSet = new Set<string>();
+  const existingStemSet = new Set<string>();
+  if (skipDuplicates) {
+    const existingRows = db.prepare(
+      `SELECT original_filename, COALESCE(folder_name, 'All') as folder_name FROM media_assets WHERE event_id = ?`
+    ).all(eventId) as Array<{ original_filename: string; folder_name: string }>;
+    const normFolder = targetFolder.toLowerCase();
+    for (const r of existingRows) {
+      if (String(r.folder_name || 'All').toLowerCase() === normFolder && r.original_filename) {
+        const lower = r.original_filename.toLowerCase();
+        existingNameSet.add(lower);
+        existingStemSet.add(lower.replace(/\.[^.]+$/, ''));
+      }
+    }
+  }
 
   const results: any[] = [];
   const pendingInserts: Array<{
@@ -1492,6 +1640,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     thumbnailKey: string | null;
     previewKey: string | null;
     readyStreamKey: string | null;
+    createdAt: string;
   }> = [];
   const pendingBlobs: PendingMongoBlob[] = [];
   const insertedIds = new Set<string>();
@@ -1504,15 +1653,27 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
       chunk.map(async (file, offset) => {
         const fileIndex = i + offset;
         const posterFile = posterMap.get(fileIndex);
+        const meta = metadataList[fileIndex] || {};
+        const effectiveOrigName = String(meta.rawName || file.originalname).trim() || file.originalname;
+        const lowerOrigName = effectiveOrigName.toLowerCase();
+        const stemOrigName = lowerOrigName.replace(/\.[^.]+$/, '');
+
+        if (skipDuplicates && (existingNameSet.has(lowerOrigName) || existingStemSet.has(stemOrigName))) {
+          fs.unlink(file.path, () => { });
+          if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+          return { original_filename: effectiveOrigName, status: 'skipped' };
+        }
+        existingNameSet.add(lowerOrigName);
+        existingStemSet.add(stemOrigName);
+
         try {
-          const ext = path.extname(file.originalname).toLowerCase();
+          const ext = path.extname(effectiveOrigName).toLowerCase() || path.extname(file.originalname).toLowerCase();
           const isVideo = file.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
-          const meta = metadataList[fileIndex] || {};
 
           const mediaId = `med_${uuidv4().slice(0, 8)}`;
 
           const assetDetails: any = isVideo
-            ? await MediaService.processVideo(file.path, file.originalname, posterFile?.path, meta, (compressedKey) => {
+            ? await MediaService.processVideo(file.path, effectiveOrigName, posterFile?.path, meta, (compressedKey) => {
               readyStreamKeyByMedia.set(mediaId, compressedKey);
               if (insertedIds.has(mediaId)) {
                 try {
@@ -1520,9 +1681,10 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
                 } catch (e) {
                   console.warn('Failed to update stream_preview_key:', e);
                 }
+                void updateMediaAssetsInMongo({ id: mediaId }, { stream_preview_key: compressedKey });
               }
             }, 'events', { deferMongoSync: true })
-            : await MediaService.processImage(file.path, file.originalname, { scope: 'events', deferMongoSync: true });
+            : await MediaService.processImage(file.path, effectiveOrigName, { scope: 'events', deferMongoSync: true });
 
           // Ensure tmp cleanup
           fs.unlink(file.path, () => { });
@@ -1533,12 +1695,13 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           }
 
           const finalSize = assetDetails.originalSize || file.size;
-          const resolvedMime = MediaService.getMimeType(file.originalname, file.mimetype);
+          const resolvedMime = MediaService.getMimeType(effectiveOrigName, file.mimetype);
+          const createdAt = new Date().toISOString();
 
           pendingInserts.push({
             mediaId,
             origKey: assetDetails.objectKey,
-            originalFilename: file.originalname,
+            originalFilename: effectiveOrigName,
             type: isVideo ? 'video' : 'photo',
             resolvedMime,
             finalSize,
@@ -1547,12 +1710,13 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
             duration: assetDetails.duration || 0,
             thumbnailKey: assetDetails.thumbnailKey,
             previewKey: assetDetails.previewKey,
-            readyStreamKey: readyStreamKeyByMedia.get(mediaId) || null
+            readyStreamKey: readyStreamKeyByMedia.get(mediaId) || null,
+            createdAt
           });
 
           return {
             id: mediaId,
-            original_filename: file.originalname,
+            original_filename: effectiveOrigName,
             type: isVideo ? 'video' : 'photo',
             size: finalSize,
             width: assetDetails.width,
@@ -1568,7 +1732,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           console.error('Upload processing error:', err);
           fs.unlink(file.path, () => { });
           if (posterFile?.path) fs.unlink(posterFile.path, () => { });
-          return { filename: file.originalname, status: 'failed', error: err.message };
+          return { filename: effectiveOrigName, status: 'failed', error: err.message };
         }
       })
     );
@@ -1576,12 +1740,13 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
   }
 
   // Commit all media rows & status update in ONE transaction (single saveDb export instead of per-photo)
+  const mongoAssetRows: any[] = [];
   if (pendingInserts.length > 0 || event.status === 'awaiting_payment' || event.status === 'uploading') {
     const insertStmt = db.prepare(`
       INSERT INTO media_assets (
         id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
-        width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0)
+        width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0, ?)
     `);
     db.transaction(() => {
       for (const item of pendingInserts) {
@@ -1590,9 +1755,29 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           item.mediaId, eventId, req.user!.id, item.origKey, item.originalFilename,
           item.type, item.resolvedMime, item.finalSize,
           item.width, item.height, item.duration,
-          item.thumbnailKey, item.previewKey, effectiveStreamKey, targetFolder
+          item.thumbnailKey, item.previewKey, effectiveStreamKey, targetFolder, item.createdAt
         );
         insertedIds.add(item.mediaId);
+        mongoAssetRows.push({
+          id: item.mediaId,
+          event_id: eventId,
+          uploaded_by: req.user!.id,
+          object_key: item.origKey,
+          original_filename: item.originalFilename,
+          type: item.type,
+          mime_type: item.resolvedMime,
+          size: item.finalSize,
+          width: item.width,
+          height: item.height,
+          duration: item.duration,
+          folder_name: targetFolder,
+          thumbnail_key: item.thumbnailKey,
+          preview_key: item.previewKey,
+          stream_preview_key: effectiveStreamKey,
+          processing_status: 'ready',
+          download_price: 3.0,
+          created_at: item.createdAt
+        });
       }
       if (event.status === 'awaiting_payment' || event.status === 'uploading') {
         db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
@@ -1600,13 +1785,20 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     })();
   }
 
-  // Persist all thumbnails & previews for the batch in ONE MongoDB bulkWrite call
-  if (pendingBlobs.length > 0) {
+  // Persist blobs + atomic media_assets rows in MongoDB concurrently (never loses rows across parallel serverless containers)
+  if (pendingBlobs.length > 0 || mongoAssetRows.length > 0) {
     if (!isMongoConnected()) await connectMongoDB();
-    await saveMediaBlobsBulk(pendingBlobs);
+    await Promise.all([
+      pendingBlobs.length > 0 ? saveMediaBlobsBulk(pendingBlobs) : Promise.resolve(),
+      mongoAssetRows.length > 0 ? upsertMediaAssetsToMongo(mongoAssetRows) : Promise.resolve()
+    ]);
   }
 
-  res.json({ uploadedCount: results.filter(r => r.status === 'ready').length, items: results });
+  res.json({
+    uploadedCount: results.filter(r => r.status === 'ready').length,
+    skippedCount: results.filter(r => r.status === 'skipped').length,
+    items: results
+  });
 });
 
 // Customer stats & download activity (SRS 4.5)
@@ -1662,7 +1854,11 @@ function isCustomerAuthorizedForEvent(user: any, eventId: string): boolean {
 }
 
 app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, res: Response) => {
-  const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  let media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  if (!media) {
+    await reconcileEventMediaFromMongo(undefined, true);
+    media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  }
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(media.event_id) as any;
@@ -1694,7 +1890,11 @@ app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, re
 
 // Customer & Studio can download their own original media for free (Master Access)
 app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Response) => {
-  const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  let media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  if (!media) {
+    await reconcileEventMediaFromMongo(undefined, true);
+    media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.mediaId) as any;
+  }
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
   const tokenUser = extractTokenUser(req);
@@ -1725,7 +1925,9 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
 });
 
 // List media for an event (with scoped visibility)
-app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
+app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
+  const eventId = String(req.params.id || '');
+  await reconcileEventMediaFromMongo(eventId);
   const media = db.prepare(`
     SELECT id, event_id, original_filename, type, mime_type, size, width, height,
            COALESCE(duration, 0) as duration,
@@ -1761,7 +1963,8 @@ app.get('/api/v1/events/:id/media', (req: Request, res: Response) => {
 // ==========================================
 
 // List Linked Events for Signed-In User Account (Customer or Creator invited via @username)
-app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'photographer', 'uploader', 'admin'), (req: Request, res: Response) => {
+app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'photographer', 'uploader', 'admin'), async (req: Request, res: Response) => {
+  await reconcileEventMediaFromMongo();
   const userId = req.user!.id;
   const events = db.prepare(`
     SELECT e.*,

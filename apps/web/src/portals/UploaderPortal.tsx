@@ -118,10 +118,13 @@ export function UploaderPortal({ token, user, onLoginSuccess, showToast }: any) 
         onProgress: setUploadProgress,
         signal: controller.signal
       });
+      const skipNote = res.skippedCount > 0 ? ` • Skipped ${res.skippedCount} already uploaded` : '';
       if (res.failedCount > 0) {
-        showToast(`Uploaded ${res.uploadedCount} file(s); ${res.failedCount} failed`, 'error');
+        showToast(`Uploaded ${res.uploadedCount} file(s)${skipNote}; ${res.failedCount} failed`, 'error');
+      } else if (res.uploadedCount === 0 && res.skippedCount > 0) {
+        showToast(`All ${res.skippedCount} file(s) are already uploaded in "${selectedFolder}"!`);
       } else {
-        showToast(`Successfully uploaded ${res.uploadedCount} photos/videos into "${selectedFolder}"!`);
+        showToast(`Successfully uploaded ${res.uploadedCount} photos/videos into "${selectedFolder}"${skipNote}!`);
       }
       setFilesToUpload([]);
       fetchAssigned();

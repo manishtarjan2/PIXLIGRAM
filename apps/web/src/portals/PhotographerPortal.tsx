@@ -120,6 +120,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [lightboxMedia, setLightboxMedia] = useState<any>(null);
   const [workspaceEditOpen, setWorkspaceEditOpen] = useState<boolean>(false);
   const [workspaceUploadFolder, setWorkspaceUploadFolder] = useState<string>('All');
+  const [skipDuplicatesOnUpload, setSkipDuplicatesOnUpload] = useState<boolean>(true);
   const [isBatchOperating, setIsBatchOperating] = useState<boolean>(false);
 
   const isPhotographer = user?.role === 'photographer';
@@ -436,6 +437,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         token,
         files: uploadFiles,
         folder,
+        skipDuplicates: skipDuplicatesOnUpload,
         onProgress: setUploadProgress,
         onBatchComplete: (done, total) => {
           const now = Date.now();
@@ -446,10 +448,13 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         },
         signal: controller.signal
       });
+      const skipNote = result.skippedCount > 0 ? ` • Skipped ${result.skippedCount} already uploaded` : '';
       if (result.failedCount > 0) {
-        showToast(`Uploaded ${result.uploadedCount} file(s); ${result.failedCount} failed`, 'error');
+        showToast(`Uploaded ${result.uploadedCount} file(s)${skipNote}; ${result.failedCount} failed`, 'error');
+      } else if (result.uploadedCount === 0 && result.skippedCount > 0) {
+        showToast(`All ${result.skippedCount} file(s) are already uploaded in "${folder}"!`);
       } else {
-        showToast(`Successfully uploaded ${result.uploadedCount} file(s) to "${folder}"!`);
+        showToast(`Successfully uploaded ${result.uploadedCount} file(s) to "${folder}"${skipNote}!`);
       }
       setUploadFiles([]);
       fetchMediaForEvent(eventId);
@@ -1460,7 +1465,18 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   <span className="text-xs text-cyan-300 font-semibold">
                     📎 {uploadFiles.length} file(s) queued ({formatFileSize(uploadFiles.reduce((s, f) => s + f.size, 0))}) → Folder: <strong>{workspaceUploadFolder}</strong>
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!isUploading && (
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={skipDuplicatesOnUpload}
+                          onChange={e => setSkipDuplicatesOnUpload(e.target.checked)}
+                          className="accent-cyan-400 rounded"
+                        />
+                        <span>Skip existing (Resume)</span>
+                      </label>
+                    )}
                     {!isUploading && (
                       <button
                         type="button"
@@ -1537,7 +1553,10 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                       />
                     </div>
                     <div className="flex justify-between text-[11px] text-slate-500">
-                      <span>{uploadProgress.completedFiles} / {uploadProgress.totalFiles} files finished</span>
+                      <span>
+                        {uploadProgress.completedFiles} / {uploadProgress.totalFiles} files finished
+                        {uploadProgress.skippedFiles ? ` (${uploadProgress.skippedFiles} skipped)` : ''}
+                      </span>
                       <span>{formatFileSize(uploadProgress.loadedBytes)} / {formatFileSize(uploadProgress.totalBytes)}</span>
                     </div>
                   </div>

@@ -236,11 +236,13 @@ export interface UploadProgressState {
   currentFileLabel: string;
   completedFiles: number;
   totalFiles: number;
+  skippedFiles?: number;
   phase: 'preparing' | 'uploading' | 'processing';
 }
 
 export interface UploadQueueResult {
   uploadedCount: number;
+  skippedCount: number;
   failedCount: number;
   errors: string[];
 }
@@ -250,14 +252,85 @@ export async function uploadMediaQueue(params: {
   token: string;
   files: File[];
   folder: string;
+  skipDuplicates?: boolean;
   onProgress: (state: UploadProgressState) => void;
   onBatchComplete?: (completedFiles: number, totalFiles: number) => void;
   signal?: AbortSignal;
 }): Promise<UploadQueueResult> {
-  const { eventId, token, files, folder, onProgress, onBatchComplete, signal } = params;
+  const { eventId, token, files: selectedFiles, folder, skipDuplicates = true, onProgress, onBatchComplete, signal } = params;
   const isRemoteHost = isRemoteVercelHost();
+  const targetFolder = (folder || 'All').trim() || 'All';
+  const normFolder = targetFolder.toLowerCase();
+
+  let files = selectedFiles;
+  let skippedCount = 0;
+
+  if (skipDuplicates && selectedFiles.length > 0) {
+    onProgress({
+      percent: 0,
+      loadedBytes: 0,
+      totalBytes: selectedFiles.reduce((s, f) => s + (f.size || 0), 0) || 1,
+      speedMBps: 0,
+      currentFileLabel: 'Checking already uploaded files...',
+      completedFiles: 0,
+      totalFiles: selectedFiles.length,
+      skippedFiles: 0,
+      phase: 'preparing'
+    });
+    try {
+      const existingRes = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media`, {
+        cache: 'no-store',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined
+      });
+      if (existingRes.ok) {
+        const existingItems = await existingRes.json();
+        if (Array.isArray(existingItems) && existingItems.length > 0) {
+          const existingNames = new Set<string>();
+          const existingStems = new Set<string>();
+          for (const it of existingItems) {
+            const itFolder = String(it.folder_name || 'All').trim().toLowerCase();
+            if (itFolder !== normFolder) continue;
+            const rawName = String(it.original_filename || '').trim().toLowerCase();
+            if (!rawName) continue;
+            existingNames.add(rawName);
+            existingStems.add(rawName.replace(/\.[^.]+$/, ''));
+          }
+          const filtered: File[] = [];
+          const seenQueued = new Set<string>();
+          for (const f of selectedFiles) {
+            const lower = f.name.trim().toLowerCase();
+            const stem = lower.replace(/\.[^.]+$/, '');
+            if (existingNames.has(lower) || existingStems.has(stem) || seenQueued.has(lower)) {
+              skippedCount++;
+            } else {
+              seenQueued.add(lower);
+              filtered.push(f);
+            }
+          }
+          files = filtered;
+        }
+      }
+    } catch { }
+  }
+
   const totalFiles = files.length;
+  if (totalFiles === 0) {
+    onProgress({
+      percent: 100,
+      loadedBytes: 1,
+      totalBytes: 1,
+      speedMBps: 0,
+      currentFileLabel: skippedCount > 0 ? `All ${skippedCount} file(s) already uploaded — skipped` : 'Nothing to upload',
+      completedFiles: 0,
+      totalFiles: 0,
+      skippedFiles: skippedCount,
+      phase: 'processing'
+    });
+    return { uploadedCount: 0, skippedCount, failedCount: 0, errors: [] };
+  }
+
   const totalRawBytes = files.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
+  const rawNameMap = new WeakMap<File, string>();
 
   // Instant batch partitioning (zero upfront compression wait):
   // On Vercel, 3 photos compressed on-the-fly (~1MB each) easily fit <3.5MB payload limit; locally, up to 6 photos/25MB per batch.
@@ -317,36 +390,39 @@ export async function uploadMediaQueue(params: {
       currentFileLabel: lastLabel,
       completedFiles,
       totalFiles,
+      skippedFiles: skippedCount,
       phase: lastPhase
     });
   };
 
   const sendSubBatch = async (workerId: number, subFiles: File[], rawBytesWeight: number) => {
     if (signal?.aborted) throw new Error('Upload cancelled by user');
-    const label = subFiles.length === 1 ? subFiles[0].name : `${subFiles.length} photos (${subFiles[0].name}...)`;
+    const label = subFiles.length === 1 ? (rawNameMap.get(subFiles[0]) || subFiles[0].name) : `${subFiles.length} photos (${rawNameMap.get(subFiles[0]) || subFiles[0].name}...)`;
     emitProgress(label, 'uploading');
 
     const formData = new FormData();
-    formData.append('folder', folder || 'All');
+    formData.append('folder', targetFolder);
+    formData.append('skipDuplicates', skipDuplicates ? '1' : '0');
 
-    const metadataList: Array<{ width?: number; height?: number; duration?: number }> = [];
+    const metadataList: Array<{ width?: number; height?: number; duration?: number; rawName?: string }> = [];
     for (let idx = 0; idx < subFiles.length; idx++) {
       const f = subFiles[idx];
+      const rawName = rawNameMap.get(f) || f.name;
       formData.append('files', f);
-      if (isVideoFilename(f.name, f.type)) {
+      if (isVideoFilename(rawName, f.type)) {
         const meta = await extractVideoMetadataAndPoster(f);
-        metadataList.push({ width: meta.width, height: meta.height, duration: meta.duration });
+        metadataList.push({ width: meta.width, height: meta.height, duration: meta.duration, rawName });
         if (meta.posterBlob) {
           formData.append(`poster_${idx}`, meta.posterBlob, `poster_${idx}.jpg`);
         }
       } else {
-        metadataList.push({});
+        metadataList.push({ rawName });
       }
     }
     formData.append('metadata', JSON.stringify(metadataList));
 
     const wireBytes = subFiles.reduce((s, f) => s + (f.size || 0), 0) || 1;
-    const batchResult = await new Promise<{ uploadedCount: number; items: any[] }>((resolve, reject) => {
+    const batchResult = await new Promise<{ uploadedCount: number; skippedCount?: number; items: any[] }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/v1/events/${eventId}/upload`, true);
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -400,6 +476,7 @@ export async function uploadMediaQueue(params: {
     completedRawBytes += rawBytesWeight;
     completedFiles += subFiles.length;
     uploadedCount += batchResult.uploadedCount || 0;
+    skippedCount += batchResult.skippedCount || 0;
     const failedItems = (batchResult.items || []).filter((it: any) => it.status === 'failed');
     failedCount += failedItems.length;
     for (const fi of failedItems) {
@@ -451,6 +528,7 @@ export async function uploadMediaQueue(params: {
             targetMaxBytes: 1.05 * 1024 * 1024,
             quality: 0.85
           });
+          rawNameMap.set(compressed, f.name);
           prepared.push({ file: compressed, rawSize: f.size });
         } else {
           prepared.push({ file: f, rawSize: f.size });
@@ -509,8 +587,9 @@ export async function uploadMediaQueue(params: {
     currentFileLabel: 'Complete',
     completedFiles: totalFiles,
     totalFiles,
+    skippedFiles: skippedCount,
     phase: 'processing'
   });
 
-  return { uploadedCount, failedCount, errors };
+  return { uploadedCount, skippedCount, failedCount, errors };
 }
