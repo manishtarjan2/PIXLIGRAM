@@ -144,8 +144,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
   const fetchPackages = async () => {
     try {
-      const res = await fetch('/api/v1/packages');
-      if (res.ok) setPackages(await res.json());
+      const res = await fetch('/api/v1/packages', { cache: 'no-store' });
+      if (res.ok) {
+        const list = await res.json();
+        setPackages(list);
+        if (Array.isArray(list) && list.length > 0 && !list.some((p: any) => p.id === selectedPkg)) {
+          setSelectedPkg(list[0].id);
+        }
+      }
     } catch (e) { }
   };
 
@@ -165,6 +171,12 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       fetchStats();
     }
   }, [token, isPhotographer]);
+
+  useEffect(() => {
+    if (isPhotographer && (showNewModal || activeSubTab === 'packages')) {
+      fetchPackages();
+    }
+  }, [isPhotographer, showNewModal, activeSubTab]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2300,143 +2312,192 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
       {/* Create Event Modal */}
       {showNewModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4 my-8">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xl font-bold text-white">Create New Event Gallery</h3>
-              <button onClick={() => setShowNewModal(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
-            </div>
-            <form onSubmit={handleCreateEvent} className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="text-xs text-slate-400">Event Title</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Sameer & Ananya Grand Wedding"
-                    value={title}
-                    onChange={e => setTitle(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-slate-400">Event Type</label>
-                  <select
-                    value={eventType}
-                    onChange={e => setEventType(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  >
-                    <option value="Wedding">Wedding</option>
-                    <option value="Pre-Wedding">Pre-Wedding</option>
-                    <option value="Engagement">Engagement</option>
-                    <option value="Reception">Reception</option>
-                    <option value="Birthday">Birthday</option>
-                    <option value="Corporate">Corporate</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-slate-400">Date</label>
-                  <input
-                    type="date"
-                    value={eventDate}
-                    onChange={e => setEventDate(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-slate-400">Hosting Package</label>
-                  <select
-                    value={selectedPkg}
-                    onChange={e => setSelectedPkg(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  >
-                    {packages.map(p => (
-                      <option key={p.id} value={p.id}>{p.name} (₹{p.price})</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-slate-400">Venue</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., The Leela Palace, Udaipur"
-                    value={venue}
-                    onChange={e => setVenue(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-slate-400">Customer Master Password</label>
-                  <input
-                    type="text"
-                    placeholder="Default: happywedding123"
-                    value={newCustomerPassword}
-                    onChange={e => setNewCustomerPassword(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-slate-400">Customer Name</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Sameer & Ananya"
-                    value={customerName}
-                    onChange={e => setCustomerName(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-slate-400">Customer Email</label>
-                  <input
-                    type="email"
-                    placeholder="client@example.com"
-                    value={customerEmail}
-                    onChange={e => setCustomerEmail(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  />
-                </div>
-              </div>
-
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="max-w-2xl w-full bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-4 my-4 max-h-[92vh] overflow-y-auto dark-scroll">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
-                <label className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-fuchsia-400" />
-                  Customer Pixligram @Username (Optional — Sends Link Request)
-                </label>
-                <div className="flex items-center gap-2 mt-1">
-                  <input
-                    type="text"
-                    placeholder="@username (auto-shows in customer Pixligram after accept)"
-                    value={customerUsername}
-                    onChange={e => { setCustomerUsername(e.target.value); setCustVerifyResult({ status: 'idle' }); }}
-                    className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white font-mono"
-                  />
+                <h3 className="text-lg sm:text-xl font-bold text-white">Create New Event Gallery</h3>
+                <p className="text-[11px] text-slate-400">Arranged setup with live hosting packages assigned by Admin.</p>
+              </div>
+              <button onClick={() => setShowNewModal(false)} className="w-8 h-8 rounded-full bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center text-sm">✕</button>
+            </div>
+
+            <form onSubmit={handleCreateEvent} className="space-y-4">
+              {/* 1. Event Information */}
+              <div className="p-3.5 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-3">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-cyan-400">1. Event Details</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="text-xs text-slate-300 font-medium">Event Title</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Sameer & Ananya Grand Wedding"
+                      value={title}
+                      onChange={e => setTitle(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Event Type</label>
+                    <select
+                      value={eventType}
+                      onChange={e => setEventType(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                    >
+                      <option value="Wedding">Wedding</option>
+                      <option value="Pre-Wedding">Pre-Wedding</option>
+                      <option value="Engagement">Engagement</option>
+                      <option value="Reception">Reception</option>
+                      <option value="Birthday">Birthday</option>
+                      <option value="Corporate">Corporate</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Event Date</label>
+                    <input
+                      type="date"
+                      value={eventDate}
+                      onChange={e => setEventDate(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                      required
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="text-xs text-slate-300 font-medium">Venue / Location</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., The Leela Palace, Udaipur"
+                      value={venue}
+                      onChange={e => setVenue(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Live Hosting Packages Assigned by Admin */}
+              <div className="p-3.5 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400">
+                    2. Select Hosting Package ({packages.length} Live Admin Tier{packages.length === 1 ? '' : 's'})
+                  </span>
                   <button
                     type="button"
-                    onClick={() => verifyCustomerHandleInput(customerUsername)}
-                    className="px-3 py-2 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-bold shrink-0"
+                    onClick={fetchPackages}
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300 font-semibold flex items-center gap-1"
                   >
-                    Verify
+                    <RefreshCw className="w-3 h-3" /> Sync Live
                   </button>
                 </div>
-                {custVerifyResult.status !== 'idle' && (
-                  <p className={`mt-1 text-[11px] font-semibold ${custVerifyResult.status === 'ok' ? 'text-emerald-400' : custVerifyResult.status === 'err' ? 'text-rose-400' : 'text-slate-400'
-                    }`}>
-                    {custVerifyResult.message}
-                  </p>
+
+                {packages.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400 text-center">
+                    Loading live hosting packages from Admin...
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {packages.map(p => {
+                      const isSelected = selectedPkg === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => setSelectedPkg(p.id)}
+                          className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5 ${
+                            isSelected
+                              ? 'bg-cyan-950/50 border-cyan-400 ring-1 ring-cyan-400/50 shadow-md shadow-cyan-500/10'
+                              : 'bg-slate-900 border-slate-800 hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <span className="text-xs font-bold text-white leading-snug line-clamp-2">{p.name}</span>
+                            {isSelected && <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />}
+                          </div>
+                          <div className="text-sm font-black text-emerald-400">₹{p.price}</div>
+                          <div className="text-[10px] text-slate-400 font-mono border-t border-slate-800/80 pt-1.5 flex items-center justify-between">
+                            <span className="text-cyan-300 font-bold">{p.storage_quota_gb} GB</span>
+                            <span>{p.file_limit} files • {p.retention_days}d</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
 
-              <div className="flex justify-end gap-3 pt-3">
+              {/* 3. Customer Credentials & Pixligram Link */}
+              <div className="p-3.5 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-3">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-fuchsia-400">
+                  3. Customer Access & Pixligram Link
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Customer Name</label>
+                    <input
+                      type="text"
+                      placeholder="Sameer & Ananya"
+                      value={customerName}
+                      onChange={e => setCustomerName(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Customer Email</label>
+                    <input
+                      type="email"
+                      placeholder="client@example.com"
+                      value={customerEmail}
+                      onChange={e => setCustomerEmail(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-300 font-medium">Master Password</label>
+                    <input
+                      type="text"
+                      placeholder="happywedding123"
+                      value={newCustomerPassword}
+                      onChange={e => setNewCustomerPassword(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white font-mono focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-fuchsia-400" />
+                    Customer Pixligram @Username (Optional — Sends Link Request)
+                  </label>
+                  <div className="flex items-center gap-2 mt-1">
+                    <input
+                      type="text"
+                      placeholder="@username (auto-shows in customer Pixligram after accept)"
+                      value={customerUsername}
+                      onChange={e => { setCustomerUsername(e.target.value); setCustVerifyResult({ status: 'idle' }); }}
+                      className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-fuchsia-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => verifyCustomerHandleInput(customerUsername)}
+                      className="px-3.5 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-bold shrink-0"
+                    >
+                      Verify
+                    </button>
+                  </div>
+                  {custVerifyResult.status !== 'idle' && (
+                    <p className={`mt-1 text-[11px] font-semibold ${custVerifyResult.status === 'ok' ? 'text-emerald-400' : custVerifyResult.status === 'err' ? 'text-rose-400' : 'text-slate-400'
+                      }`}>
+                      {custVerifyResult.message}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-1">
                 <button
                   type="button"
                   onClick={() => setShowNewModal(false)}

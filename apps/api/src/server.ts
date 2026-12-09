@@ -657,8 +657,13 @@ app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => 
 // 2. PACKAGES & HOSTING PRICING (SRS 4.2, 5.2)
 // ==========================================
 
-app.get('/api/v1/packages', (req: Request, res: Response) => {
-  const packages = db.prepare('SELECT * FROM packages WHERE active = 1').all();
+app.get('/api/v1/packages', async (_req: Request, res: Response) => {
+  await ensureAppReady();
+  try {
+    await syncLatestFromMongoIfNewer(false);
+  } catch { }
+  res.setHeader('Cache-Control', 'no-store');
+  const packages = db.prepare('SELECT * FROM packages WHERE active = 1 ORDER BY price ASC').all();
   res.json(packages);
 });
 
