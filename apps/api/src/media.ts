@@ -11,7 +11,8 @@ import {
   loadMediaBlobFromMongo,
   loadMediaChunkFromMongo,
   saveMediaBlobToMongo,
-  saveMediaBlobsBulk
+  saveMediaBlobsBulk,
+  saveMediaChunkToMongo
 } from './mongooseDb';
 
 // Resolve bundled ffmpeg binary safely (optional fallback if missing)
@@ -469,7 +470,113 @@ export class MediaService {
   }
 
   /**
-   * Enqueue a background H.264/AAC compressed web-streaming MP4 preview (<= 1280px wide, faststart).
+   * Persist a generated video file to MongoDB (media_blobs if <=4.5MB, else chunked media_chunks)
+   */
+  private static async syncVideoVariantToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string): Promise<void> {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected() || !fs.existsSync(filePath)) return;
+      const stat = await fs.promises.stat(filePath);
+      if (stat.size <= 4.5 * 1024 * 1024) {
+        await syncFileToMongo(scope, bucket, key, filePath, 'video/mp4');
+      } else {
+        const buf = await fs.promises.readFile(filePath);
+        const chunkSize = 2 * 1024 * 1024;
+        const totalChunks = Math.ceil(buf.length / chunkSize);
+        for (let ci = 0; ci < totalChunks; ci++) {
+          await saveMediaChunkToMongo({
+            scope,
+            key,
+            chunkIndex: ci,
+            totalChunks,
+            chunkSize,
+            totalSize: buf.length,
+            contentType: 'video/mp4',
+            buffer: buf.subarray(ci * chunkSize, Math.min(buf.length, (ci + 1) * chunkSize))
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('syncVideoVariantToMongo warning:', err);
+    }
+  }
+
+  /**
+   * Generate adaptive multi-resolution H.264 / H.265 MP4 variants (1080p max, 720p, 480p)
+   * while keeping the original uploaded video untouched in originals.
+   */
+  static enqueueAdaptiveVideoVariants(
+    origPath: string,
+    baseKey: string,
+    origWidth: number,
+    origHeight: number,
+    onVariantReady?: (label: '1080p' | '720p' | '480p', key: string, allVariants: Record<string, string>) => void,
+    scope: MediaScope = 'social',
+    codec: 'h264' | 'h265' = 'h264'
+  ) {
+    if (!FFMPEG_BIN) return;
+    const dirs = MEDIA_SCOPE_DIRS[scope];
+    const shortEdge = Math.min(origWidth || 1080, origHeight || 1920);
+    const tiers: Array<{ label: '1080p' | '720p' | '480p'; targetShort: number; crf264: string; crf265: string; audioBitrate: string }> = [
+      ...(shortEdge >= 900 ? [{ label: '1080p' as const, targetShort: 1080, crf264: '21', crf265: '25', audioBitrate: '160k' }] : []),
+      ...(shortEdge >= 600 ? [{ label: '720p' as const, targetShort: 720, crf264: '22', crf265: '26', audioBitrate: '128k' }] : []),
+      { label: '480p' as const, targetShort: 480, crf264: '24', crf265: '28', audioBitrate: '96k' }
+    ];
+    const variantsMap: Record<string, string> = {};
+
+    for (const tier of tiers) {
+      const variantKey = `${baseKey}_${tier.label}.mp4`;
+      const finalPath = path.join(dirs.previews, variantKey);
+      const tmpPath = path.join(dirs.tmp, `${variantKey}.tmp.mp4`);
+      const vf = `scale=w='if(lt(iw,ih),min(${tier.targetShort},iw),-2)':h='if(lt(iw,ih),-2,min(${tier.targetShort},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`;
+      const codecArgs = codec === 'h265'
+        ? ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', tier.crf265, '-tag:v', 'hvc1']
+        : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', tier.crf264, '-pix_fmt', 'yuv420p'];
+
+      videoTranscodeQueue = videoTranscodeQueue
+        .then(() => new Promise<void>((resolve) => {
+          if (!fs.existsSync(origPath)) return resolve();
+          execFile(
+            FFMPEG_BIN!,
+            [
+              '-y',
+              '-i', origPath,
+              '-vf', vf,
+              ...codecArgs,
+              '-c:a', 'aac',
+              '-b:a', tier.audioBitrate,
+              '-movflags', '+faststart',
+              tmpPath
+            ],
+            { timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 },
+            async (err) => {
+              try {
+                if (!err && fs.existsSync(tmpPath)) {
+                  const stat = await fs.promises.stat(tmpPath);
+                  if (stat.size > 0) {
+                    await this.moveFileSafe(tmpPath, finalPath);
+                    await this.syncVideoVariantToMongo(scope, 'previews', variantKey, finalPath);
+                    variantsMap[tier.label] = variantKey;
+                    onVariantReady?.(tier.label, variantKey, { ...variantsMap });
+                    return;
+                  }
+                }
+                await fs.promises.unlink(tmpPath).catch(() => {});
+              } catch (e) {
+                console.warn(`Adaptive ${tier.label} generation warning:`, e);
+                await fs.promises.unlink(tmpPath).catch(() => {});
+              } finally {
+                resolve();
+              }
+            }
+          );
+        }))
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Enqueue a background H.264/AAC compressed web-streaming MP4 preview (<= 1080p max, faststart).
    * The original master video in MEDIA_SCOPE_DIRS[scope].originals stays 100% untouched for lossless original downloads.
    */
   static enqueueVideoPreviewCompression(
@@ -490,7 +597,7 @@ export class MediaService {
           [
             '-y',
             '-i', origPath,
-            '-vf', "scale='min(1920,iw)':-2",
+            '-vf', "scale=w='if(lt(iw,ih),min(1080,iw),-2)':h='if(lt(iw,ih),-2,min(1080,ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2",
             '-c:v', 'libx264',
             '-preset', 'veryfast',
             '-crf', '21',
@@ -535,7 +642,11 @@ export class MediaService {
     meta?: { width?: number; height?: number; duration?: number },
     onCompressedReady?: (streamPreviewKey: string) => void,
     scope: MediaScope = 'events',
-    options: { deferMongoSync?: boolean } = {}
+    options: {
+      deferMongoSync?: boolean;
+      onVariantsReady?: (label: '1080p' | '720p' | '480p', key: string, allVariants: Record<string, string>) => void;
+      adaptiveCodec?: 'h264' | 'h265';
+    } = {}
   ) {
     const dirs = MEDIA_SCOPE_DIRS[scope];
     const ext = path.extname(originalName).toLowerCase() || '.mp4';
@@ -575,8 +686,17 @@ export class MediaService {
 
     await this.writeVideoPosterPair(destThumb, destPreview, originalName, width, height, duration, posterBuf);
 
-    // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
-    this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+    // 3. Compress web-streaming MP4 preview copy + adaptive resolution variants in background while original stays untouched
+    if (options.onVariantsReady) {
+      this.enqueueAdaptiveVideoVariants(destOrig, baseKey, width, height, (label, key, allVariants) => {
+        if (label === '720p' || !allVariants['720p']) {
+          onCompressedReady?.(key);
+        }
+        options.onVariantsReady?.(label, key, allVariants);
+      }, scope, options.adaptiveCodec || 'h264');
+    } else {
+      this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+    }
 
     const pendingBlobs: PendingMongoBlob[] = [];
     if (options.deferMongoSync) {

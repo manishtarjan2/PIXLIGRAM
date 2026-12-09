@@ -14,6 +14,7 @@ import {
   extractVideoMetadataAndPoster,
   formatDuration,
   formatFileSize,
+  getVybeVideoBudget,
   isRemoteVercelHost,
   isVideoFilename,
   stageSocialPhoto,
@@ -2700,19 +2701,34 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const rawUploadList = composerMode === 'moment' || composerMode === 'vybe' ? [composerFiles[0]] : composerFiles;
       const isRemoteHost = isRemoteVercelHost();
       const perPhotoLimit = isRemoteHost ? 3.0 * 1024 * 1024 : 15 * 1024 * 1024;
-      const videoCompressThreshold = composerMode === 'moment' ? 8 * 1024 * 1024 : 14 * 1024 * 1024;
-      const videoTargetBytes = composerMode === 'moment' ? 7 * 1024 * 1024 : 12 * 1024 * 1024;
+      const preExtractedByFile = new Map<File, Awaited<ReturnType<typeof extractVideoMetadataAndPoster>>>();
 
       const uploadList: File[] = [];
       for (const f of rawUploadList) {
-        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > videoCompressThreshold) {
-          setUploadStatusText(`Optimizing video ${f.name}...`);
-          const comp = await compressVideoForUpload(f, {
-            targetMaxBytes: videoTargetBytes,
-            onProgress: (pct) => setUploadStatusText(`Optimizing video (${pct}%): ${f.name}...`)
-          });
-          uploadList.push(comp.file);
-        } else if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoLimit) {
+        if (isVideoFilename(f.name, f.type)) {
+          setUploadStatusText(`Checking ${f.name} resolution & size...`);
+          const vMeta = await extractVideoMetadataAndPoster(f);
+          const shortEdge = Math.min(vMeta.width || 1080, vMeta.height || 1920);
+          const budget = getVybeVideoBudget(vMeta.duration, vMeta.width, vMeta.height);
+          const effectiveMaxBytes = composerMode === 'moment'
+            ? Math.min(budget.maxBytes, 24 * 1024 * 1024)
+            : budget.maxBytes;
+          const isExtra = shortEdge > 1080 || f.size > effectiveMaxBytes;
+          if (isExtra) {
+            setUploadStatusText(`Compressing ${f.name} to 1080p max (${Math.round(effectiveMaxBytes / (1024 * 1024))} MB limit)...`);
+            const comp = await compressVideoForUpload(f, {
+              targetMaxBytes: effectiveMaxBytes,
+              maxShortEdge: 1080,
+              preExtractedMeta: vMeta,
+              onProgress: (pct) => setUploadStatusText(`Compressing video (${pct}%): ${f.name}...`)
+            });
+            preExtractedByFile.set(comp.file, comp.meta);
+            uploadList.push(comp.file);
+          } else {
+            preExtractedByFile.set(f, vMeta);
+            uploadList.push(f);
+          }
+        } else if (isRemoteHost && f.size > perPhotoLimit) {
           setUploadStatusText(`Optimizing ${f.name} (high-res)...`);
           uploadList.push(await compressImageForUpload(f, { maxEdge: 3840, targetMaxBytes: 2.9 * 1024 * 1024, quality: 0.94, minQuality: 0.84 }));
         } else {
@@ -2806,8 +2822,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         const isVidItem = isVideoFilename(currentFile.name, currentFile.type);
         if (isVidItem) {
           hasAnyVideo = true;
-          setUploadStatusText(`Extracting video poster & duration (${idx + 1}/${uploadList.length})...`);
-          const extracted = await extractVideoMetadataAndPoster(currentFile);
+          const cachedMeta = preExtractedByFile.get(currentFile);
+          if (!cachedMeta) {
+            setUploadStatusText(`Extracting video poster & duration (${idx + 1}/${uploadList.length})...`);
+          }
+          const extracted = cachedMeta || (await extractVideoMetadataAndPoster(currentFile));
           videoMetaList[idx] = {
             width: extracted.width,
             height: extracted.height,

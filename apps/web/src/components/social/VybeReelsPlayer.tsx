@@ -66,6 +66,55 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   const [errorMap, setErrorMap] = useState<Record<string, boolean>>({});
   const [expandedCaptionMap, setExpandedCaptionMap] = useState<Record<string, boolean>>({});
   const [doubleTapHeartId, setDoubleTapHeartId] = useState<string | null>(null);
+  const [selectedQuality, setSelectedQuality] = useState<'Auto' | '1080p' | '720p' | '480p'>('Auto');
+  const [adaptiveTierMap, setAdaptiveTierMap] = useState<Record<string, '1080p' | '720p' | '480p'>>({});
+  const stallCountRef = useRef<Record<string, number>>({});
+  const resumeTimeRef = useRef<Record<string, number>>({});
+
+  const pickNetworkTier = (post: any): '1080p' | '720p' | '480p' => {
+    const conn = (navigator as any)?.connection;
+    const avail: string[] = Array.isArray(post?.availableQualities) ? post.availableQualities : [];
+    const has = (q: string) => avail.includes(q);
+    if (conn?.saveData || conn?.effectiveType === '2g' || conn?.effectiveType === 'slow-2g') {
+      return has('480p') ? '480p' : has('720p') ? '720p' : '1080p';
+    }
+    if (conn?.effectiveType === '3g' || (typeof conn?.downlink === 'number' && conn.downlink < 3.5)) {
+      return has('720p') ? '720p' : has('480p') ? '480p' : '1080p';
+    }
+    return has('1080p') ? '1080p' : has('720p') ? '720p' : '480p';
+  };
+
+  const resolveStreamForPost = (post: any): { src: string; activeLabel: string } => {
+    const urls: Record<string, string> = post?.streamUrlsByQuality || {};
+    if (selectedQuality !== 'Auto') {
+      return {
+        src: urls[selectedQuality] || post.streamUrl,
+        activeLabel: selectedQuality
+      };
+    }
+    const tier = adaptiveTierMap[post.id] || pickNetworkTier(post);
+    return {
+      src: urls[tier] || urls.auto || post.streamUrl,
+      activeLabel: tier
+    };
+  };
+
+  const cycleQualityForPost = (post: any) => {
+    const avail: string[] = Array.isArray(post?.availableQualities) && post.availableQualities.length > 0
+      ? post.availableQualities
+      : ['Auto', '1080p', '720p', '480p'];
+    const order = avail.filter((q): q is 'Auto' | '1080p' | '720p' | '480p' =>
+      q === 'Auto' || q === '1080p' || q === '720p' || q === '480p'
+    );
+    const list = order.length > 0 ? order : (['Auto', '1080p', '720p', '480p'] as const);
+    const curIdx = list.indexOf(selectedQuality);
+    const next = list[(curIdx + 1) % list.length];
+    const vid = videoRefs.current[post.id];
+    if (vid && vid.currentTime > 0.2) {
+      resumeTimeRef.current[post.id] = vid.currentTime;
+    }
+    setSelectedQuality(next);
+  };
 
   const safeActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, reels.length - 1)));
 
@@ -238,6 +287,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
           const vybeMoment = getMomentStatusForProfile(post.profileKey);
           const vybeRing = vybeMoment.hasMoment ? 'p-[2px] pixligram-ring' : 'p-[1.5px] bg-slate-700';
           const isCaptionExpanded = Boolean(expandedCaptionMap[post.id]);
+          const streamInfo = resolveStreamForPost(post);
 
           return (
             <div
@@ -251,7 +301,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                 {shouldAttachMedia ? (
                   <video
                     ref={el => { videoRefs.current[post.id] = el; }}
-                    src={post.streamUrl}
+                    src={streamInfo.src}
                     poster={post.previewUrl || post.thumbnailUrl || undefined}
                     loop
                     playsInline
@@ -264,7 +314,35 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                         setBufferingMap(prev => ({ ...prev, [post.id]: true }));
                       }
                     }}
-                    onWaiting={() => setBufferingMap(prev => ({ ...prev, [post.id]: true }))}
+                    onLoadedMetadata={e => {
+                      const resumeAt = resumeTimeRef.current[post.id];
+                      if (resumeAt && resumeAt > 0.2) {
+                        try {
+                          e.currentTarget.currentTime = resumeAt;
+                        } catch { }
+                        delete resumeTimeRef.current[post.id];
+                        if (!pausedMap[post.id]) {
+                          e.currentTarget.play().catch(() => { });
+                        }
+                      }
+                    }}
+                    onWaiting={() => {
+                      setBufferingMap(prev => ({ ...prev, [post.id]: true }));
+                      if (selectedQuality === 'Auto' && idx === safeActiveIndex) {
+                        const stalls = (stallCountRef.current[post.id] || 0) + 1;
+                        stallCountRef.current[post.id] = stalls;
+                        if (stalls >= 3) {
+                          stallCountRef.current[post.id] = 0;
+                          const curTier = adaptiveTierMap[post.id] || pickNetworkTier(post);
+                          const nextTier = curTier === '1080p' ? '720p' : curTier === '720p' ? '480p' : null;
+                          if (nextTier && post?.streamUrlsByQuality?.[nextTier]) {
+                            const vid = videoRefs.current[post.id];
+                            if (vid && vid.currentTime > 0.2) resumeTimeRef.current[post.id] = vid.currentTime;
+                            setAdaptiveTierMap(prev => ({ ...prev, [post.id]: nextTier }));
+                          }
+                        }
+                      }
+                    }}
                     onCanPlay={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
                     onPlaying={() => {
                       setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
@@ -319,6 +397,14 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 pointer-events-auto">
+                    <button
+                      type="button"
+                      onClick={e => { e.stopPropagation(); cycleQualityForPost(post); }}
+                      className="px-2.5 py-1.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-[10px] font-bold text-cyan-200 hover:bg-black/80 transition-colors"
+                      title="Adaptive Streaming Quality (tap to switch Auto / 1080p / 720p / 480p)"
+                    >
+                      {selectedQuality === 'Auto' ? `Auto • ${streamInfo.activeLabel}` : selectedQuality}
+                    </button>
                     <button
                       type="button"
                       onClick={e => { e.stopPropagation(); onToggleMuted(); }}

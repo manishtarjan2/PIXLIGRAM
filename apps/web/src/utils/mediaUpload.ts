@@ -246,6 +246,9 @@ export interface UploadProgressState {
 function pickSupportedRecorderMime(): { mimeType: string; ext: string } | null {
   if (typeof MediaRecorder === 'undefined') return null;
   const candidates = [
+    { mimeType: 'video/mp4;codecs=hvc1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
+    { mimeType: 'video/mp4;codecs=hev1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
+    { mimeType: 'video/mp4;codecs=avc1.640028,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/mp4', ext: '.mp4' },
     { mimeType: 'video/webm;codecs=vp9,opus', ext: '.webm' },
@@ -260,17 +263,52 @@ function pickSupportedRecorderMime(): { mimeType: string; ext: string } | null {
   return null;
 }
 
+export interface VybeBudget {
+  tier: '720p' | '1080p';
+  minBytes: number;
+  maxBytes: number;
+  maxShortEdge: number;
+}
+
+/**
+ * Duration-scaled Vybe (Reel) size budget:
+ * - 720p:  5–10 MB per 15s (30s: 10–20, 60s: 20–40, 90s: 30–60, 3m: 60–120 MB)
+ * - 1080p: 10–20 MB per 15s (30s: 20–40, 60s: 40–80, 90s: 60–120, 3m: 120–240 MB)
+ * Videos above 1080p or exceeding maxBytes are compressed; otherwise kept untouched.
+ */
+export function getVybeVideoBudget(durationSec: number, width: number, height: number): VybeBudget {
+  const shortEdge = Math.min(width || 1080, height || 1920);
+  const is1080Tier = shortEdge > 800;
+  const effectiveSec = Math.max(15, Math.min(300, durationSec || 15));
+  const multiplier = effectiveSec / 15;
+  const minMB = (is1080Tier ? 10 : 5) * multiplier;
+  const maxMB = (is1080Tier ? 20 : 10) * multiplier;
+  return {
+    tier: is1080Tier ? '1080p' : '720p',
+    minBytes: Math.round(minMB * 1024 * 1024),
+    maxBytes: Math.round(maxMB * 1024 * 1024),
+    maxShortEdge: 1080
+  };
+}
+
 export async function compressVideoForUpload(
   file: File,
   options: {
     targetMaxBytes?: number;
+    maxShortEdge?: number;
+    forceReencode?: boolean;
+    preExtractedMeta?: VideoMetaResult;
     onProgress?: (pct: number) => void;
     signal?: AbortSignal;
   } = {}
 ): Promise<{ file: File; meta: VideoMetaResult; compressed: boolean }> {
-  const targetMaxBytes = options.targetMaxBytes ?? 12 * 1024 * 1024;
-  const fallbackMeta = await extractVideoMetadataAndPoster(file);
-  if (file.size <= targetMaxBytes) {
+  const targetMaxBytes = options.targetMaxBytes ?? 20 * 1024 * 1024;
+  const fallbackMeta = options.preExtractedMeta || (await extractVideoMetadataAndPoster(file));
+  const srcShort = Math.min(fallbackMeta.width || 1080, fallbackMeta.height || 1920);
+  const maxShortEdge = Math.min(1080, options.maxShortEdge ?? 1080);
+  const needsDownscale = srcShort > maxShortEdge;
+
+  if (!options.forceReencode && !needsDownscale && file.size <= targetMaxBytes) {
     return { file, meta: fallbackMeta, compressed: false };
   }
 
@@ -349,11 +387,12 @@ export async function compressVideoForUpload(
           return finishFallback();
         }
 
-        // Target high-clarity HD bitrate (1.2 - 4.5 Mbps) and smooth 30fps without over-compressing
+        // Target bitrate sized to duration table (1.4 - 8.0 Mbps) and cap upload at 1080p maximum
         const rawTargetBps = Math.floor(((targetMaxBytes * 8) / Math.max(duration, 1)) - 140_000);
-        const videoBps = Math.max(1_200_000, Math.min(4_500_000, rawTargetBps));
-        const maxEdge = videoBps < 1_600_000 ? 1080 : videoBps < 2_600_000 ? 1280 : 1920;
-        const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+        const videoBps = Math.max(1_400_000, Math.min(8_000_000, rawTargetBps));
+        const allowedShort = Math.min(1080, options.maxShortEdge ?? (videoBps < 2_200_000 ? 720 : 1080));
+        const curShort = Math.min(srcW, srcH);
+        const scale = curShort > allowedShort ? allowedShort / curShort : 1;
         const dstW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
         const dstH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
 

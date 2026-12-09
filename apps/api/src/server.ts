@@ -3459,6 +3459,36 @@ function parseSocialMediaPayload(post: any): {
   }
 }
 
+function buildAdaptiveVideoQualities(postId: string, item: any, post: any, idx: number) {
+  const baseUrl = `/api/v1/social/posts/${postId}/stream${idx > 0 ? `?index=${idx}` : ''}`;
+  const joinChar = idx > 0 ? '&' : '?';
+  const variantsRaw: Record<string, string> =
+    item?.stream_variants && typeof item.stream_variants === 'object' ? item.stream_variants : {};
+  const variantOrder = ['1080p', '720p', '480p'].filter(q => Boolean(variantsRaw[q]));
+  const shortEdge = Math.min(Number(item?.width || post?.width || 1080), Number(item?.height || post?.height || 1920));
+  const sourceLabel = shortEdge >= 900 ? '1080p' : shortEdge >= 600 ? '720p' : '480p';
+  const availableQualities = variantOrder.length > 0
+    ? ['Auto', ...variantOrder]
+    : ['Auto', sourceLabel];
+
+  const streamUrlsByQuality: Record<string, string> = {
+    auto: baseUrl,
+    orig: `${baseUrl}${joinChar}quality=orig`
+  };
+  for (const q of variantOrder) {
+    streamUrlsByQuality[q] = `${baseUrl}${joinChar}quality=${q}`;
+  }
+  if (!streamUrlsByQuality[sourceLabel]) {
+    streamUrlsByQuality[sourceLabel] = baseUrl;
+  }
+
+  return {
+    availableQualities,
+    streamUrlsByQuality,
+    hasAdaptiveVariants: variantOrder.length > 0
+  };
+}
+
 function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string) {
   const likedRow = voterKey
     ? db.prepare('SELECT 1 as ok FROM social_likes WHERE post_id = ? AND voter_key = ?').get(post.id, voterKey)
@@ -3590,6 +3620,7 @@ function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string
   const { collageLayout, rawItems } = parseSocialMediaPayload(post);
   const mediaItems = rawItems.map((it: any, idx: number) => {
     const itemType = it.type || post.media_type || 'photo';
+    const adaptive = itemType === 'video' ? buildAdaptiveVideoQualities(post.id, it, post, idx) : null;
     return {
       id: it.id || `${post.id}_${idx}`,
       index: idx,
@@ -3606,9 +3637,13 @@ function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string
       thumbnailUrl: it.thumbnail_key ? `/api/v1/storage/thumbnails/${it.thumbnail_key}` : null,
       previewUrl: it.preview_key ? `/api/v1/storage/previews/${it.preview_key}` : null,
       streamUrl: `/api/v1/social/posts/${post.id}/stream${idx > 0 ? `?index=${idx}` : ''}`,
-      downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`
+      downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`,
+      ...(adaptive ? adaptive : {})
     };
   });
+  const coverAdaptive = (post.media_type === 'video' || mediaItems[0]?.type === 'video')
+    ? buildAdaptiveVideoQualities(post.id, rawItems[0], post, 0)
+    : null;
 
   let parsedAudioMeta: { sourcePostId?: string; musicTrackId?: string; title?: string; authorName?: string; authorProfileKey?: string } | null = null;
   if (post.audio_meta) {
@@ -3679,6 +3714,7 @@ function formatSocialPost(post: any, voterKey?: string, viewerFollowKey?: string
     previewUrl: post.preview_key ? `/api/v1/storage/previews/${post.preview_key}` : null,
     streamUrl: `/api/v1/social/posts/${post.id}/stream`,
     downloadUrl: `/api/v1/social/posts/${post.id}/download`,
+    ...(coverAdaptive ? coverAdaptive : {}),
     created_at: post.created_at
   };
 }
@@ -3956,6 +3992,7 @@ function formatSocialPostsBatch(posts: any[], voterKey?: string, viewerFollowKey
     const { collageLayout, rawItems } = parseSocialMediaPayload(post);
     const mediaItems = rawItems.map((it: any, idx: number) => {
       const itemType = it.type || post.media_type || 'photo';
+      const adaptive = itemType === 'video' ? buildAdaptiveVideoQualities(post.id, it, post, idx) : null;
       return {
         id: it.id || `${post.id}_${idx}`,
         index: idx,
@@ -3972,9 +4009,13 @@ function formatSocialPostsBatch(posts: any[], voterKey?: string, viewerFollowKey
         thumbnailUrl: it.thumbnail_key ? `/api/v1/storage/thumbnails/${it.thumbnail_key}` : null,
         previewUrl: it.preview_key ? `/api/v1/storage/previews/${it.preview_key}` : null,
         streamUrl: `/api/v1/social/posts/${post.id}/stream${idx > 0 ? `?index=${idx}` : ''}`,
-        downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`
+        downloadUrl: `/api/v1/social/posts/${post.id}/download${idx > 0 ? `?index=${idx}` : ''}`,
+        ...(adaptive ? adaptive : {})
       };
     });
+    const coverAdaptive = (post.media_type === 'video' || mediaItems[0]?.type === 'video')
+      ? buildAdaptiveVideoQualities(post.id, rawItems[0], post, 0)
+      : null;
 
     let parsedAudioMeta: { sourcePostId?: string; musicTrackId?: string; title?: string; authorName?: string; authorProfileKey?: string } | null = null;
     if (post.audio_meta) {
@@ -4045,6 +4086,7 @@ function formatSocialPostsBatch(posts: any[], voterKey?: string, viewerFollowKey
       previewUrl: post.preview_key ? `/api/v1/storage/previews/${post.preview_key}` : null,
       streamUrl: `/api/v1/social/posts/${post.id}/stream`,
       downloadUrl: `/api/v1/social/posts/${post.id}/download`,
+      ...(coverAdaptive ? coverAdaptive : {}),
       created_at: post.created_at
     };
   });
@@ -4459,29 +4501,78 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
 
       const itemId = `${postId}_${idx}`;
       let readyStreamKey: string | null = null;
+      let readyStreamVariants: Record<string, string> | null = null;
 
       const assetDetails = isVideo
         ? await MediaService.processVideo(effectivePath, effectiveName, currentPoster?.path, currentMeta, (compressedKey) => {
           readyStreamKey = compressedKey;
           if (inserted) {
             try {
-              const row = db.prepare('SELECT media_items FROM social_posts WHERE id = ?').get(postId) as { media_items?: string } | undefined;
-              let updatedMediaItems = row?.media_items || null;
-              if (updatedMediaItems) {
-                const parsed = JSON.parse(updatedMediaItems);
-                if (Array.isArray(parsed?.items) && parsed.items[idx]) {
-                  parsed.items[idx].stream_preview_key = compressedKey;
-                  updatedMediaItems = JSON.stringify(parsed);
-                }
+              const row = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+              let parsedMedia: any = row?.media_items ? JSON.parse(row.media_items) : null;
+              if (!parsedMedia && row) {
+                parsedMedia = {
+                  layout: 'single',
+                  items: [{
+                    id: `${postId}_0`,
+                    type: row.media_type,
+                    object_key: row.object_key,
+                    thumbnail_key: row.thumbnail_key,
+                    preview_key: row.preview_key,
+                    stream_preview_key: row.stream_preview_key,
+                    mime_type: row.mime_type,
+                    size: row.size,
+                    width: row.width,
+                    height: row.height,
+                    duration: row.duration || 0
+                  }]
+                };
               }
+              if (Array.isArray(parsedMedia?.items) && parsedMedia.items[idx]) {
+                parsedMedia.items[idx].stream_preview_key = compressedKey;
+              }
+              const updatedMediaItems = parsedMedia ? JSON.stringify(parsedMedia) : null;
               if (idx === 0) {
                 db.prepare('UPDATE social_posts SET stream_preview_key = ?, media_items = ? WHERE id = ?').run(compressedKey, updatedMediaItems, postId);
               } else if (updatedMediaItems) {
                 db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(updatedMediaItems, postId);
               }
+              feedPostsCache.clear();
             } catch { }
           }
-        }, 'social')
+        }, 'social', {
+          adaptiveCodec: req.body?.videoCodec === 'h265' ? 'h265' : 'h264',
+          onVariantsReady: (_label, _key, allVariants) => {
+            readyStreamVariants = allVariants;
+            if (inserted) {
+              try {
+                const row = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+                if (!row) return;
+                let parsedMedia: any = row.media_items ? JSON.parse(row.media_items) : {
+                  layout: 'single',
+                  items: [{
+                    id: `${postId}_0`,
+                    type: row.media_type,
+                    object_key: row.object_key,
+                    thumbnail_key: row.thumbnail_key,
+                    preview_key: row.preview_key,
+                    stream_preview_key: row.stream_preview_key,
+                    mime_type: row.mime_type,
+                    size: row.size,
+                    width: row.width,
+                    height: row.height,
+                    duration: row.duration || 0
+                  }]
+                };
+                if (Array.isArray(parsedMedia?.items) && parsedMedia.items[idx]) {
+                  parsedMedia.items[idx].stream_variants = allVariants;
+                }
+                db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(JSON.stringify(parsedMedia), postId);
+                feedPostsCache.clear();
+              } catch { }
+            }
+          }
+        })
         : await MediaService.processImage(effectivePath, effectiveName, { watermark: false, scope: 'social' });
 
       if (effectivePath !== currentFile.path) {
@@ -4503,6 +4594,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
         thumbnail_key: assetDetails.thumbnailKey,
         preview_key: assetDetails.previewKey,
         stream_preview_key: readyStreamKey,
+        ...(readyStreamVariants ? { stream_variants: readyStreamVariants } : {}),
         mime_type: resolvedMime,
         size: finalSize,
         width: assetDetails.width,
@@ -4627,6 +4719,23 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
         height,
         duration
       });
+
+      const localChunkedOrig = resolveStorageFile('originals', cleanObjectKey, 'social');
+      if (localChunkedOrig && fs.existsSync(localChunkedOrig) && MediaService.hasFfmpeg()) {
+        MediaService.enqueueAdaptiveVideoVariants(localChunkedOrig, baseKey, width, height, (_label, _k, allVariants) => {
+          try {
+            const row = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId) as any;
+            if (!row) return;
+            const parsedMedia: any = row.media_items ? JSON.parse(row.media_items) : { layout: 'single', items: [{ id: `${postId}_0`, type: row.media_type, object_key: row.object_key, thumbnail_key: row.thumbnail_key, preview_key: row.preview_key, stream_preview_key: row.stream_preview_key, mime_type: row.mime_type, size: row.size, width: row.width, height: row.height, duration: row.duration || 0 }] };
+            if (Array.isArray(parsedMedia?.items)) {
+              const targetIdx = processedItems.length > 1 ? cIdx : 0;
+              if (parsedMedia.items[targetIdx]) parsedMedia.items[targetIdx].stream_variants = allVariants;
+            }
+            db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(JSON.stringify(parsedMedia), postId);
+            feedPostsCache.clear();
+          } catch { }
+        }, 'social', req.body?.videoCodec === 'h265' ? 'h265' : 'h264');
+      }
     }
 
     if (processedItems.length === 0) {
@@ -4635,8 +4744,8 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
 
     const cover = processedItems[0];
     const mediaItemsStr =
-      processedItems.length > 1
-        ? JSON.stringify({ layout: validLayout, items: processedItems })
+      processedItems.length > 1 || Boolean((cover as any)?.stream_variants)
+        ? JSON.stringify({ layout: processedItems.length > 1 ? validLayout : 'single', items: processedItems })
         : null;
 
     db.prepare(`
@@ -4712,36 +4821,73 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
   }
 });
 
-// Stream Social Post Media (HTTP 206 Range, supports ?index=N for multi-picture/collage posts)
+// Stream Social Post Media (HTTP 206 Range, supports ?index=N and adaptive ?quality=auto|1080p|720p|480p|orig)
 app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) => {
   const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
   const idx = Math.max(0, Number(req.query.index || 0) || 0);
+  const quality = String(req.query.quality || 'auto').trim().toLowerCase();
   const { rawItems } = parseSocialMediaPayload(post);
   const target = rawItems[idx] || rawItems[0] || post;
+  const effectivePostType = target.type || post.media_type;
+
+  if (effectivePostType === 'video') {
+    const variants: Record<string, string> =
+      target.stream_variants && typeof target.stream_variants === 'object' ? target.stream_variants : {};
+
+    const orderedCandidates: Array<{ bucket: 'previews' | 'originals'; key: string; mime: string }> = [];
+    const pushVariant = (q: string) => {
+      if (variants[q]) orderedCandidates.push({ bucket: 'previews', key: variants[q], mime: 'video/mp4' });
+    };
+
+    if (quality === 'orig') {
+      if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
+    } else if (quality === '1080p') {
+      pushVariant('1080p');
+      if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
+      pushVariant('720p');
+      if (target.stream_preview_key) orderedCandidates.push({ bucket: 'previews', key: target.stream_preview_key, mime: 'video/mp4' });
+      pushVariant('480p');
+    } else if (quality === '720p') {
+      pushVariant('720p');
+      if (target.stream_preview_key) orderedCandidates.push({ bucket: 'previews', key: target.stream_preview_key, mime: 'video/mp4' });
+      pushVariant('1080p');
+      pushVariant('480p');
+      if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
+    } else if (quality === '480p') {
+      pushVariant('480p');
+      pushVariant('720p');
+      if (target.stream_preview_key) orderedCandidates.push({ bucket: 'previews', key: target.stream_preview_key, mime: 'video/mp4' });
+      if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
+    } else {
+      pushVariant('720p');
+      pushVariant('1080p');
+      if (target.stream_preview_key) orderedCandidates.push({ bucket: 'previews', key: target.stream_preview_key, mime: 'video/mp4' });
+      pushVariant('480p');
+      if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
+    }
+
+    for (const cand of orderedCandidates) {
+      const localOrBlob = await ensureStorageFile(cand.bucket, cand.key, 'social');
+      if (localOrBlob && fs.existsSync(localOrBlob)) {
+        return MediaService.streamFileWithRange(req, res, localOrBlob, cand.mime);
+      }
+      const streamedChunk = await MediaService.streamMongoChunksWithRange(req, res, cand.key, cand.mime, undefined, 'social');
+      if (streamedChunk) return;
+    }
+  }
 
   await ensureStorageFile('originals', target.object_key, 'social');
   if (target.stream_preview_key) {
     await ensureStorageFile('previews', target.stream_preview_key, 'social');
   }
   let { filePath, mimeType } = resolveStreamFile({
-    type: target.type || post.media_type,
+    type: effectivePostType,
     object_key: target.object_key,
     mime_type: target.mime_type,
     stream_preview_key: target.stream_preview_key
   }, 'social');
-  const effectivePostType = target.type || post.media_type;
-  if (!fs.existsSync(filePath) && effectivePostType === 'video') {
-    if (target.stream_preview_key) {
-      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, target.stream_preview_key, 'video/mp4', undefined, 'social');
-      if (streamedPreview) return;
-    }
-    if (target.object_key) {
-      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, target.object_key, target.mime_type || post.mime_type, undefined, 'social');
-      if (streamedOrig) return;
-    }
-  }
   if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.preview_key || post.preview_key)) {
     const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
     if (fallbackPreview) {
@@ -5043,15 +5189,19 @@ function collectSocialBlobRemovals(media: {
   ];
   if (media.media_items) {
     try {
-      const items = JSON.parse(media.media_items);
-      if (Array.isArray(items)) {
-        for (const it of items) {
-          removals.push(
-            { scope: 'social', bucket: 'originals', key: it?.object_key },
-            { scope: 'social', bucket: 'thumbnails', key: it?.thumbnail_key },
-            { scope: 'social', bucket: 'previews', key: it?.preview_key },
-            { scope: 'social', bucket: 'previews', key: it?.stream_preview_key }
-          );
+      const parsed = JSON.parse(media.media_items);
+      const items = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const it of items) {
+        removals.push(
+          { scope: 'social', bucket: 'originals', key: it?.object_key },
+          { scope: 'social', bucket: 'thumbnails', key: it?.thumbnail_key },
+          { scope: 'social', bucket: 'previews', key: it?.preview_key },
+          { scope: 'social', bucket: 'previews', key: it?.stream_preview_key }
+        );
+        if (it?.stream_variants && typeof it.stream_variants === 'object') {
+          for (const vKey of Object.values(it.stream_variants)) {
+            if (vKey) removals.push({ scope: 'social', bucket: 'previews', key: String(vKey) });
+          }
         }
       }
     } catch { }
