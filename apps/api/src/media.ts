@@ -622,7 +622,7 @@ export class MediaService {
       res.setHeader('Cache-Control', 'private, no-transform');
     } else {
       res.setHeader('Content-Disposition', 'inline');
-      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Cache-Control', preferredScope === 'social' ? 'public, max-age=86400' : 'private, max-age=3600');
     }
     res.setHeader('Accept-Ranges', 'bytes');
 
@@ -655,9 +655,12 @@ export class MediaService {
     const endChunk = Math.floor(end / chunkSize);
 
     try {
+      let currentPromise: Promise<Buffer | null> | null = loadMediaChunkFromMongo(meta.key, startChunk, meta.scope);
       for (let idx = startChunk; idx <= endChunk; idx++) {
         if (res.writableEnded || res.destroyed) break;
-        const buf = await loadMediaChunkFromMongo(meta.key, idx, meta.scope);
+        const nextPromise = idx + 1 <= endChunk ? loadMediaChunkFromMongo(meta.key, idx + 1, meta.scope) : null;
+        const buf = await currentPromise;
+        currentPromise = nextPromise;
         if (!buf) break;
         const chunkGlobalStart = idx * chunkSize;
         const sliceStart = Math.max(0, start - chunkGlobalStart);

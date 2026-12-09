@@ -242,6 +242,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const loadGuestShares = async (eventId: string, tok: string) => {
     try {
       const res = await fetch(`/api/v1/events/${eventId}/guest-shares`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${tok}` }
       });
       if (res.ok) setShares(await res.json());
@@ -293,7 +294,9 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
         headers: { Authorization: `Bearer ${session.token}` }
       });
       if (!res.ok) throw new Error('Failed to revoke access');
-      showToast('Guest code revoked immediately.');
+      setCreatedShare((prev: any) => (prev?.id === shareId ? null : prev));
+      setShares(prev => prev.map(s => (s.id === shareId ? { ...s, revoked_at: new Date().toISOString() } : s)));
+      showToast('Guest code & QR revoked immediately.');
       loadGuestShares(session.event.id, session.token);
       loadActivity(session.event.id, session.token);
     } catch (err: any) {
@@ -308,6 +311,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
         headers: { Authorization: `Bearer ${session.token}` }
       });
       if (!res.ok) throw new Error('Failed to re-activate guest link');
+      setShares(prev => prev.map(s => (s.id === shareId ? { ...s, revoked_at: null } : s)));
       showToast('Guest link is Active again!');
       loadGuestShares(session.event.id, session.token);
       loadActivity(session.event.id, session.token);
@@ -317,14 +321,17 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   };
 
   const handleDeleteShare = async (shareId: string) => {
-    if (!window.confirm('Delete this guest invite link permanently?')) return;
+    if (!window.confirm('Delete this guest invite link & QR permanently?')) return;
     try {
       const res = await fetch(`/api/v1/guest-shares/${shareId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${session.token}` }
       });
-      if (!res.ok) throw new Error('Failed to delete guest link');
-      showToast('Guest invite deleted permanently.');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to delete guest link');
+      setCreatedShare((prev: any) => (prev?.id === shareId ? null : prev));
+      setShares(prev => prev.filter(s => s.id !== shareId));
+      showToast('Guest invite & QR deleted permanently.');
       loadGuestShares(session.event.id, session.token);
       loadActivity(session.event.id, session.token);
     } catch (err: any) {

@@ -562,6 +562,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (Array.isArray(data?.moments)) {
         setMomentGroups(data.moments);
         writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, data.moments.slice(0, 30));
+        const firstMoment = data.moments[0]?.items?.[0];
+        if (firstMoment?.streamUrl && firstMoment.type === 'video') {
+          fetch(firstMoment.streamUrl, { headers: { Range: 'bytes=0-327679' } }).catch(() => { });
+        } else if (firstMoment?.previewUrl || firstMoment?.thumbnailUrl) {
+          const img = new Image();
+          img.src = firstMoment.previewUrl || firstMoment.thumbnailUrl;
+        }
       }
       lastFeedSyncRef.current = { key: `${voterKey}|${myProfileKey}`, tab: tabParam, at: Date.now() };
     } catch {
@@ -2675,11 +2682,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         ? Math.max(280 * 1024, Math.min(1.4 * 1024 * 1024, Math.floor((3.2 * 1024 * 1024) / Math.max(1, photoCount))))
         : 10 * 1024 * 1024;
       const uploadList: File[] = [];
+      const videoTargetBytes = composerMode === 'moment' ? 1.8 * 1024 * 1024 : 3.2 * 1024 * 1024;
       for (const f of rawUploadList) {
-        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > 3.2 * 1024 * 1024) {
-          setUploadStatusText(`Compressing video ${f.name} for cloud upload...`);
+        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > videoTargetBytes) {
+          setUploadStatusText(`Compressing video ${f.name} for fast playback...`);
           const comp = await compressVideoForUpload(f, {
-            targetMaxBytes: 3.2 * 1024 * 1024,
+            targetMaxBytes: videoTargetBytes,
             onProgress: (pct) => setUploadStatusText(`Compressing video (${pct}%): ${f.name}...`)
           });
           uploadList.push(comp.file);

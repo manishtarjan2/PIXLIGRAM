@@ -73,18 +73,19 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
     }
   }, [activeMomentItem?.id]);
 
-  // Preload next photo story in the group so tap-to-skip is instant
+  // Preload next photo or video story in the group/next group so tap-to-skip starts instantly
+  const groupItems: any[] = activeMomentGroup?.items || [];
+  const nextMomentItem = groupItems[momentViewerItemIndex + 1] || null;
   useEffect(() => {
-    const items: any[] = activeMomentGroup?.items || [];
-    const nextItem = items[momentViewerItemIndex + 1];
-    if (nextItem && nextItem.type !== 'video') {
-      const url = nextItem.previewUrl || nextItem.thumbnailUrl;
+    if (!nextMomentItem) return;
+    if (nextMomentItem.type !== 'video') {
+      const url = nextMomentItem.previewUrl || nextMomentItem.thumbnailUrl;
       if (url) {
         const img = new Image();
         img.src = url;
       }
     }
-  }, [activeMomentGroup, momentViewerItemIndex]);
+  }, [nextMomentItem?.id]);
 
   // 60fps DOM-only timer for photo stories (zero parent React re-renders)
   useEffect(() => {
@@ -361,6 +362,18 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
               alt={activeMomentItem.caption || activeMomentItem.author_name}
               style={{ filter: getStoryLookCss(activeMomentItem.storyMeta?.look) }}
               className="w-full h-full object-contain pointer-events-none"
+            />
+          )}
+
+          {/* Silent pre-buffer for the next video story so tapping Next plays instantaneously */}
+          {nextMomentItem && nextMomentItem.type === 'video' && nextMomentItem.streamUrl && (
+            <video
+              key={`preload_${nextMomentItem.id}`}
+              src={nextMomentItem.streamUrl}
+              preload="auto"
+              muted
+              playsInline
+              className="hidden"
             />
           )}
 

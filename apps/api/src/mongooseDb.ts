@@ -83,16 +83,17 @@ const MediaAssetSchema = new Schema({
 
 const GuestShareSchema = new Schema({
   id: { type: String, required: true, unique: true },
-  event_id: { type: String, required: true },
+  event_id: { type: String, required: true, index: true },
   token: { type: String, required: true, unique: true },
   title: { type: String, required: true },
   can_view_photos: { type: Number, default: 1 },
   can_view_videos: { type: Number, default: 1 },
   can_download: { type: Number, default: 1 },
-  expires_at: { type: Date },
-  revoked_at: { type: Date },
+  expires_at: { type: String },
+  revoked_at: { type: String },
   created_by: { type: String, required: true },
-  created_at: { type: Date, default: Date.now }
+  deleted: { type: Boolean, default: false },
+  created_at: { type: String }
 });
 
 const OrderSchema = new Schema({
@@ -388,6 +389,58 @@ export async function fetchEventCoversFromMongo(): Promise<Array<{ id: string; c
   } catch (err: any) {
     console.warn('MongoDB event cover fetch warning:', err?.message || err);
     return [];
+  }
+}
+
+export async function upsertGuestSharesToMongo(items: any[]): Promise<void> {
+  if (!isMongoConnected() || !items.length) return;
+  const ops = items.map(item => ({
+    updateOne: {
+      filter: { id: item.id },
+      update: {
+        $set: {
+          ...item,
+          deleted: false
+        }
+      },
+      upsert: true
+    }
+  }));
+  try {
+    await GuestShareModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB GuestShare upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchGuestSharesFromMongo(filter: { eventId?: string; token?: string } = {}): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    const query: Record<string, any> = {};
+    if (filter.eventId) query.event_id = filter.eventId;
+    if (filter.token) query.token = filter.token;
+    return await GuestShareModel.find(query).lean();
+  } catch (err: any) {
+    console.warn('MongoDB GuestShare fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function updateGuestShareInMongo(shareId: string, setFields: Record<string, any>): Promise<void> {
+  if (!isMongoConnected() || !shareId) return;
+  try {
+    await GuestShareModel.updateOne({ id: shareId }, { $set: setFields });
+  } catch (err: any) {
+    console.warn('MongoDB GuestShare update warning:', err?.message || err);
+  }
+}
+
+export async function markGuestSharesDeletedInMongo(filter: Record<string, any>): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await GuestShareModel.updateMany(filter, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB GuestShare delete warning:', err?.message || err);
   }
 }
 

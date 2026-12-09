@@ -26,6 +26,10 @@ import {
   deleteMediaChunksFromMongo,
   saveEventCoverToMongo,
   fetchEventCoversFromMongo,
+  upsertGuestSharesToMongo,
+  fetchGuestSharesFromMongo,
+  updateGuestShareInMongo,
+  markGuestSharesDeletedInMongo,
   upsertMediaAssetsToMongo,
   fetchMediaAssetsFromMongo,
   updateMediaAssetsInMongo,
@@ -1347,6 +1351,7 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
   })();
 
   await markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals);
+  await markGuestSharesDeletedInMongo({ event_id: eventId });
 
   res.json({ success: true, message: 'Event and all stored media deleted successfully' });
 });
@@ -2545,10 +2550,50 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
   });
 });
 
+async function reconcileGuestSharesFromMongo(filter: { eventId?: string; token?: string } = {}): Promise<void> {
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
+  if (!isMongoConnected()) return;
+  const cloudDocs = await fetchGuestSharesFromMongo(filter);
+  if (!cloudDocs.length) return;
+
+  const upsertStmt = db.prepare(`
+    INSERT OR REPLACE INTO guest_shares (
+      id, event_id, token, title, can_view_photos, can_view_videos, can_download,
+      expires_at, revoked_at, created_by, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const delStmt = db.prepare('DELETE FROM guest_shares WHERE id = ?');
+
+  db.transaction(() => {
+    for (const d of cloudDocs) {
+      if (!d?.id) continue;
+      if (d.deleted) {
+        delStmt.run(d.id);
+      } else {
+        upsertStmt.run(
+          d.id,
+          d.event_id,
+          d.token,
+          d.title || 'Family & Relatives',
+          d.can_view_photos ?? 1,
+          d.can_view_videos ?? 1,
+          d.can_download ?? 1,
+          d.expires_at || null,
+          d.revoked_at || null,
+          d.created_by || 'usr_cust',
+          d.created_at || new Date().toISOString()
+        );
+      }
+    }
+  })();
+}
+
 // Generate Guest Share Link / QR Code (SRS 4.5, 5.4, 6.2)
 app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('customer', 'photographer', 'admin'), async (req: Request, res: Response) => {
   const { title, canViewPhotos = true, canViewVideos = true, canDownload = true, expiresInDays } = req.body;
-  const eventId = req.params.id;
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
 
   // Cryptographically random high-entropy token (SRS 5.4)
   const token = `pxg_${uuidv4().replace(/-/g, '')}`;
@@ -2558,25 +2603,43 @@ app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('custome
   if (expiresInDays) {
     expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000).toISOString();
   }
+  const createdAt = new Date().toISOString();
+
+  const row = {
+    id: shareId,
+    event_id: eventId,
+    token,
+    title: title || 'Family & Relatives',
+    can_view_photos: canViewPhotos ? 1 : 0,
+    can_view_videos: canViewVideos ? 1 : 0,
+    can_download: canDownload ? 1 : 0,
+    expires_at: expiresAt,
+    revoked_at: null,
+    created_by: req.user!.id,
+    created_at: createdAt
+  };
 
   db.prepare(`
-    INSERT INTO guest_shares (id, event_id, token, title, can_view_photos, can_view_videos, can_download, expires_at, created_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO guest_shares (id, event_id, token, title, can_view_photos, can_view_videos, can_download, expires_at, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    shareId, eventId, token, title || 'Family & Relatives',
-    canViewPhotos ? 1 : 0, canViewVideos ? 1 : 0, canDownload ? 1 : 0,
-    expiresAt, req.user!.id
+    row.id, row.event_id, row.token, row.title,
+    row.can_view_photos, row.can_view_videos, row.can_download,
+    row.expires_at, row.created_by, row.created_at
   );
+
+  if (!isMongoConnected()) await connectMongoDB();
+  await upsertGuestSharesToMongo([row]);
 
   // Generate QR Code data URL using client origin when available
   const originBase = (req.headers.origin as string) || `${req.protocol}://${req.get('host')}`;
-  const guestUrl = `${originBase.replace(/\/$/, '')}/guest/${token}`;
+  const guestUrl = `${originBase.replace(/\/$/, '')}/?guest=${token}`;
   const qrCodeDataUrl = await qrcode.toDataURL(guestUrl, { width: 300, margin: 2 });
 
   res.status(201).json({
     id: shareId,
     token,
-    title: title || 'Family & Relatives',
+    title: row.title,
     guestUrl,
     qrCodeDataUrl,
     expiresAt
@@ -2585,21 +2648,24 @@ app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('custome
 
 // List Active Guest Shares for Event (includes QR code URLs)
 app.get('/api/v1/events/:id/guest-shares', authMiddleware, async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  await reconcileGuestSharesFromMongo({ eventId });
   const shares = db.prepare(`
     SELECT * FROM guest_shares 
     WHERE event_id = ? 
     ORDER BY created_at DESC
-  `).all(req.params.id) as any[];
+  `).all(eventId) as any[];
 
   const originBase = ((req.headers.origin as string) || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   const enriched = await Promise.all(
     shares.map(async (sh) => {
-      const guestUrl = `${originBase}/guest/${sh.token}`;
+      const guestUrl = `${originBase}/?guest=${sh.token}`;
       const qrCodeDataUrl = await qrcode.toDataURL(guestUrl, { width: 240, margin: 1 }).catch(() => null);
       return { ...sh, guestUrl, qrCodeDataUrl };
     })
   );
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json(enriched);
 });
 
@@ -2630,26 +2696,36 @@ function findAuthorizedGuestShare(req: Request, res: Response, shareId: string) 
 }
 
 // Revoke a Guest Share (SRS 4.5, BR-05)
-app.patch('/api/v1/guest-shares/:id/revoke', authMiddleware, (req: Request, res: Response) => {
+app.patch('/api/v1/guest-shares/:id/revoke', authMiddleware, async (req: Request, res: Response) => {
+  await reconcileGuestSharesFromMongo();
   const share = findAuthorizedGuestShare(req, res, String(req.params.id));
   if (!share) return;
-  db.prepare(`UPDATE guest_shares SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?`).run(share.id);
-  res.json({ success: true, status: 'revoked', message: 'Guest access revoked successfully.' });
+  const revokedAt = new Date().toISOString();
+  db.prepare(`UPDATE guest_shares SET revoked_at = ? WHERE id = ?`).run(revokedAt, share.id);
+  if (!isMongoConnected()) await connectMongoDB();
+  await updateGuestShareInMongo(share.id, { revoked_at: revokedAt });
+  res.json({ success: true, status: 'revoked', revokedAt, message: 'Guest access revoked successfully.' });
 });
 
 // Re-activate a Revoked Guest Share
-app.patch('/api/v1/guest-shares/:id/activate', authMiddleware, (req: Request, res: Response) => {
+app.patch('/api/v1/guest-shares/:id/activate', authMiddleware, async (req: Request, res: Response) => {
+  await reconcileGuestSharesFromMongo();
   const share = findAuthorizedGuestShare(req, res, String(req.params.id));
   if (!share) return;
   db.prepare(`UPDATE guest_shares SET revoked_at = NULL WHERE id = ?`).run(share.id);
+  if (!isMongoConnected()) await connectMongoDB();
+  await updateGuestShareInMongo(share.id, { revoked_at: null });
   res.json({ success: true, status: 'active', message: 'Guest access re-activated successfully.' });
 });
 
 // Permanently Delete a Guest Share
-app.delete('/api/v1/guest-shares/:id', authMiddleware, (req: Request, res: Response) => {
+app.delete('/api/v1/guest-shares/:id', authMiddleware, async (req: Request, res: Response) => {
+  await reconcileGuestSharesFromMongo();
   const share = findAuthorizedGuestShare(req, res, String(req.params.id));
   if (!share) return;
   db.prepare(`DELETE FROM guest_shares WHERE id = ?`).run(share.id);
+  if (!isMongoConnected()) await connectMongoDB();
+  await markGuestSharesDeletedInMongo({ id: share.id });
   res.json({ success: true, deleted: true, message: 'Guest link deleted permanently.' });
 });
 
@@ -2658,13 +2734,15 @@ app.delete('/api/v1/guest-shares/:id', authMiddleware, (req: Request, res: Respo
 // ==========================================
 
 // Validate Guest Token and Load Permitted Gallery
-app.get('/api/v1/guest/access/:token', (req: Request, res: Response) => {
+app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
+  const tokenParam = String(req.params.token || '').trim();
+  await reconcileGuestSharesFromMongo({ token: tokenParam });
   const share = db.prepare(`
     SELECT gs.*, e.title as event_title, e.event_date, e.venue, e.status as event_status
     FROM guest_shares gs
     JOIN events e ON gs.event_id = e.id
     WHERE gs.token = ?
-  `).get(req.params.token) as any;
+  `).get(tokenParam) as any;
 
   if (!share) {
     return res.status(404).json({ error: 'Invalid or expired guest code' });
@@ -2735,12 +2813,14 @@ app.get('/api/v1/guest/access/:token', (req: Request, res: Response) => {
 
 // Stream video/media preview for an authorized Guest Share token (with Range support)
 app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request, res: Response) => {
+  const tokenParam = String(req.params.token || '').trim();
+  await reconcileGuestSharesFromMongo({ token: tokenParam });
   const share = db.prepare(`
     SELECT gs.*, e.status as event_status
     FROM guest_shares gs
     JOIN events e ON gs.event_id = e.id
     WHERE gs.token = ?
-  `).get(req.params.token) as any;
+  `).get(tokenParam) as any;
 
   if (!share || share.revoked_at || share.event_status === 'suspended') {
     return res.status(403).json({ error: 'Guest access is invalid or revoked' });
