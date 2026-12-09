@@ -1,0 +1,9 @@
+node_modules
+uploads
+apps/data
+*.sqlite
+*.sqlite-*
+*.log
+.env
+.env.*
+.git

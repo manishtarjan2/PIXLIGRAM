@@ -4,6 +4,7 @@ dist
 .env.*
 !.env.example
 .next
+.vercel
 uploads
 *.log
 *.sqlite
