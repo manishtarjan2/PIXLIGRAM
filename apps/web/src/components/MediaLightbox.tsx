@@ -236,7 +236,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
                 <Download className="w-4 h-4" /> {downloadLabel}{currentItem.size ? ` (${formatFileSize(currentItem.size)})` : ''}
               </a>
             )}
-            {onPaidUnlock && canDownload && (
+            {onPaidUnlock && canDownload && !dlUrl && (
               <button
                 onClick={() => onPaidUnlock(currentItem)}
                 className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-emerald-500/20 flex items-center gap-2 text-xs sm:text-sm"

@@ -11,7 +11,7 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import qrcode from 'qrcode';
 
-import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion } from './db';
+import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion, syncLatestFromMongoIfNewer } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
 import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo, collectMongoBlob, PendingMongoBlob } from './media';
 import { PaymentService } from './payment';
@@ -1740,6 +1740,16 @@ async function streamEventMediaAsset(
         const streamed = await MediaService.streamMongoChunksWithRange(req, res, media.object_key, downloadMime, downloadName, 'events');
         if (streamed) return;
       }
+      if (media.type === 'video' && media.stream_preview_key) {
+        const previewVid = await ensureStorageFile('previews', media.stream_preview_key, 'events');
+        if (previewVid && fs.existsSync(previewVid)) {
+          filePath = previewVid;
+          downloadMime = 'video/mp4';
+        } else {
+          const streamedPrev = await MediaService.streamMongoChunksWithRange(req, res, media.stream_preview_key, 'video/mp4', downloadName, 'events');
+          if (streamedPrev) return;
+        }
+      }
       if (media.type !== 'video' && media.preview_key) {
         const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
         if (fallbackPreview) {
@@ -2762,6 +2772,8 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'This event gallery has been suspended.' });
   }
 
+  await reconcileEventMediaFromMongo(share.event_id);
+
   const canViewPhotos = Boolean(share.can_view_photos);
   const canViewVideos = Boolean(share.can_view_videos);
 
@@ -2781,6 +2793,7 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     (m.type === 'video' && canViewVideos)
   );
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     event: {
       title: share.event_title,
@@ -2805,7 +2818,7 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       folder_name: m.folder_name || 'All',
       thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
       previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
-      streamUrl: m.type === 'video' ? `/api/v1/guest/access/${req.params.token}/media/${m.id}/stream` : null,
+      streamUrl: m.type === 'video' ? `/api/v1/guest/access/${encodeURIComponent(tokenParam)}/media/${m.id}/stream` : null,
       directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
       directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
       downloadPrice: m.download_price || 3.0
@@ -2848,12 +2861,40 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
   return streamEventMediaAsset(req, res, media);
 });
 
-// Create Order for ₹3 Photo Download (SRS 4.6, 5.5, BR-06)
-app.post('/api/v1/media/:mediaId/create-order', (req: Request, res: Response) => {
+// Create Order for ₹3 Photo/Video Download (SRS 4.6, 5.5, BR-06)
+app.post('/api/v1/media/:mediaId/create-order', async (req: Request, res: Response) => {
   try {
     const { buyerName } = req.body;
     const mediaId = Array.isArray(req.params.mediaId) ? req.params.mediaId[0] : req.params.mediaId;
+    const exists = db.prepare('SELECT id FROM media_assets WHERE id = ?').get(mediaId);
+    if (!exists) {
+      await reconcileEventMediaFromMongo(undefined, true);
+    }
     const order = PaymentService.createDownloadOrder(mediaId, buyerName || 'Guest User');
+    await flushDbSync();
+    res.json(order);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Create Batch Order for Multiple Photos & Videos Download
+app.post('/api/v1/media/batch-order', async (req: Request, res: Response) => {
+  try {
+    const { mediaIds, buyerName } = req.body || {};
+    const ids = Array.isArray(mediaIds) ? mediaIds.map(id => String(id || '').trim()).filter(Boolean) : [];
+    if (ids.length === 0) {
+      return res.status(400).json({ error: 'Select at least one photo or video' });
+    }
+    for (const id of ids) {
+      const exists = db.prepare('SELECT id FROM media_assets WHERE id = ?').get(id);
+      if (!exists) {
+        await reconcileEventMediaFromMongo(undefined, true);
+        break;
+      }
+    }
+    const order = PaymentService.createBatchDownloadOrder(ids, buyerName || 'Guest User');
+    await flushDbSync();
     res.json(order);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -2861,42 +2902,65 @@ app.post('/api/v1/media/:mediaId/create-order', (req: Request, res: Response) =>
 });
 
 // Confirm/Verify Payment (Simulates signed Razorpay/UPI webhook or server verification) (SRS 5.5, BR-07)
-app.post('/api/v1/payments/verify', (req: Request, res: Response) => {
+app.post('/api/v1/payments/verify', async (req: Request, res: Response) => {
   const { orderId, gatewayPaymentId } = req.body;
   if (!orderId) {
     return res.status(400).json({ error: 'Order ID is required' });
   }
 
   try {
-    const result = PaymentService.verifyAndFulfillPayment(orderId, gatewayPaymentId || `pay_${uuidv4().slice(0, 8)}`);
+    const existingOrder = db.prepare('SELECT id FROM orders WHERE id = ?').get(orderId);
+    if (!existingOrder) {
+      await syncLatestFromMongoIfNewer(true);
+    }
 
-    // Fetch entitlement if photo download
-    const entitlement = db.prepare(`
+    const result = PaymentService.verifyAndFulfillPayment(orderId, gatewayPaymentId || `pay_${uuidv4().slice(0, 8)}`);
+    await flushDbSync();
+
+    // Fetch all entitlements if photo/video download(s)
+    const entitlements = db.prepare(`
       SELECT de.*, ma.original_filename, ma.download_price
       FROM download_entitlements de
       JOIN order_items oi ON de.order_item_id = oi.id
       JOIN media_assets ma ON de.media_asset_id = ma.id
       WHERE oi.order_id = ?
-    `).get(orderId) as any;
+      ORDER BY oi.rowid ASC
+    `).all(orderId) as any[];
+
+    const downloads = entitlements.map(ent => ({
+      mediaId: ent.media_asset_id,
+      originalFilename: ent.original_filename,
+      downloadUrl: `/api/v1/downloads/${ent.token}`,
+      token: ent.token
+    }));
 
     res.json({
       ...result,
-      downloadUrl: entitlement ? `/api/v1/downloads/${entitlement.token}` : null,
-      entitlement
+      downloadUrl: downloads[0]?.downloadUrl || null,
+      downloads,
+      entitlement: entitlements[0] || null
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Download Purchased Photo via Entitlement Token (SRS 5.6)
-app.get('/api/v1/downloads/:token', (req: Request, res: Response) => {
-  const entitlement = db.prepare(`
-    SELECT de.*, ma.object_key, ma.original_filename, ma.mime_type
+// Download Purchased Photo/Video via Entitlement Token (SRS 5.6)
+app.get('/api/v1/downloads/:token', async (req: Request, res: Response) => {
+  const tokenParam = String(req.params.token || '').trim();
+  const queryEntitlement = () => db.prepare(`
+    SELECT de.id as entitlement_id, de.expires_at, ma.*
     FROM download_entitlements de
     JOIN media_assets ma ON de.media_asset_id = ma.id
     WHERE de.token = ?
-  `).get(req.params.token) as any;
+  `).get(tokenParam) as any;
+
+  let entitlement = queryEntitlement();
+  if (!entitlement) {
+    await syncLatestFromMongoIfNewer(true);
+    await reconcileEventMediaFromMongo(undefined, true);
+    entitlement = queryEntitlement();
+  }
 
   if (!entitlement) {
     return res.status(403).json({ error: 'Invalid or expired download entitlement' });
@@ -2907,17 +2971,11 @@ app.get('/api/v1/downloads/:token', (req: Request, res: Response) => {
   }
 
   // Increment download count
-  db.prepare(`UPDATE download_entitlements SET download_count = download_count + 1 WHERE id = ?`).run(entitlement.id);
+  db.prepare(`UPDATE download_entitlements SET download_count = download_count + 1 WHERE id = ?`).run(entitlement.entitlement_id);
 
-  const filePath = resolveStorageFileOrDefault('originals', entitlement.object_key, 'events');
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'Media file missing from storage' });
-  }
-
-  // Deliver original file safely (SRS BR-07, 5.6)
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'private, no-transform');
-  res.download(filePath, entitlement.original_filename);
+  // Deliver original file safely from local disk, MongoDB media_blobs, or chunked video storage
+  res.setHeader('Cache-Control', 'private, no-store, no-transform');
+  return streamEventMediaAsset(req, res, entitlement, { downloadOriginal: true });
 });
 
 // ==========================================

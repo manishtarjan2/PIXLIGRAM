@@ -39,10 +39,16 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [guestData, setGuestData] = useState<any>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<any>(null);
   const [purchasedPhotos, setPurchasedPhotos] = useState<string[]>([]);
+  const [purchasedDownloadUrls, setPurchasedDownloadUrls] = useState<Record<string, string>>({});
   const [guestCategory, setGuestCategory] = useState<string>('all');
   const [guestMediaType, setGuestMediaType] = useState<'all' | 'photo' | 'video'>('all');
   const [guestSearch, setGuestSearch] = useState<string>('');
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMediaIds, setSelectedMediaIds] = useState<string[]>([]);
+  const [downloadingBatch, setDownloadingBatch] = useState(false);
+  const [downloadProgressText, setDownloadProgressText] = useState('');
   const [showPaymentModal, setShowPaymentModal] = useState<any>(null);
+  const [showBatchPaymentItems, setShowBatchPaymentItems] = useState<any[] | null>(null);
 
   const stopCameraScanner = () => {
     if (qrStreamRef.current) {
@@ -129,6 +135,11 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       if (!res.ok) throw new Error(data.error);
       stopCameraScanner();
       setGuestData(data);
+      setSelectionMode(false);
+      setSelectedMediaIds([]);
+      setPurchasedPhotos([]);
+      setPurchasedDownloadUrls({});
+      setShowBatchPaymentItems(null);
       showToast('Guest invitation verified! Welcome to the gallery.');
     } catch (err: any) {
       showToast(err.message || 'Invalid guest code or QR', 'error');
@@ -275,15 +286,122 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     }
   }, [initialToken]);
 
-  const handlePaymentSuccess = (downloadUrl: string) => {
-    confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
-    showToast(`Payment verified! Downloading full-resolution original...`);
-    if (showPaymentModal) {
-      setPurchasedPhotos(prev => [...prev, showPaymentModal.id]);
+  const triggerDirectLinkDownload = (url: string, filename: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const triggerSingleDownload = async (url: string, filename: string, approxSize?: number) => {
+    if (!url) return false;
+    try {
+      // Stream very large videos straight through the browser's download manager
+      if (approxSize && approxSize > 35 * 1024 * 1024) {
+        triggerDirectLinkDownload(url, filename);
+        return true;
+      }
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      triggerDirectLinkDownload(blobUrl, filename);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+      return true;
+    } catch {
+      return false;
     }
+  };
+
+  const downloadMediaEntries = async (entries: Array<{ url: string; name: string; size?: number }>) => {
+    if (entries.length === 0 || downloadingBatch) return;
+    setDownloadingBatch(true);
+    let successCount = 0;
+    let failCount = 0;
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        setDownloadProgressText(`Downloading ${i + 1} / ${entries.length}...`);
+        const ok = await triggerSingleDownload(entry.url, entry.name, entry.size);
+        if (ok) {
+          successCount++;
+        } else {
+          failCount++;
+        }
+        if (i < entries.length - 1) {
+          await new Promise(resolve => setTimeout(resolve, 240));
+        }
+      }
+      if (successCount > 0 && failCount === 0) {
+        showToast(`Downloaded ${successCount} original file(s)!`);
+      } else if (successCount > 0) {
+        showToast(`Downloaded ${successCount} file(s); ${failCount} failed.`, 'error');
+      } else {
+        showToast('Failed to download selected files. Please try again.', 'error');
+      }
+    } finally {
+      setDownloadingBatch(false);
+      setDownloadProgressText('');
+    }
+  };
+
+  const handlePaymentSuccess = async (
+    downloadUrl: string,
+    downloads?: Array<{ mediaId: string; originalFilename?: string; downloadUrl: string }>
+  ) => {
+    confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
+
+    const nextUrlMap: Record<string, string> = { ...purchasedDownloadUrls };
+    const newlyUnlockedIds: string[] = [];
+
+    if (Array.isArray(downloads) && downloads.length > 0) {
+      for (const d of downloads) {
+        if (d.mediaId && d.downloadUrl) {
+          nextUrlMap[d.mediaId] = d.downloadUrl;
+          newlyUnlockedIds.push(d.mediaId);
+        }
+      }
+    } else if (showPaymentModal && downloadUrl) {
+      nextUrlMap[showPaymentModal.id] = downloadUrl;
+      newlyUnlockedIds.push(showPaymentModal.id);
+    }
+
+    setPurchasedDownloadUrls(nextUrlMap);
+    if (newlyUnlockedIds.length > 0) {
+      setPurchasedPhotos(prev => Array.from(new Set([...prev, ...newlyUnlockedIds])));
+    }
+
+    const wasBatch = Boolean(showBatchPaymentItems && showBatchPaymentItems.length > 0);
+    const selectedIdsSnapshot = [...selectedMediaIds];
+    const singleModalSnapshot = showPaymentModal;
+
+    setShowBatchPaymentItems(null);
     setShowPaymentModal(null);
-    setSelectedPhoto(null);
-    window.open(downloadUrl, '_blank');
+
+    if (wasBatch) {
+      showToast('Payment verified! Downloading selected photos & videos...');
+      const allItemsById = new Map<string, any>((guestData?.items || []).map((it: any) => [it.id, it]));
+      const downloadTargets = selectedIdsSnapshot
+        .map(id => {
+          const item = allItemsById.get(id);
+          const url = nextUrlMap[id];
+          return item && url ? { url, name: item.name || `PixLix_${id}`, size: item.size } : null;
+        })
+        .filter(Boolean) as Array<{ url: string; name: string; size?: number }>;
+      await downloadMediaEntries(downloadTargets);
+    } else if (singleModalSnapshot && downloadUrl) {
+      showToast('Payment verified! Downloading full-resolution original...');
+      const ok = await triggerSingleDownload(
+        downloadUrl,
+        singleModalSnapshot.name || `PixLix_${singleModalSnapshot.id}`,
+        singleModalSnapshot.size
+      );
+      if (!ok) {
+        showToast('Could not start download automatically. Tap Download Original to retry.', 'error');
+      }
+    }
   };
 
   const guestFolderNames = Array.from(
@@ -304,6 +422,47 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     if (guestMediaType !== 'all' && item.type !== guestMediaType) return false;
     return true;
   });
+
+  const toggleMediaSelection = (mediaId: string) => {
+    setSelectedMediaIds(prev =>
+      prev.includes(mediaId) ? prev.filter(id => id !== mediaId) : [...prev, mediaId]
+    );
+  };
+
+  const allFilteredSelected =
+    filteredItems.length > 0 && filteredItems.every((m: any) => selectedMediaIds.includes(m.id));
+
+  const handleToggleSelectAll = () => {
+    if (allFilteredSelected) {
+      const filteredSet = new Set(filteredItems.map((m: any) => m.id));
+      setSelectedMediaIds(prev => prev.filter(id => !filteredSet.has(id)));
+    } else {
+      const merged = new Set(selectedMediaIds);
+      for (const m of filteredItems) merged.add(m.id);
+      setSelectedMediaIds(Array.from(merged));
+    }
+  };
+
+  const handleGuestBatchDownload = async () => {
+    if (!guestData?.permissions?.canDownload || selectedMediaIds.length === 0 || downloadingBatch) return;
+    const selectedSet = new Set(selectedMediaIds);
+    const itemsToProcess = (guestData.items || []).filter((m: any) => selectedSet.has(m.id));
+    if (itemsToProcess.length === 0) return;
+
+    const unpaidItems = itemsToProcess.filter((m: any) => !purchasedDownloadUrls[m.id]);
+    if (unpaidItems.length > 0) {
+      setShowBatchPaymentItems(unpaidItems);
+      setShowPaymentModal(unpaidItems[0]);
+      return;
+    }
+
+    const entries = itemsToProcess.map((item: any) => ({
+      url: purchasedDownloadUrls[item.id],
+      name: item.name || `PixLix_${item.id}`,
+      size: item.size
+    }));
+    await downloadMediaEntries(entries);
+  };
 
   if (!guestData) {
     return (
@@ -514,7 +673,14 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
             <strong>{canDownload ? '₹3 per original file' : 'Downloads Disabled'}</strong>
           </div>
           <button
-            onClick={() => setGuestData(null)}
+            onClick={() => {
+              setGuestData(null);
+              setSelectedMediaIds([]);
+              setSelectionMode(false);
+              setPurchasedPhotos([]);
+              setPurchasedDownloadUrls({});
+              setShowBatchPaymentItems(null);
+            }}
             className="px-3 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700"
           >
             Exit Gallery
@@ -548,14 +714,97 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           })()}
         </div>
 
-        <input
-          type="text"
-          placeholder="Filter photos & videos..."
-          value={guestSearch}
-          onChange={e => setGuestSearch(e.target.value)}
-          className="w-full sm:w-64 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
-        />
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          <input
+            type="text"
+            placeholder="Filter photos & videos..."
+            value={guestSearch}
+            onChange={e => setGuestSearch(e.target.value)}
+            className="flex-1 sm:w-64 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+          />
+
+          {canDownload && filteredItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (selectionMode || selectedMediaIds.length > 0) {
+                  setSelectionMode(false);
+                  setSelectedMediaIds([]);
+                } else {
+                  setSelectionMode(true);
+                }
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors flex items-center gap-1.5 shrink-0 ${selectionMode || selectedMediaIds.length > 0
+                ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                }`}
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              <span>{selectionMode || selectedMediaIds.length > 0 ? 'Done' : 'Select'}</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Multi-Select Batch Download Bar for Guest */}
+      {canDownload && (selectionMode || selectedMediaIds.length > 0) && filteredItems.length > 0 && (() => {
+        const selectedSet = new Set(selectedMediaIds);
+        const selectedList = (guestData?.items || []).filter((m: any) => selectedSet.has(m.id));
+        const unpaidList = selectedList.filter((m: any) => !purchasedDownloadUrls[m.id]);
+        const totalDue = unpaidList.reduce((sum: number, m: any) => sum + Number(m.downloadPrice || 3), 0);
+        return (
+          <div className="sticky top-20 z-30 p-3 sm:p-3.5 rounded-2xl bg-cyan-950/95 backdrop-blur-md border border-cyan-700 shadow-2xl flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-cyan-200 text-xs font-bold">
+              <CheckSquare className="w-4 h-4 text-cyan-300 shrink-0" />
+              <span>
+                {selectedMediaIds.length > 0
+                  ? `${selectedMediaIds.length} item(s) selected`
+                  : 'Tap photos or videos to select'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleSelectAll}
+                className="px-3 py-1.5 rounded-xl bg-slate-900 border border-cyan-800 text-cyan-200 hover:text-white text-xs font-semibold"
+              >
+                {allFilteredSelected ? 'Deselect All' : `Select All (${filteredItems.length})`}
+              </button>
+
+              {selectedMediaIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={downloadingBatch}
+                  onClick={handleGuestBatchDownload}
+                  className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-lg shadow-cyan-500/20"
+                >
+                  <Download className={`w-3.5 h-3.5 ${downloadingBatch ? 'animate-bounce' : ''}`} />
+                  <span>
+                    {downloadingBatch
+                      ? downloadProgressText || 'Downloading...'
+                      : unpaidList.length > 0
+                        ? `Pay ₹${totalDue} & Download (${selectedMediaIds.length})`
+                        : `Download Selected (${selectedMediaIds.length})`}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={downloadingBatch}
+                onClick={() => {
+                  setSelectedMediaIds([]);
+                  setSelectionMode(false);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 3. Guest Media Grid */}
       {filteredItems.length === 0 ? (
@@ -567,14 +816,43 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
           {filteredItems.map((item: any) => {
-            const isPurchased = purchasedPhotos.includes(item.id);
+            const isPurchased = purchasedPhotos.includes(item.id) || Boolean(purchasedDownloadUrls[item.id]);
+            const isSelected = selectedMediaIds.includes(item.id);
             const isVid = item.type === 'video';
             return (
               <div
                 key={item.id}
-                onClick={() => setSelectedPhoto(item)}
-                className="group cursor-pointer rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 hover:border-cyan-500/60 transition-all shadow-md relative"
+                onClick={() => {
+                  if (canDownload && (selectionMode || selectedMediaIds.length > 0)) {
+                    toggleMediaSelection(item.id);
+                  } else {
+                    setSelectedPhoto(item);
+                  }
+                }}
+                className={`group cursor-pointer rounded-2xl overflow-hidden bg-slate-900 border transition-all shadow-md relative ${isSelected
+                  ? 'border-cyan-400 ring-2 ring-cyan-400/50'
+                  : 'border-slate-800 hover:border-cyan-500/60'
+                  }`}
               >
+                {canDownload && (
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      toggleMediaSelection(item.id);
+                    }}
+                    title={isSelected ? 'Deselect' : 'Select for download'}
+                    aria-label={isSelected ? 'Deselect media' : 'Select media for download'}
+                    className={`absolute top-2 right-2 z-30 p-1.5 rounded-lg backdrop-blur-md border transition-all ${isSelected
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-300 opacity-100 shadow-lg'
+                      : selectionMode || selectedMediaIds.length > 0
+                        ? 'bg-black/70 text-white border-white/30 opacity-100'
+                        : 'bg-black/65 text-white/90 border-white/25 opacity-90 sm:opacity-0 sm:group-hover:opacity-100'
+                      }`}
+                  >
+                    {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                  </button>
+                )}
                 <div className="relative aspect-[4/3] bg-slate-950 overflow-hidden">
                   {item.thumbnailUrl || item.previewUrl ? (
                     <img
@@ -620,20 +898,40 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   )}
                 </div>
 
-                <div className="absolute inset-x-0 bottom-0 z-20 p-2.5 sm:p-3 bg-gradient-to-t from-black/95 via-black/70 to-transparent flex items-center justify-between text-xs">
+                <div className="absolute inset-x-0 bottom-0 z-20 p-2.5 sm:p-3 bg-gradient-to-t from-black/95 via-black/70 to-transparent flex items-center justify-between text-xs gap-1">
                   <span className="text-white truncate max-w-[130px] font-medium">{item.name}</span>
                   {!canDownload ? (
                     <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold text-[10px]">
                       View
                     </span>
                   ) : isPurchased ? (
-                    <span className="px-2 py-0.5 rounded bg-emerald-500 text-slate-950 font-bold text-[10px]">
-                      Unlocked
-                    </span>
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        const dlUrl = purchasedDownloadUrls[item.id];
+                        if (dlUrl) {
+                          triggerSingleDownload(dlUrl, item.name || `PixLix_${item.id}`, item.size);
+                        } else {
+                          setSelectedPhoto(item);
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded bg-emerald-500 hover:brightness-110 text-slate-950 font-bold text-[10px] inline-flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" /> Download
+                    </button>
                   ) : (
-                    <span className="px-2 py-0.5 rounded bg-cyan-500 text-slate-950 font-bold text-[11px]">
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setShowBatchPaymentItems(null);
+                        setShowPaymentModal(item);
+                      }}
+                      className="px-2 py-0.5 rounded bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-[11px]"
+                    >
                       ₹{item.downloadPrice || 3}
-                    </span>
+                    </button>
                   )}
                 </div>
               </div>
@@ -651,10 +949,15 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           onSelectItem={setSelectedPhoto}
           streamUrlFor={(m) => m.streamUrl || ''}
           previewUrlFor={(m) => m.previewUrl || m.thumbnailUrl || ''}
+          downloadUrlFor={(m) => purchasedDownloadUrls[m.id] || null}
+          downloadLabel="Download Original"
           canDownload={canDownload}
           purchasedIds={purchasedPhotos}
           subtitle="Guest Preview"
-          onPaidUnlock={(m) => setShowPaymentModal(m)}
+          onPaidUnlock={(m) => {
+            setShowBatchPaymentItems(null);
+            setShowPaymentModal(m);
+          }}
         />
       )}
 
@@ -662,8 +965,12 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       {showPaymentModal && (
         <PaymentModal
           photo={showPaymentModal}
+          items={showBatchPaymentItems || undefined}
           eventTitle={guestData.event.title}
-          onClose={() => setShowPaymentModal(null)}
+          onClose={() => {
+            setShowPaymentModal(null);
+            setShowBatchPaymentItems(null);
+          }}
           onSuccess={handlePaymentSuccess}
         />
       )}

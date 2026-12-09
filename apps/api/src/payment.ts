@@ -62,6 +62,45 @@ export class PaymentService {
     };
   }
 
+  // Create order for Batch Photo/Video Download
+  static createBatchDownloadOrder(mediaIds: string[], buyerId: string = 'guest') {
+    const uniqueIds = Array.from(new Set(mediaIds.map(id => String(id || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) throw new Error('No media items selected');
+
+    const mediaItems = uniqueIds.map(id => {
+      const m = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(id) as any;
+      if (!m) throw new Error(`Media asset not found: ${id}`);
+      return m;
+    });
+
+    const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
+    const eventId = mediaItems[0].event_id;
+    const totalAmount = mediaItems.reduce((sum, m) => sum + Number(m.download_price || this.DEFAULT_PHOTO_PRICE), 0);
+
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO orders (id, buyer_id, event_id, order_type, amount, currency, status, gateway)
+        VALUES (?, ?, ?, 'photo_download', ?, 'INR', 'pending', 'razorpay_mock')
+      `).run(orderId, buyerId, eventId, totalAmount);
+
+      for (const m of mediaItems) {
+        const orderItemId = `item_${uuidv4().slice(0, 8)}`;
+        const price = Number(m.download_price || this.DEFAULT_PHOTO_PRICE);
+        db.prepare(`
+          INSERT INTO order_items (id, order_id, media_asset_id, unit_price)
+          VALUES (?, ?, ?, ?)
+        `).run(orderItemId, orderId, m.id, price);
+      }
+    })();
+
+    return {
+      orderId,
+      amount: totalAmount,
+      currency: 'INR',
+      mediaIds: uniqueIds
+    };
+  }
+
   // Handle Idempotent Webhook or Server-to-Server Payment Confirmation (SRS 5.5, BR-07)
   static verifyAndFulfillPayment(orderId: string, gatewayPaymentId: string) {
     const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
@@ -88,18 +127,21 @@ export class PaymentService {
         `).run(order.event_id);
       }
 
-      // 3. If it's a photo download, generate Entitlement & Download Token
+      // 3. If it's a photo/video download, generate Entitlement & Download Token for every item
       if (order.order_type === 'photo_download') {
-        const item = db.prepare('SELECT * FROM order_items WHERE order_id = ?').get(orderId) as any;
-        if (item) {
-          const entitlementId = `ent_${uuidv4().slice(0, 8)}`;
-          const token = MediaService.generateDownloadToken(entitlementId, item.media_asset_id);
-          const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(); // 2 hours
+        const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as any[];
+        for (const item of items) {
+          const existingEnt = db.prepare('SELECT id FROM download_entitlements WHERE order_item_id = ?').get(item.id);
+          if (!existingEnt) {
+            const entitlementId = `ent_${uuidv4().slice(0, 8)}`;
+            const token = MediaService.generateDownloadToken(entitlementId, item.media_asset_id);
+            const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(); // 2 hours
 
-          db.prepare(`
-            INSERT INTO download_entitlements (id, order_item_id, media_asset_id, token, download_count, expires_at)
-            VALUES (?, ?, ?, ?, 0, ?)
-          `).run(entitlementId, item.id, item.media_asset_id, token, expiresAt);
+            db.prepare(`
+              INSERT INTO download_entitlements (id, order_item_id, media_asset_id, token, download_count, expires_at)
+              VALUES (?, ?, ?, ?, 0, ?)
+            `).run(entitlementId, item.id, item.media_asset_id, token, expiresAt);
+          }
         }
       }
 

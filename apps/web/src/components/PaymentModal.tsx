@@ -1,6 +1,15 @@
 import React, { useState } from 'react';
 import { QrCode, Smartphone, CheckCircle2, ShieldCheck, ArrowRight, Lock, Loader2, Film, AlertCircle } from 'lucide-react';
 
+interface PaymentModalItem {
+  id: string;
+  name: string;
+  type?: string;
+  previewUrl?: string | null;
+  thumbnailUrl?: string | null;
+  downloadPrice?: number;
+}
+
 interface PaymentModalProps {
   photo: {
     id: string;
@@ -10,18 +19,22 @@ interface PaymentModalProps {
     thumbnailUrl?: string | null;
     downloadPrice: number;
   };
+  items?: PaymentModalItem[];
   eventTitle: string;
   onClose: () => void;
-  onSuccess: (downloadUrl: string) => void;
+  onSuccess: (downloadUrl: string, downloads?: Array<{ mediaId: string; originalFilename?: string; downloadUrl: string; token?: string }>) => void;
 }
 
-export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, onClose, onSuccess }) => {
+export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventTitle, onClose, onSuccess }) => {
   const [paymentMethod, setPaymentMethod] = useState<'upi' | 'card' | 'qr'>('upi');
   const [upiId, setUpiId] = useState('guest@okhdfcbank');
   const [isProcessing, setIsProcessing] = useState(false);
   const [step, setStep] = useState<'details' | 'authenticating' | 'complete'>('details');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const targetItems: PaymentModalItem[] = items && items.length > 0 ? items : [photo];
+  const isBatch = targetItems.length > 1;
+  const totalAmount = targetItems.reduce((sum, item) => sum + Number(item.downloadPrice || 3), 0);
   const isVideo = photo.type === 'video';
   const thumbSrc = photo.thumbnailUrl || photo.previewUrl || '';
 
@@ -31,12 +44,21 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
     setErrorMsg(null);
 
     try {
-      // 1. Create order on backend (SRS 5.5)
-      const orderRes = await fetch(`/api/v1/media/${photo.id}/create-order`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ buyerName: 'Guest Relatives' })
-      });
+      // 1. Create single or batch order on backend (SRS 5.5)
+      const orderRes = isBatch
+        ? await fetch('/api/v1/media/batch-order', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mediaIds: targetItems.map(i => i.id),
+              buyerName: 'Guest Relatives'
+            })
+          })
+        : await fetch(`/api/v1/media/${targetItems[0].id}/create-order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ buyerName: 'Guest Relatives' })
+          });
       const orderData = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderData.error || 'Failed to create order');
 
@@ -56,8 +78,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
 
           setStep('complete');
           setIsProcessing(false);
+          const downloadsList = Array.isArray(verifyData.downloads) && verifyData.downloads.length > 0
+            ? verifyData.downloads
+            : verifyData.downloadUrl
+              ? [{ mediaId: targetItems[0].id, originalFilename: targetItems[0].name, downloadUrl: verifyData.downloadUrl }]
+              : [];
           setTimeout(() => {
-            onSuccess(verifyData.downloadUrl);
+            onSuccess(verifyData.downloadUrl, downloadsList);
           }, 900);
         } catch (err: any) {
           setErrorMsg(err.message || 'Payment verification failed');
@@ -122,14 +149,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
                 )}
                 <div className="flex-1 min-w-0">
                   <span className="text-[10px] text-cyan-400 uppercase font-mono tracking-wider font-semibold block truncate">
-                    {eventTitle} • {isVideo ? 'HD Video' : 'Original Photo'}
+                    {eventTitle} • {isBatch ? `${targetItems.length} Selected Files` : isVideo ? 'HD Video' : 'Original Photo'}
                   </span>
-                  <h4 className="text-xs font-bold text-white truncate mt-0.5">{photo.name}</h4>
+                  <h4 className="text-xs font-bold text-white truncate mt-0.5">
+                    {isBatch ? `${targetItems.length} original photos & videos` : photo.name}
+                  </h4>
                   <div className="flex items-center gap-2 mt-1">
-                    <span className="text-sm font-black text-emerald-400">₹{photo.downloadPrice}.00</span>
-                    <span className="text-[10px] text-slate-500 line-through">₹25.00</span>
+                    <span className="text-sm font-black text-emerald-400">₹{totalAmount}.00</span>
+                    {!isBatch && <span className="text-[10px] text-slate-500 line-through">₹25.00</span>}
                     <span className="px-1.5 py-0.2 rounded text-[9px] bg-emerald-950 text-emerald-400 border border-emerald-800/60 font-semibold">
-                      Guest Discount
+                      {isBatch ? 'Batch Discount' : 'Guest Discount'}
                     </span>
                   </div>
                 </div>
@@ -206,12 +235,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
                 <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center space-y-2">
                   <div className="w-32 h-32 mx-auto bg-white p-2 rounded-xl">
                     <img 
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=upi://pay?pa=pixlix@icici&pn=PixLix&am=${photo.downloadPrice}&cu=INR`} 
+                      src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=upi://pay?pa=pixlix@icici&pn=PixLix&am=${totalAmount}&cu=INR`} 
                       alt="UPI QR Code" 
                       className="w-full h-full"
                     />
                   </div>
-                  <span className="text-[11px] text-slate-400 block">Scan using any UPI App to pay ₹{photo.downloadPrice}</span>
+                  <span className="text-[11px] text-slate-400 block">Scan using any UPI App to pay ₹{totalAmount}</span>
                 </div>
               )}
 
@@ -226,7 +255,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, eventTitle, o
                 onClick={handlePay}
                 className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 text-sm transition-all"
               >
-                Pay ₹{photo.downloadPrice}.00 & Download Original <ArrowRight className="w-4 h-4" />
+                Pay ₹{totalAmount}.00 & Download {isBatch ? `${targetItems.length} Files` : 'Original'} <ArrowRight className="w-4 h-4" />
               </button>
             </>
           )}
