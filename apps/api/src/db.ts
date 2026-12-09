@@ -595,6 +595,12 @@ export async function initDatabase() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- High-Performance Indices for sub-millisecond query responses
     CREATE INDEX IF NOT EXISTS idx_media_event_id ON media_assets (event_id);
     CREATE INDEX IF NOT EXISTS idx_media_folder ON media_assets (event_id, folder_name);
@@ -633,6 +639,17 @@ export async function initDatabase() {
     insertPackage.run('pkg_pro', 'Studio Pro (High Res & Video)', 999, 150, 6000, 365);
     insertPackage.run('pkg_starter', 'Starter Event (Birthdays / Small)', 249, 15, 500, 90);
   }
+
+  // Seed default platform settings if missing
+  try {
+    const insertSetting = db.prepare(`INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)`);
+    insertSetting.run('default_download_price', '3');
+    insertSetting.run('maintenance_mode', 'false');
+    insertSetting.run('maintenance_message', 'Platform is undergoing scheduled maintenance. Please check back shortly.');
+    insertSetting.run('allow_studio_signup', 'true');
+    insertSetting.run('allow_guest_social', 'true');
+    insertSetting.run('announcement_banner', '');
+  } catch { }
 
   // Safe schema migrations
   try {

@@ -14,6 +14,15 @@ export class PaymentService {
   // Configurable default download price in INR (SRS Section 5.5, BR-06)
   static DEFAULT_PHOTO_PRICE = 3.0;
 
+  static getDefaultDownloadPrice(): number {
+    try {
+      const row = db.prepare("SELECT value FROM app_settings WHERE key = 'default_download_price'").get() as { value?: string } | undefined;
+      const parsed = Number(row?.value);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    } catch { }
+    return this.DEFAULT_PHOTO_PRICE;
+  }
+
   // Create order for Event Package
   static createPackageOrder(photographerId: string, eventId: string, packageId: string) {
     const pkg = db.prepare('SELECT * FROM packages WHERE id = ?').get(packageId) as any;
@@ -39,7 +48,7 @@ export class PaymentService {
     if (!media) throw new Error('Media asset not found');
 
     const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
-    const price = media.download_price || this.DEFAULT_PHOTO_PRICE;
+    const price = media.download_price ?? this.getDefaultDownloadPrice();
 
     db.transaction(() => {
       db.prepare(`
@@ -75,7 +84,8 @@ export class PaymentService {
 
     const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
     const eventId = mediaItems[0].event_id;
-    const totalAmount = mediaItems.reduce((sum, m) => sum + Number(m.download_price || this.DEFAULT_PHOTO_PRICE), 0);
+    const defaultPrice = this.getDefaultDownloadPrice();
+    const totalAmount = mediaItems.reduce((sum, m) => sum + Number(m.download_price ?? defaultPrice), 0);
 
     db.transaction(() => {
       db.prepare(`
@@ -85,7 +95,7 @@ export class PaymentService {
 
       for (const m of mediaItems) {
         const orderItemId = `item_${uuidv4().slice(0, 8)}`;
-        const price = Number(m.download_price || this.DEFAULT_PHOTO_PRICE);
+        const price = Number(m.download_price ?? defaultPrice);
         db.prepare(`
           INSERT INTO order_items (id, order_id, media_asset_id, unit_price)
           VALUES (?, ?, ?, ?)

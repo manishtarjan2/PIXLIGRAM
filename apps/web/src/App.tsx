@@ -83,6 +83,17 @@ export default function App() {
   const [activeSocialScope, setActiveSocialScope] = useState<string>('all');
   const [socialUnreadCount, setSocialUnreadCount] = useState(0);
   const [socialNotifUnreadCount, setSocialNotifUnreadCount] = useState(0);
+  const [publicConfig, setPublicConfig] = useState<{ announcementBanner?: string; maintenanceMode?: boolean; maintenanceMessage?: string }>({});
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/v1/system/public-config')
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data) setPublicConfig(data);
+      })
+      .catch(() => {});
+  }, [activeTab]);
   const [appTheme, setAppTheme] = useState<'midnight' | 'light'>(() => {
     try {
       return localStorage.getItem('pixlix_theme_mode') === 'light' ? 'light' : 'midnight';
@@ -821,6 +832,28 @@ export default function App() {
 
       {/* Main Content Body */}
       <main className={isVybeFullscreen ? 'flex-1 pb-14 md:pb-0' : 'flex-1 pb-24 md:pb-8'}>
+        {!isVybeFullscreen && (publicConfig.maintenanceMode || (publicConfig.announcementBanner && !bannerDismissed)) && (
+          <div className="max-w-7xl mx-auto px-4 pt-3 space-y-2">
+            {publicConfig.maintenanceMode && currentUser?.role !== 'admin' && (
+              <div className="p-3 rounded-2xl bg-amber-950/70 border border-amber-700/60 text-amber-200 text-xs flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{publicConfig.maintenanceMessage || 'Scheduled maintenance is in progress.'}</span>
+              </div>
+            )}
+            {publicConfig.announcementBanner && !bannerDismissed && (
+              <div className="px-4 py-2.5 rounded-2xl bg-cyan-950/60 border border-cyan-800/60 text-cyan-200 text-xs flex items-center justify-between gap-3">
+                <span>{publicConfig.announcementBanner}</span>
+                <button
+                  onClick={() => setBannerDismissed(true)}
+                  className="text-cyan-400 hover:text-white shrink-0 font-bold"
+                  aria-label="Dismiss announcement"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         {activeTab === 'home' && (
           <ModernHome
             setActiveTab={setActiveTab}

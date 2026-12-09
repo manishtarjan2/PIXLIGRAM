@@ -35,7 +35,11 @@ import {
   updateMediaAssetsInMongo,
   markMediaAssetsDeletedInMongo,
   recordSocialDeletionInMongo,
-  fetchSocialTombstonesFromMongo
+  fetchSocialTombstonesFromMongo,
+  MediaBlobModel,
+  MediaChunkModel,
+  SqliteSnapshotModel,
+  SocialTombstoneModel
 } from './mongooseDb';
 import { MailService } from './mailService';
 
@@ -268,6 +272,56 @@ app.get('/api/v1/health', async (_req: Request, res: Response) => {
     mongodb: isMongoConnected() ? 'connected' : 'disconnected',
     timestamp: new Date().toISOString()
   });
+});
+
+function ensureAppSettingsTable() {
+  try {
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `).run();
+  } catch { }
+}
+
+function getPlatformSettings() {
+  ensureAppSettingsTable();
+  const rows = (() => {
+    try {
+      return db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
+    } catch {
+      return [];
+    }
+  })();
+  const map = new Map<string, string>(rows.map(r => [r.key, r.value]));
+  const parsedPrice = Number(map.get('default_download_price') ?? '3');
+  return {
+    defaultDownloadPrice: Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 3,
+    maintenanceMode: map.get('maintenance_mode') === 'true',
+    maintenanceMessage: map.get('maintenance_message') || 'Platform is undergoing scheduled maintenance. Please check back shortly.',
+    allowStudioSignup: map.get('allow_studio_signup') !== 'false',
+    allowGuestSocial: map.get('allow_guest_social') !== 'false',
+    announcementBanner: map.get('announcement_banner') || ''
+  };
+}
+
+function logAdminAudit(actorId: string, action: string, targetType: string, targetId: string, reason: string) {
+  try {
+    db.prepare(`
+      INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, reason)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(`log_${Date.now()}_${uuidv4().slice(0, 6)}`, actorId, action, targetType, targetId, reason);
+  } catch (err) {
+    console.warn('Audit log write warning:', err);
+  }
+}
+
+app.get('/api/v1/system/public-config', async (_req: Request, res: Response) => {
+  await ensureAppReady();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getPlatformSettings());
 });
 
 // 1. AUTHENTICATION & IDENTITY (SRS 5.1)
@@ -557,6 +611,11 @@ app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => 
 
   if (!name || !email || !password || !studioName) {
     return res.status(400).json({ error: 'Studio Name, Owner Name, Email, and Password are required' });
+  }
+
+  const platformSettings = getPlatformSettings();
+  if (!platformSettings.allowStudioSignup) {
+    return res.status(403).json({ error: 'New Studio registrations are temporarily paused by Platform Admin.' });
   }
 
   const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'photographer'").get(email) as any;
@@ -1957,12 +2016,13 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
 
   // Commit all media rows & status update in ONE transaction (single saveDb export instead of per-photo)
   const mongoAssetRows: any[] = [];
+  const defaultDownloadPrice = PaymentService.getDefaultDownloadPrice();
   if (pendingInserts.length > 0 || event.status === 'awaiting_payment' || event.status === 'uploading') {
     const insertStmt = db.prepare(`
       INSERT INTO media_assets (
         id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
         width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
     `);
     db.transaction(() => {
       for (const item of pendingInserts) {
@@ -1971,7 +2031,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           item.mediaId, eventId, req.user!.id, item.origKey, item.originalFilename,
           item.type, item.resolvedMime, item.finalSize,
           item.width, item.height, item.duration,
-          item.thumbnailKey, item.previewKey, effectiveStreamKey, targetFolder, item.createdAt
+          item.thumbnailKey, item.previewKey, effectiveStreamKey, targetFolder, defaultDownloadPrice, item.createdAt
         );
         insertedIds.add(item.mediaId);
         mongoAssetRows.push({
@@ -1991,7 +2051,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           preview_key: item.previewKey,
           stream_preview_key: effectiveStreamKey,
           processing_status: 'ready',
-          download_price: 3.0,
+          download_price: defaultDownloadPrice,
           created_at: item.createdAt
         });
       }
@@ -2155,7 +2215,7 @@ app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.sing
       preview_key: previewKey,
       stream_preview_key: null,
       processing_status: 'ready',
-      download_price: 3.0,
+      download_price: PaymentService.getDefaultDownloadPrice(),
       created_at: createdAt
     };
 
@@ -2164,11 +2224,11 @@ app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.sing
         INSERT INTO media_assets (
           id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
           width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
       `).run(
         row.id, row.event_id, row.uploaded_by, row.object_key, row.original_filename,
         row.type, row.mime_type, row.size, row.width, row.height, row.duration,
-        row.thumbnail_key, row.preview_key, row.stream_preview_key, row.folder_name, row.created_at
+        row.thumbnail_key, row.preview_key, row.stream_preview_key, row.folder_name, row.download_price, row.created_at
       );
       if (event.status === 'awaiting_payment' || event.status === 'uploading') {
         db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
@@ -2727,6 +2787,7 @@ app.patch('/api/v1/guest-shares/:id/revoke', authMiddleware, async (req: Request
   db.prepare(`UPDATE guest_shares SET revoked_at = ? WHERE id = ?`).run(revokedAt, share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await updateGuestShareInMongo(share.id, { revoked_at: revokedAt });
+  await flushDbSync();
   res.json({ success: true, status: 'revoked', revokedAt, message: 'Guest access revoked successfully.' });
 });
 
@@ -2738,6 +2799,7 @@ app.patch('/api/v1/guest-shares/:id/activate', authMiddleware, async (req: Reque
   db.prepare(`UPDATE guest_shares SET revoked_at = NULL WHERE id = ?`).run(share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await updateGuestShareInMongo(share.id, { revoked_at: null });
+  await flushDbSync();
   res.json({ success: true, status: 'active', message: 'Guest access re-activated successfully.' });
 });
 
@@ -2749,6 +2811,7 @@ app.delete('/api/v1/guest-shares/:id', authMiddleware, async (req: Request, res:
   db.prepare(`DELETE FROM guest_shares WHERE id = ?`).run(share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await markGuestSharesDeletedInMongo({ id: share.id });
+  await flushDbSync();
   res.json({ success: true, deleted: true, message: 'Guest link deleted permanently.' });
 });
 
@@ -2993,7 +3056,17 @@ app.get('/api/v1/downloads/:token', async (req: Request, res: Response) => {
 // 8. ADMIN PORTAL APIS (SRS 4.2, 5.8)
 // ==========================================
 
-app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: Request, res: Response) => {
+app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!isMongoConnected()) await connectMongoDB();
+  try {
+    await Promise.all([
+      syncLatestFromMongoIfNewer(false),
+      reconcileEventMediaFromMongo(undefined, false),
+      reconcileGuestSharesFromMongo()
+    ]);
+  } catch { }
+
   const totalUsers = db.prepare('SELECT COUNT(*) as count FROM users').get() as any;
   const totalEvents = db.prepare('SELECT COUNT(*) as count FROM events').get() as any;
   const totalMedia = db.prepare('SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as totalBytes FROM media_assets').get() as any;
@@ -3008,8 +3081,10 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: R
   `).get() as any;
 
   const usersList = db.prepare(`
-    SELECT u.id, u.name, u.email, u.role, u.status, u.created_at,
-           pp.studio_name
+    SELECT u.id, u.name, u.email, u.mobile, u.role, u.status, u.created_at,
+           pp.studio_name, pp.verification_status, pp.business_details,
+           (SELECT COUNT(*) FROM events WHERE photographer_id = u.id) as event_count,
+           (SELECT COUNT(*) FROM social_posts WHERE author_id = u.id) as social_post_count
     FROM users u
     LEFT JOIN photographer_profiles pp ON u.id = pp.user_id
     ORDER BY u.created_at DESC
@@ -3018,7 +3093,9 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: R
   const eventsList = db.prepare(`
     SELECT e.*, u.name as photographer_name, p.name as package_name,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
-      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes
+      (SELECT COALESCE(SUM(size), 0) FROM media_assets WHERE event_id = e.id) as storage_bytes,
+      (SELECT COUNT(*) FROM guest_shares WHERE event_id = e.id AND revoked_at IS NULL) as active_guest_links,
+      (SELECT COUNT(*) FROM guest_shares WHERE event_id = e.id) as total_guest_links
     FROM events e
     JOIN users u ON e.photographer_id = u.id
     LEFT JOIN packages p ON e.package_id = p.id
@@ -3030,12 +3107,103 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: R
     FROM orders o
     LEFT JOIN events e ON o.event_id = e.id
     ORDER BY o.created_at DESC
-    LIMIT 20
+    LIMIT 100
   `).all();
 
-  const packagesList = db.prepare('SELECT * FROM packages').all();
+  const packagesList = db.prepare('SELECT * FROM packages ORDER BY price ASC').all();
 
-  const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 20').all();
+  const auditLogs = db.prepare(`
+    SELECT al.*, u.name as actor_name, u.email as actor_email
+    FROM audit_logs al
+    LEFT JOIN users u ON al.actor_id = u.id
+    ORDER BY al.timestamp DESC
+    LIMIT 100
+  `).all();
+
+  // Pixligram Social & Creator Economy metrics
+  const socialPostAgg = db.prepare(`
+    SELECT
+      COUNT(*) as totalPosts,
+      SUM(CASE WHEN is_vybe = 1 THEN 1 ELSE 0 END) as vybesCount,
+      SUM(CASE WHEN fit_check_meta IS NOT NULL AND fit_check_meta != '' THEN 1 ELSE 0 END) as fitChecksCount
+    FROM social_posts
+  `).get() as any;
+  const activeMomentsAgg = db.prepare(`SELECT COUNT(*) as totalMoments, SUM(CASE WHEN datetime(expires_at) > datetime('now') THEN 1 ELSE 0 END) as activeMoments FROM social_moments`).get() as any;
+  const commentsAgg = db.prepare(`SELECT COUNT(*) as count FROM social_comments`).get() as any;
+  const messagesAgg = db.prepare(`SELECT COUNT(*) as count FROM social_messages`).get() as any;
+  const guestSharesAgg = db.prepare(`SELECT COUNT(*) as total, SUM(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END) as active FROM guest_shares`).get() as any;
+  const fcTipsAgg = db.prepare(`SELECT COUNT(*) as count, COALESCE(SUM(amount_inr), 0) as totalInr FROM fit_check_tips WHERE status = 'completed'`).get() as any;
+  const payoutsAgg = db.prepare(`SELECT COUNT(*) as totalCount, SUM(CASE WHEN status = 'requested' THEN 1 ELSE 0 END) as pendingCount, COALESCE(SUM(CASE WHEN status = 'requested' THEN amount_inr ELSE 0 END), 0) as pendingInr, COALESCE(SUM(CASE WHEN status = 'paid' THEN amount_inr ELSE 0 END), 0) as paidInr FROM creator_wallet_payouts`).get() as any;
+
+  const payouts = db.prepare(`
+    SELECT cwp.*, u.name as creator_name, u.email as creator_email
+    FROM creator_wallet_payouts cwp
+    LEFT JOIN users u ON cwp.creator_key = u.id
+    ORDER BY cwp.created_at DESC
+    LIMIT 50
+  `).all();
+
+  const guestShares = db.prepare(`
+    SELECT gs.*, e.title as event_title, e.public_event_code, u.name as photographer_name
+    FROM guest_shares gs
+    LEFT JOIN events e ON gs.event_id = e.id
+    LEFT JOIN users u ON e.photographer_id = u.id
+    ORDER BY gs.created_at DESC
+    LIMIT 100
+  `).all();
+
+  // Live MongoDB Atlas storage metrics
+  let mongoStats: any = {
+    connected: isMongoConnected(),
+    quotaMB: 512,
+    eventsBlobsCount: 0,
+    eventsMB: 0,
+    socialBlobsCount: 0,
+    socialMB: 0,
+    chunksCount: 0,
+    chunksMB: 0,
+    snapshotKB: 0,
+    tombstonesCount: 0,
+    totalUsedMB: 0
+  };
+
+  if (isMongoConnected()) {
+    try {
+      const [blobAgg, chunkAgg, snapDoc, tombCount] = await Promise.all([
+        MediaBlobModel.aggregate([
+          { $group: { _id: '$scope', count: { $sum: 1 }, bytes: { $sum: '$size' } } }
+        ]),
+        MediaChunkModel.aggregate([
+          { $group: { _id: null, count: { $sum: 1 }, bytes: { $sum: { $binarySize: '$data' } } } }
+        ]),
+        SqliteSnapshotModel.findById('primary').select({ size: { $binarySize: '$data' }, updatedAt: 1 }).lean<{ size?: number; updatedAt?: Date }>(),
+        SocialTombstoneModel.countDocuments()
+      ]);
+
+      let eventsBytes = 0;
+      let socialBytes = 0;
+      for (const b of blobAgg || []) {
+        if (b._id === 'social') {
+          mongoStats.socialBlobsCount = b.count || 0;
+          socialBytes = b.bytes || 0;
+        } else {
+          mongoStats.eventsBlobsCount += b.count || 0;
+          eventsBytes += b.bytes || 0;
+        }
+      }
+      const chunksBytes = chunkAgg?.[0]?.bytes || 0;
+      const snapBytes = snapDoc?.size || 0;
+      mongoStats.eventsMB = Number((eventsBytes / (1024 * 1024)).toFixed(2));
+      mongoStats.socialMB = Number((socialBytes / (1024 * 1024)).toFixed(2));
+      mongoStats.chunksCount = chunkAgg?.[0]?.count || 0;
+      mongoStats.chunksMB = Number((chunksBytes / (1024 * 1024)).toFixed(2));
+      mongoStats.snapshotKB = Number((snapBytes / 1024).toFixed(1));
+      mongoStats.tombstonesCount = tombCount || 0;
+      mongoStats.totalUsedMB = Number(((eventsBytes + socialBytes + chunksBytes + snapBytes) / (1024 * 1024)).toFixed(2));
+    } catch (mErr: any) {
+      console.warn('Admin mongoStats warning:', mErr?.message || mErr);
+    }
+  }
 
   res.json({
     stats: {
@@ -3043,37 +3211,200 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), (req: R
       events: totalEvents.count,
       photosUploaded: totalMedia.count,
       totalStorageGB: (totalMedia.totalBytes / (1024 * 1024 * 1024)).toFixed(2),
+      totalStorageMB: Number((totalMedia.totalBytes / (1024 * 1024)).toFixed(1)),
       packageRevenueINR: revenue.packageRevenue,
       downloadRevenueINR: revenue.downloadRevenue,
-      paidPhotoDownloads: revenue.paidPhotoCount
+      paidPhotoDownloads: revenue.paidPhotoCount,
+      fcTipsRevenueINR: fcTipsAgg?.totalInr || 0
     },
+    socialStats: {
+      totalPosts: socialPostAgg?.totalPosts || 0,
+      vybesCount: socialPostAgg?.vybesCount || 0,
+      fitChecksCount: socialPostAgg?.fitChecksCount || 0,
+      totalMoments: activeMomentsAgg?.totalMoments || 0,
+      activeMoments: activeMomentsAgg?.activeMoments || 0,
+      commentsCount: commentsAgg?.count || 0,
+      messagesCount: messagesAgg?.count || 0,
+      totalGuestShares: guestSharesAgg?.total || 0,
+      activeGuestShares: guestSharesAgg?.active || 0,
+      fcTipsCount: fcTipsAgg?.count || 0,
+      fcTipsRevenueINR: fcTipsAgg?.totalInr || 0,
+      pendingPayoutsCount: payoutsAgg?.pendingCount || 0,
+      pendingPayoutsINR: payoutsAgg?.pendingInr || 0,
+      paidPayoutsINR: payoutsAgg?.paidInr || 0
+    },
+    mongoStats,
+    settings: getPlatformSettings(),
     users: usersList,
     events: eventsList,
     packages: packagesList,
     transactions: recentTransactions,
-    auditLogs
+    auditLogs,
+    payouts,
+    guestShares
   });
 });
 
 // Admin toggle user status (Suspend/Activate)
-app.patch('/api/v1/admin/users/:id/status', authMiddleware, requireRole('admin'), (req: Request, res: Response) => {
-  const { status } = req.body;
-  db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, req.params.id);
-  db.prepare(`
-    INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, reason)
-    VALUES (?, ?, 'USER_STATUS_CHANGE', 'USER', ?, ?)
-  `).run(`log_${Date.now()}`, req.user!.id, req.params.id, `Status updated to ${status}`);
+app.patch('/api/v1/admin/users/:id/status', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const targetId = String(req.params.id || '');
+  const status = String(req.body?.status || '').trim();
+  if (!['active', 'suspended'].includes(status)) {
+    return res.status(400).json({ error: 'Status must be active or suspended' });
+  }
+  if (targetId === req.user!.id && status === 'suspended') {
+    return res.status(400).json({ error: 'Cannot suspend your own active admin account' });
+  }
+  const target = db.prepare('SELECT id, name, role FROM users WHERE id = ?').get(targetId) as any;
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, targetId);
+  logAdminAudit(req.user!.id, 'USER_STATUS_CHANGE', 'USER', targetId, `${target.name} (${target.role}) status updated to ${status}`);
+  await flushDbSync();
   res.json({ success: true, status });
 });
 
-// Admin update package pricing or storage quota
-app.patch('/api/v1/admin/packages/:id', authMiddleware, requireRole('admin'), (req: Request, res: Response) => {
-  const { price, storage_quota_gb } = req.body;
-  db.prepare('UPDATE packages SET price = ?, storage_quota_gb = ? WHERE id = ?').run(price, storage_quota_gb, req.params.id);
+// Admin full user edit (Role, Studio Verification, Name, Password Reset)
+app.patch('/api/v1/admin/users/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const targetId = String(req.params.id || '');
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as any;
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  const { name, role, status, studioName, verificationStatus, newPassword } = req.body || {};
+  const updates: string[] = [];
+  const params: any[] = [];
+  const reasons: string[] = [];
+
+  if (typeof name === 'string' && name.trim()) {
+    updates.push('name = ?');
+    params.push(name.trim());
+    reasons.push(`name="${name.trim()}"`);
+  }
+  if (typeof role === 'string' && ['admin', 'photographer', 'customer', 'uploader'].includes(role.trim())) {
+    if (targetId === req.user!.id && role.trim() !== 'admin') {
+      return res.status(400).json({ error: 'Cannot demote your own active admin account' });
+    }
+    updates.push('role = ?');
+    params.push(role.trim());
+    reasons.push(`role=${role.trim()}`);
+  }
+  if (typeof status === 'string' && ['active', 'suspended'].includes(status.trim())) {
+    if (targetId === req.user!.id && status.trim() === 'suspended') {
+      return res.status(400).json({ error: 'Cannot suspend your own active admin account' });
+    }
+    updates.push('status = ?');
+    params.push(status.trim());
+    reasons.push(`status=${status.trim()}`);
+  }
+  if (typeof newPassword === 'string' && newPassword.trim()) {
+    if (newPassword.trim().length < 4) {
+      return res.status(400).json({ error: 'New password must be at least 4 characters' });
+    }
+    updates.push('password_hash = ?');
+    params.push(bcrypt.hashSync(newPassword.trim(), 10));
+    reasons.push('password reset by admin');
+  }
+
+  if (updates.length > 0) {
+    params.push(targetId);
+    db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+  }
+
+  const effectiveRole = typeof role === 'string' && role.trim() ? role.trim() : user.role;
+  if (effectiveRole === 'photographer' && (typeof studioName === 'string' || typeof verificationStatus === 'string')) {
+    const existingProfile = db.prepare('SELECT * FROM photographer_profiles WHERE user_id = ?').get(targetId) as any;
+    const nextStudio = typeof studioName === 'string' && studioName.trim() ? studioName.trim() : (existingProfile?.studio_name || `${user.name} Studio`);
+    const nextVerif = typeof verificationStatus === 'string' && ['verified', 'pending', 'rejected'].includes(verificationStatus.trim())
+      ? verificationStatus.trim()
+      : (existingProfile?.verification_status || 'verified');
+    if (existingProfile) {
+      db.prepare('UPDATE photographer_profiles SET studio_name = ?, verification_status = ? WHERE user_id = ?').run(nextStudio, nextVerif, targetId);
+    } else {
+      db.prepare('INSERT INTO photographer_profiles (user_id, studio_name, verification_status, business_details) VALUES (?, ?, ?, ?)').run(targetId, nextStudio, nextVerif, 'Configured by Platform Admin');
+    }
+    reasons.push(`studio=${nextStudio} (${nextVerif})`);
+  }
+
+  if (reasons.length === 0) {
+    return res.status(400).json({ error: 'No valid fields provided to update' });
+  }
+
+  logAdminAudit(req.user!.id, 'USER_ADMIN_UPDATE', 'USER', targetId, `Updated ${user.email}: ${reasons.join(', ')}`);
+  await flushDbSync();
+  res.json({ success: true, message: 'User account updated' });
+});
+
+// Admin delete user account
+app.delete('/api/v1/admin/users/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const targetId = String(req.params.id || '');
+  if (targetId === req.user!.id || targetId === 'usr_admin_1') {
+    return res.status(400).json({ error: 'Cannot delete primary or active admin account' });
+  }
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as any;
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM photographer_profiles WHERE user_id = ?').run(targetId);
+    db.prepare('DELETE FROM uploader_assignments WHERE uploader_user_id = ? OR assigned_by = ?').run(targetId, targetId);
+    db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ?').run(targetId);
+    db.prepare('DELETE FROM customer_event_invites WHERE customer_user_id = ? OR studio_user_id = ?').run(targetId, targetId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+  })();
+
+  logAdminAudit(req.user!.id, 'USER_DELETED', 'USER', targetId, `Deleted user ${target.name} (${target.email}, ${target.role})`);
+  await flushDbSync();
+  res.json({ success: true, deletedId: targetId });
+});
+
+// Admin create new hosting package
+app.post('/api/v1/admin/packages', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const { id, name, price, storage_quota_gb, file_limit, retention_days, active } = req.body || {};
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ error: 'Package name is required' });
+  }
+  const pkgId = String(id || `pkg_${uuidv4().slice(0, 6)}`).trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+  const numPrice = Math.max(0, Number(price) || 0);
+  const numQuota = Math.max(1, Number(storage_quota_gb) || 10);
+  const numFiles = Math.max(50, Math.round(Number(file_limit) || 500));
+  const numDays = Math.max(7, Math.round(Number(retention_days) || 90));
+  const isActive = active === false || active === 0 ? 0 : 1;
+
+  db.prepare(`
+    INSERT INTO packages (id, name, price, storage_quota_gb, file_limit, retention_days, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(pkgId, String(name).trim(), numPrice, numQuota, numFiles, numDays, isActive);
+
+  logAdminAudit(req.user!.id, 'PACKAGE_CREATED', 'PACKAGE', pkgId, `Created package "${String(name).trim()}" at ₹${numPrice} (${numQuota} GB)`);
+  await flushDbSync();
+  res.status(201).json({ success: true, id: pkgId });
+});
+
+// Admin update package pricing, quotas, limits, retention or active toggle
+app.patch('/api/v1/admin/packages/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const pkgId = String(req.params.id || '');
+  const existing = db.prepare('SELECT * FROM packages WHERE id = ?').get(pkgId) as any;
+  if (!existing) return res.status(404).json({ error: 'Package not found' });
+
+  const { name, price, storage_quota_gb, file_limit, retention_days, active } = req.body || {};
+  const nextName = typeof name === 'string' && name.trim() ? name.trim() : existing.name;
+  const nextPrice = price !== undefined && Number.isFinite(Number(price)) ? Math.max(0, Number(price)) : existing.price;
+  const nextQuota = storage_quota_gb !== undefined && Number.isFinite(Number(storage_quota_gb)) ? Math.max(1, Number(storage_quota_gb)) : existing.storage_quota_gb;
+  const nextFiles = file_limit !== undefined && Number.isFinite(Number(file_limit)) ? Math.max(50, Math.round(Number(file_limit))) : existing.file_limit;
+  const nextDays = retention_days !== undefined && Number.isFinite(Number(retention_days)) ? Math.max(7, Math.round(Number(retention_days))) : existing.retention_days;
+  const nextActive = active !== undefined ? (active === true || active === 1 || active === '1' ? 1 : 0) : existing.active;
+
+  db.prepare(`
+    UPDATE packages
+    SET name = ?, price = ?, storage_quota_gb = ?, file_limit = ?, retention_days = ?, active = ?
+    WHERE id = ?
+  `).run(nextName, nextPrice, nextQuota, nextFiles, nextDays, nextActive, pkgId);
+
+  logAdminAudit(req.user!.id, 'PACKAGE_UPDATED', 'PACKAGE', pkgId, `Updated "${nextName}": ₹${nextPrice}, ${nextQuota} GB, ${nextFiles} files, ${nextDays}d, active=${nextActive}`);
+  await flushDbSync();
   res.json({ success: true });
 });
 
-app.get('/api/v1/admin/events', authMiddleware, requireRole('admin'), (req: Request, res: Response) => {
+app.get('/api/v1/admin/events', authMiddleware, requireRole('admin'), (_req: Request, res: Response) => {
   const events = db.prepare(`
     SELECT e.*, u.name as photographer_name, p.name as package_name,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count
@@ -3086,10 +3417,305 @@ app.get('/api/v1/admin/events', authMiddleware, requireRole('admin'), (req: Requ
   res.json(events);
 });
 
-app.patch('/api/v1/admin/events/:id/status', authMiddleware, requireRole('admin'), (req: Request, res: Response) => {
-  const { status } = req.body;
-  db.prepare('UPDATE events SET status = ? WHERE id = ?').run(status, req.params.id);
+app.patch('/api/v1/admin/events/:id/status', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const eventId = String(req.params.id || '');
+  const status = String(req.body?.status || '').trim();
+  const evt = db.prepare('SELECT id, title FROM events WHERE id = ?').get(eventId) as any;
+  if (!evt) return res.status(404).json({ error: 'Event not found' });
+
+  db.prepare('UPDATE events SET status = ? WHERE id = ?').run(status, eventId);
+  logAdminAudit(req.user!.id, 'EVENT_STATUS_CHANGE', 'EVENT', eventId, `Event "${evt.title}" status updated to ${status}`);
+  await flushDbSync();
   res.json({ success: true, status });
+});
+
+// Admin reset customer gallery password on any event
+app.patch('/api/v1/admin/events/:id/reset-password', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const eventId = String(req.params.id || '');
+  const newPassword = String(req.body?.newPassword || '').trim();
+  if (newPassword.length < 4) {
+    return res.status(400).json({ error: 'Event password must be at least 4 characters' });
+  }
+  const evt = db.prepare('SELECT id, title FROM events WHERE id = ?').get(eventId) as any;
+  if (!evt) return res.status(404).json({ error: 'Event not found' });
+
+  const hash = bcrypt.hashSync(newPassword, 10);
+  db.prepare('UPDATE events SET customer_password_hash = ?, custom_password_set = 1 WHERE id = ?').run(hash, eventId);
+  logAdminAudit(req.user!.id, 'EVENT_PASSWORD_RESET', 'EVENT', eventId, `Reset client password for event "${evt.title}"`);
+  await flushDbSync();
+  res.json({ success: true, message: `Event password updated for "${evt.title}"` });
+});
+
+// Admin delete entire event + cascade cloud cleanup
+app.delete('/api/v1/admin/events/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const eventId = String(req.params.id || '');
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+
+  await reconcileEventMediaFromMongo(eventId, true);
+  const assets = db.prepare('SELECT object_key, thumbnail_key, preview_key, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId) as any[];
+  const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
+  for (const media of assets) {
+    cleanupMediaFiles(media);
+    blobRemovals.push(
+      { scope: 'events', bucket: 'originals', key: media.object_key },
+      { scope: 'events', bucket: 'thumbnails', key: media.thumbnail_key },
+      { scope: 'events', bucket: 'previews', key: media.preview_key },
+      { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
+    );
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM media_assets WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM uploader_assignments WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM guest_shares WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM customer_event_links WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM customer_event_invites WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
+  })();
+
+  await markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals);
+  await markGuestSharesDeletedInMongo({ event_id: eventId });
+  logAdminAudit(req.user!.id, 'EVENT_DELETED', 'EVENT', eventId, `Deleted event "${event.title}" (${assets.length} media assets removed)`);
+  await flushDbSync();
+
+  res.json({ success: true, deletedId: eventId, deletedAssets: assets.length });
+});
+
+// Admin list all guest share links across platform
+app.get('/api/v1/admin/guest-shares', authMiddleware, requireRole('admin'), async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await reconcileGuestSharesFromMongo();
+  const shares = db.prepare(`
+    SELECT gs.*, e.title as event_title, e.public_event_code, u.name as photographer_name
+    FROM guest_shares gs
+    LEFT JOIN events e ON gs.event_id = e.id
+    LEFT JOIN users u ON e.photographer_id = u.id
+    ORDER BY gs.created_at DESC
+    LIMIT 150
+  `).all();
+  res.json(shares);
+});
+
+// Admin Social & Vybe Reels Moderation Listing
+app.get('/api/v1/admin/social', authMiddleware, requireRole('admin'), (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const posts = db.prepare(`
+    SELECT sp.*,
+      (SELECT COUNT(*) FROM social_likes WHERE post_id = sp.id) as likes_count,
+      (SELECT COUNT(*) FROM social_comments WHERE post_id = sp.id) as comments_count,
+      (SELECT COUNT(*) FROM social_saves WHERE post_id = sp.id) as saves_count
+    FROM social_posts sp
+    ORDER BY sp.created_at DESC
+    LIMIT 100
+  `).all() as any[];
+
+  const moments = db.prepare(`
+    SELECT sm.*,
+      (SELECT COUNT(*) FROM social_moment_views WHERE moment_id = sm.id) as views_count
+    FROM social_moments sm
+    ORDER BY sm.created_at DESC
+    LIMIT 60
+  `).all() as any[];
+
+  res.json({
+    posts: posts.map(p => ({
+      ...p,
+      is_vybe: Boolean(p.is_vybe),
+      has_fit_check: Boolean(p.fit_check_meta),
+      thumbUrl: p.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${p.thumbnail_key}`
+        : p.preview_key
+          ? `/api/v1/storage/previews/${p.preview_key}`
+          : `/api/v1/storage/originals/${p.object_key}`
+    })),
+    moments: moments.map(m => ({
+      ...m,
+      isExpired: new Date(m.expires_at).getTime() <= Date.now(),
+      thumbUrl: m.thumbnail_key
+        ? `/api/v1/storage/thumbnails/${m.thumbnail_key}`
+        : m.preview_key
+          ? `/api/v1/storage/previews/${m.preview_key}`
+          : `/api/v1/storage/originals/${m.object_key}`
+    }))
+  });
+});
+
+// Admin remove social post / Vybe reel
+app.delete('/api/v1/admin/social/posts/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  if (!post) return res.status(404).json({ error: 'Social post not found' });
+
+  cleanupMediaFiles(post, 'social');
+  db.transaction(() => {
+    db.prepare('DELETE FROM social_comment_likes WHERE comment_id IN (SELECT id FROM social_comments WHERE post_id = ?)').run(post.id);
+    db.prepare('DELETE FROM social_comments WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_likes WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_saves WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_reposts WHERE post_id = ?').run(post.id);
+    db.prepare('DELETE FROM social_posts WHERE id = ?').run(post.id);
+  })();
+
+  if (!isMongoConnected()) await connectMongoDB();
+  feedPostsCache.clear();
+  momentsCache.clear();
+  await recordSocialDeletionInMongo('post', post.id);
+  const socialRemovals = collectSocialBlobRemovals(post);
+  await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
+  const previewChunks = socialRemovals.filter(r => r.bucket === 'previews' && r.key).map(r => String(r.key));
+  if (previewChunks.length > 0) await deleteMediaChunksFromMongo(previewChunks);
+  logAdminAudit(req.user!.id, 'SOCIAL_POST_MODERATION_DELETE', 'SOCIAL_POST', post.id, `Removed post by ${post.author_name}`);
+  await flushDbSync();
+
+  res.json({ success: true, deletedId: post.id });
+});
+
+// Admin remove social moment (story)
+app.delete('/api/v1/admin/social/moments/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) return res.status(404).json({ error: 'Moment not found' });
+
+  cleanupMediaFiles(m, 'social');
+  db.transaction(() => {
+    db.prepare('DELETE FROM social_moment_views WHERE moment_id = ?').run(m.id);
+    db.prepare('DELETE FROM social_moments WHERE id = ?').run(m.id);
+  })();
+
+  if (!isMongoConnected()) await connectMongoDB();
+  momentsCache.clear();
+  feedPostsCache.clear();
+  await recordSocialDeletionInMongo('moment', m.id);
+  const socialRemovals = collectSocialBlobRemovals(m);
+  await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
+  const previewChunks = socialRemovals.filter(r => r.bucket === 'previews' && r.key).map(r => String(r.key));
+  if (previewChunks.length > 0) await deleteMediaChunksFromMongo(previewChunks);
+  logAdminAudit(req.user!.id, 'SOCIAL_MOMENT_MODERATION_DELETE', 'SOCIAL_MOMENT', m.id, `Removed 24h moment by ${m.author_name}`);
+  await flushDbSync();
+
+  res.json({ success: true, deletedId: m.id });
+});
+
+// Admin manage FitCheck Creator Wallet Payouts
+app.get('/api/v1/admin/payouts', authMiddleware, requireRole('admin'), (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const payouts = db.prepare(`
+    SELECT cwp.*, u.name as creator_name, u.email as creator_email
+    FROM creator_wallet_payouts cwp
+    LEFT JOIN users u ON cwp.creator_key = u.id
+    ORDER BY cwp.created_at DESC
+    LIMIT 100
+  `).all();
+  res.json(payouts);
+});
+
+app.patch('/api/v1/admin/payouts/:id', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const payoutId = String(req.params.id || '');
+  const status = String(req.body?.status || '').trim();
+  if (!['requested', 'paid', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Payout status must be requested, paid, or rejected' });
+  }
+  const payout = db.prepare('SELECT * FROM creator_wallet_payouts WHERE id = ?').get(payoutId) as any;
+  if (!payout) return res.status(404).json({ error: 'Payout request not found' });
+
+  db.prepare('UPDATE creator_wallet_payouts SET status = ? WHERE id = ?').run(status, payoutId);
+  logAdminAudit(req.user!.id, 'CREATOR_PAYOUT_UPDATE', 'PAYOUT', payoutId, `Payout ₹${payout.amount_inr} (${payout.upi_id}) marked ${status}`);
+  await flushDbSync();
+  res.json({ success: true, status });
+});
+
+// Admin Global Platform Settings
+app.get('/api/v1/admin/settings', authMiddleware, requireRole('admin'), (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getPlatformSettings());
+});
+
+app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  ensureAppSettingsTable();
+  const {
+    defaultDownloadPrice,
+    maintenanceMode,
+    maintenanceMessage,
+    allowStudioSignup,
+    allowGuestSocial,
+    announcementBanner,
+    applyDownloadPriceToExisting
+  } = req.body || {};
+
+  const upsert = db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at)
+    VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+  `);
+
+  const changed: string[] = [];
+  if (defaultDownloadPrice !== undefined && Number.isFinite(Number(defaultDownloadPrice))) {
+    const cleanPrice = Math.max(0, Math.round(Number(defaultDownloadPrice) * 100) / 100);
+    upsert.run('default_download_price', String(cleanPrice));
+    changed.push(`downloadPrice=₹${cleanPrice}`);
+    if (applyDownloadPriceToExisting) {
+      db.prepare('UPDATE media_assets SET download_price = ?').run(cleanPrice);
+      changed.push('updated existing media prices');
+    }
+  }
+  if (maintenanceMode !== undefined) {
+    upsert.run('maintenance_mode', maintenanceMode ? 'true' : 'false');
+    changed.push(`maintenanceMode=${Boolean(maintenanceMode)}`);
+  }
+  if (maintenanceMessage !== undefined) {
+    upsert.run('maintenance_message', String(maintenanceMessage || '').trim());
+  }
+  if (allowStudioSignup !== undefined) {
+    upsert.run('allow_studio_signup', allowStudioSignup ? 'true' : 'false');
+    changed.push(`allowStudioSignup=${Boolean(allowStudioSignup)}`);
+  }
+  if (allowGuestSocial !== undefined) {
+    upsert.run('allow_guest_social', allowGuestSocial ? 'true' : 'false');
+    changed.push(`allowGuestSocial=${Boolean(allowGuestSocial)}`);
+  }
+  if (announcementBanner !== undefined) {
+    upsert.run('announcement_banner', String(announcementBanner || '').trim().slice(0, 300));
+    changed.push('updated announcement banner');
+  }
+
+  logAdminAudit(req.user!.id, 'PLATFORM_SETTINGS_UPDATED', 'SETTINGS', 'global', changed.join(', ') || 'Settings saved');
+  await flushDbSync();
+  res.json({ success: true, settings: getPlatformSettings() });
+});
+
+// Admin Cache Flush, Expired Cleanup & Cloud DB Sync
+app.post('/api/v1/admin/maintenance/cleanup', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  const expiredMoments = db.prepare(`SELECT * FROM social_moments WHERE datetime(expires_at) <= datetime('now')`).all() as any[];
+  const expiredMessages = db.prepare(`DELETE FROM social_messages WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')`).run();
+
+  const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
+  for (const m of expiredMoments) {
+    cleanupMediaFiles(m, 'social');
+    blobRemovals.push(...collectSocialBlobRemovals(m));
+    db.prepare('DELETE FROM social_moment_views WHERE moment_id = ?').run(m.id);
+    db.prepare('DELETE FROM social_moments WHERE id = ?').run(m.id);
+    await recordSocialDeletionInMongo('moment', m.id);
+  }
+
+  feedPostsCache.clear();
+  momentsCache.clear();
+  lastMediaReconcileAt.clear();
+
+  if (!isMongoConnected()) await connectMongoDB();
+  if (blobRemovals.length > 0) {
+    await markMediaAssetsDeletedInMongo({ id: '__none__' }, blobRemovals);
+    const chunkKeys = blobRemovals.filter(r => r.bucket === 'previews' && r.key).map(r => String(r.key));
+    if (chunkKeys.length > 0) await deleteMediaChunksFromMongo(chunkKeys);
+  }
+
+  logAdminAudit(req.user!.id, 'MAINTENANCE_CACHE_CLEANUP', 'SYSTEM', 'cloud', `Flushed caches & purged ${expiredMoments.length} expired moments`);
+  await flushDbSync();
+
+  res.json({
+    success: true,
+    purgedMoments: expiredMoments.length,
+    cleanedMessages: expiredMessages?.changes || 0,
+    message: `Cloud caches synced and ${expiredMoments.length} expired moment(s) cleaned.`
+  });
 });
 
 // ==========================================
