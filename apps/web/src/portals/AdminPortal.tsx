@@ -4,7 +4,7 @@ import {
   RefreshCw, Users, Sparkles, KeyRound,
   Edit3, Trash2, Film, Search, X, Plus,
   CreditCard, Layers, Database, Settings, HardDrive, Wallet,
-  CheckCircle2, AlertCircle, Menu, ChevronRight, Building2, User
+  CheckCircle2, Menu, ChevronRight, ChevronDown, Building2, User
 } from 'lucide-react';
 import { PasswordInput } from '../components/PasswordInput';
 
@@ -35,6 +35,8 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
   const [loadingDash, setLoadingDash] = useState(false);
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarScope, setSidebarScope] = useState<'all' | 'events' | 'social'>('all');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   // Search & Filters
   const [userSearch, setUserSearch] = useState('');
@@ -734,46 +736,99 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
     setMobileSidebarOpen(false);
   };
 
+  const toggleGroupCollapsed = (title: string) => {
+    setCollapsedGroups(prev => ({ ...prev, [title]: !prev[title] }));
+  };
+
+  const visibleSidebarGroups = sidebarGroups.filter(g => {
+    if (sidebarScope === 'events') {
+      return ['Command Center', 'PixLix Events', 'Users & Accounts', 'Payments & Pricing'].includes(g.title);
+    }
+    if (sidebarScope === 'social') {
+      return ['Command Center', 'Pixligram Social Media', 'Users & Accounts', 'Payments & Pricing'].includes(g.title);
+    }
+    return true;
+  });
+
   const renderSidebarNav = () => (
-    <nav className="space-y-4">
-      {sidebarGroups.map(group => (
-        <div key={group.title} className="space-y-1">
-          <div className="px-3 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-            {group.title}
-          </div>
-          {group.items.map(item => {
-            const Icon = item.icon;
-            const active = activeSection === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => selectSection(item.id)}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition-all text-left ${
-                  active
-                    ? 'bg-rose-600/20 text-rose-300 border border-rose-500/40 shadow-sm'
-                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0 truncate">
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-rose-400' : item.accent || 'text-slate-400'}`} />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {item.badge !== undefined && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono shrink-0 ${
-                      active
-                        ? 'bg-rose-500/30 text-rose-200'
-                        : 'bg-slate-950 text-slate-400 border border-slate-800'
-                    }`}
-                  >
-                    {item.badge}
+    <nav className="space-y-3.5">
+      {/* Quick Scope Switcher: All || Events || Social */}
+      <div className="p-1 rounded-xl bg-slate-950 border border-slate-800 grid grid-cols-3 gap-1 text-[11px] font-bold">
+        {[
+          { id: 'all', label: 'All' },
+          { id: 'events', label: 'Events' },
+          { id: 'social', label: 'Social' }
+        ].map(sc => (
+          <button
+            key={sc.id}
+            type="button"
+            onClick={() => {
+              setSidebarScope(sc.id as any);
+              if (sc.id === 'events' && !activeSection.startsWith('events') && activeSection !== 'guests') {
+                setActiveSection('events');
+              } else if (sc.id === 'social' && !activeSection.startsWith('social-')) {
+                setActiveSection('social-all');
+              } else if (sc.id === 'all') {
+                setActiveSection('overview');
+              }
+            }}
+            className={`py-1.5 rounded-lg transition-colors ${
+              sidebarScope === sc.id
+                ? 'bg-rose-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            {sc.label}
+          </button>
+        ))}
+      </div>
+
+      {visibleSidebarGroups.map(group => {
+        const isCollapsed = Boolean(collapsedGroups[group.title]);
+        return (
+          <div key={group.title} className="space-y-1">
+            <button
+              type="button"
+              onClick={() => toggleGroupCollapsed(group.title)}
+              className="w-full px-2.5 py-1 flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider text-slate-400 hover:text-white transition-colors"
+            >
+              <span>{group.title}</span>
+              {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            {!isCollapsed && group.items.map(item => {
+              const Icon = item.icon;
+              const active = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => selectSection(item.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition-all text-left ${
+                    active
+                      ? 'bg-rose-600/20 text-rose-300 border border-rose-500/40 shadow-sm'
+                      : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0 truncate">
+                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-rose-400' : item.accent || 'text-slate-400'}`} />
+                    <span className="truncate">{item.label}</span>
                   </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      ))}
+                  {item.badge !== undefined && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono shrink-0 ${
+                        active
+                          ? 'bg-rose-500/30 text-rose-200'
+                          : 'bg-slate-950 text-slate-400 border border-slate-800'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })}
     </nav>
   );
 
@@ -787,7 +842,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
         <div className="flex items-center gap-3">
           <button
             onClick={() => setMobileSidebarOpen(v => !v)}
-            className="lg:hidden p-2 rounded-xl bg-slate-800 text-white border border-slate-700"
+            className="md:hidden p-2 rounded-xl bg-slate-800 text-white border border-slate-700"
             aria-label="Toggle Admin Sidebar"
           >
             <Menu className="w-5 h-5" />
@@ -832,7 +887,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
 
       {/* Mobile Sidebar Drawer */}
       {mobileSidebarOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden bg-black/75 backdrop-blur-sm flex">
+        <div className="fixed inset-0 z-50 md:hidden bg-black/75 backdrop-blur-sm flex">
           <div className="w-72 max-w-[85vw] bg-slate-900 border-r border-slate-800 h-full p-4 overflow-y-auto space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <span className="text-sm font-extrabold text-white">Admin Navigation</span>
@@ -847,14 +902,14 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
       )}
 
       {/* Main Sidebar + Content Split */}
-      <div className="flex flex-col lg:flex-row gap-6 items-start">
-        {/* Desktop Left Sidebar */}
-        <aside className="hidden lg:block w-64 shrink-0 p-4 rounded-3xl bg-slate-900 border border-slate-800 sticky top-20 max-h-[calc(100vh-6rem)] overflow-y-auto dark-scroll">
+      <div className="flex flex-col md:flex-row gap-6 items-start">
+        {/* Desktop & Tablet Left Sidebar */}
+        <aside className="hidden md:block w-64 shrink-0 p-4 rounded-3xl bg-slate-900 border border-slate-800 sticky top-20 max-h-[calc(100vh-6rem)] overflow-y-auto dark-scroll">
           {renderSidebarNav()}
         </aside>
 
         {/* Mobile Quick Horizontal Section Bar */}
-        <div className="flex lg:hidden w-full gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+        <div className="flex md:hidden w-full gap-1.5 overflow-x-auto pb-1 no-scrollbar">
           {sidebarGroups.flatMap(g => g.items).map(item => (
             <button
               key={item.id}
