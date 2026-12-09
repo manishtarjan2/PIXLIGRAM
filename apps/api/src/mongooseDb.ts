@@ -290,6 +290,41 @@ export async function saveMediaBlobToMongo(
   }
 }
 
+export async function saveMediaBlobsBulk(
+  items: Array<{ scope: string; bucket: string; key: string; buffer: Buffer; contentType?: string }>
+): Promise<void> {
+  if (!isMongoConnected() || !items.length) return;
+  const now = new Date();
+  const ops: any[] = [];
+  for (const item of items) {
+    if (!item.buffer || item.buffer.length === 0 || item.buffer.length > MAX_MONGO_MEDIA_BYTES) continue;
+    const cleanKey = item.key.replace(/^.*[\\/]/, '');
+    const id = `${item.scope}/${item.bucket}/${cleanKey}`;
+    ops.push({
+      updateOne: {
+        filter: { _id: id },
+        update: {
+          $set: {
+            scope: item.scope,
+            bucket: item.bucket,
+            key: cleanKey,
+            contentType: item.contentType || 'application/octet-stream',
+            data: item.buffer,
+            updatedAt: now
+          }
+        },
+        upsert: true
+      }
+    });
+  }
+  if (ops.length === 0) return;
+  try {
+    await MediaBlobModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB media bulk save warning:', err?.message || err);
+  }
+}
+
 export async function loadMediaBlobFromMongo(
   bucket: string,
   key: string,

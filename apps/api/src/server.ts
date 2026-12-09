@@ -13,12 +13,12 @@ import qrcode from 'qrcode';
 
 import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
-import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo } from './media';
+import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo, PendingMongoBlob } from './media';
 import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
 
-import { connectMongoDB, isMongoConnected } from './mongooseDb';
+import { connectMongoDB, isMongoConnected, saveMediaBlobsBulk } from './mongooseDb';
 import { MailService } from './mailService';
 
 const app = express();
@@ -1479,7 +1479,23 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
   const targetFolder = (req.body.folder || 'All').trim() || 'All';
 
   const results: any[] = [];
-  const CONCURRENCY = 3;
+  const pendingInserts: Array<{
+    mediaId: string;
+    origKey: string;
+    originalFilename: string;
+    type: string;
+    resolvedMime: string;
+    finalSize: number;
+    width: number;
+    height: number;
+    duration: number;
+    thumbnailKey: string | null;
+    previewKey: string | null;
+    readyStreamKey: string | null;
+  }> = [];
+  const pendingBlobs: PendingMongoBlob[] = [];
+
+  const CONCURRENCY = 6;
   for (let i = 0; i < files.length; i += CONCURRENCY) {
     const chunk = files.slice(i, i + CONCURRENCY);
     const chunkResults = await Promise.all(
@@ -1495,7 +1511,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
           let inserted = false;
           let readyStreamKey: string | null = null;
 
-          const assetDetails = isVideo
+          const assetDetails: any = isVideo
             ? await MediaService.processVideo(file.path, file.originalname, posterFile?.path, meta, (compressedKey) => {
               readyStreamKey = compressedKey;
               if (inserted) {
@@ -1506,27 +1522,33 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
                 }
               }
             }, 'events')
-            : await MediaService.processImage(file.path, file.originalname, { scope: 'events' });
+            : await MediaService.processImage(file.path, file.originalname, { scope: 'events', deferMongoSync: true });
 
           // Ensure tmp cleanup
           fs.unlink(file.path, () => { });
           if (posterFile?.path) fs.unlink(posterFile.path, () => { });
 
+          if (Array.isArray(assetDetails.pendingBlobs) && assetDetails.pendingBlobs.length > 0) {
+            pendingBlobs.push(...assetDetails.pendingBlobs);
+          }
+
           const finalSize = assetDetails.originalSize || file.size;
           const resolvedMime = MediaService.getMimeType(file.originalname, file.mimetype);
 
-          db.prepare(`
-            INSERT INTO media_assets (
-              id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
-              width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0)
-          `).run(
-            mediaId, eventId, req.user!.id, assetDetails.objectKey, file.originalname,
-            isVideo ? 'video' : 'photo', resolvedMime, finalSize,
-            assetDetails.width, assetDetails.height, assetDetails.duration || 0,
-            assetDetails.thumbnailKey, assetDetails.previewKey, readyStreamKey, targetFolder
-          );
-          inserted = true;
+          pendingInserts.push({
+            mediaId,
+            origKey: assetDetails.objectKey,
+            originalFilename: file.originalname,
+            type: isVideo ? 'video' : 'photo',
+            resolvedMime,
+            finalSize,
+            width: assetDetails.width,
+            height: assetDetails.height,
+            duration: assetDetails.duration || 0,
+            thumbnailKey: assetDetails.thumbnailKey,
+            previewKey: assetDetails.previewKey,
+            readyStreamKey
+          });
 
           return {
             id: mediaId,
@@ -1553,9 +1575,33 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     results.push(...chunkResults);
   }
 
-  // Advance awaiting_payment/uploading event to ready if needed (keep published as published)
-  if (event.status === 'awaiting_payment' || event.status === 'uploading') {
-    db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
+  // Commit all media rows & status update in ONE transaction (single saveDb export instead of per-photo)
+  if (pendingInserts.length > 0 || event.status === 'awaiting_payment' || event.status === 'uploading') {
+    const insertStmt = db.prepare(`
+      INSERT INTO media_assets (
+        id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
+        width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0)
+    `);
+    db.transaction(() => {
+      for (const item of pendingInserts) {
+        insertStmt.run(
+          item.mediaId, eventId, req.user!.id, item.origKey, item.originalFilename,
+          item.type, item.resolvedMime, item.finalSize,
+          item.width, item.height, item.duration,
+          item.thumbnailKey, item.previewKey, item.readyStreamKey, targetFolder
+        );
+      }
+      if (event.status === 'awaiting_payment' || event.status === 'uploading') {
+        db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
+      }
+    })();
+  }
+
+  // Persist all thumbnails & previews for the batch in ONE MongoDB bulkWrite call
+  if (pendingBlobs.length > 0) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await saveMediaBlobsBulk(pendingBlobs);
   }
 
   res.json({ uploadedCount: results.filter(r => r.status === 'ready').length, items: results });

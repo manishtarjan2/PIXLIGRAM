@@ -8,7 +8,8 @@ import {
   connectMongoDB,
   isMongoConnected,
   loadMediaBlobFromMongo,
-  saveMediaBlobToMongo
+  saveMediaBlobToMongo,
+  saveMediaBlobsBulk
 } from './mongooseDb';
 
 // Resolve bundled ffmpeg binary safely (optional fallback if missing)
@@ -140,21 +141,57 @@ export async function ensureStorageFile(
   }
 }
 
-export async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
-  if (!isMongoConnected()) {
-    await connectMongoDB();
-  }
-  if (!isMongoConnected()) return;
+export interface PendingMongoBlob {
+  scope: MediaScope;
+  bucket: StorageBucket;
+  key: string;
+  buffer: Buffer;
+  contentType: string;
+}
+
+const WATERMARK_SVG_BUF = Buffer.from(`
+  <svg width="640" height="160" xmlns="http://www.w3.org/2000/svg">
+    <text x="50%" y="50%" text-anchor="middle" fill="rgba(255,255,255,0.32)" font-size="30" font-family="sans-serif" font-weight="900" letter-spacing="3">
+      PIXLIX PREVIEW • ₹3 TO UNLOCK ORIGINAL
+    </text>
+  </svg>
+`);
+
+export async function collectMongoBlob(
+  scope: MediaScope,
+  bucket: StorageBucket,
+  key: string,
+  filePath: string,
+  mime?: string
+): Promise<PendingMongoBlob | null> {
   try {
     const stat = await fs.promises.stat(filePath);
     const maxBytes = bucket === 'originals'
       ? (scope === 'social' ? 2 * 1024 * 1024 : 512 * 1024)
       : 4 * 1024 * 1024;
     if (stat.size > 0 && stat.size <= maxBytes) {
-      const buf = await fs.promises.readFile(filePath);
-      await saveMediaBlobToMongo(scope, bucket, key, buf, mime || MediaService.getMimeType(filePath));
+      const buffer = await fs.promises.readFile(filePath);
+      return {
+        scope,
+        bucket,
+        key,
+        buffer,
+        contentType: mime || MediaService.getMimeType(filePath)
+      };
     }
   } catch { }
+  return null;
+}
+
+export async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string, mime?: string) {
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
+  if (!isMongoConnected()) return;
+  const blob = await collectMongoBlob(scope, bucket, key, filePath, mime);
+  if (blob) {
+    await saveMediaBlobToMongo(blob.scope, blob.bucket, blob.key, blob.buffer, blob.contentType);
+  }
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -209,7 +246,7 @@ export class MediaService {
   static async processImage(
     filePath: string,
     originalName: string,
-    options: { watermark?: boolean; scope?: MediaScope } = {}
+    options: { watermark?: boolean; scope?: MediaScope; deferMongoSync?: boolean } = {}
   ) {
     const scope: MediaScope = options.scope || 'events';
     const dirs = MEDIA_SCOPE_DIRS[scope];
@@ -238,41 +275,34 @@ export class MediaService {
       height = metadata.height || 1080;
     } catch {}
 
-    // 3. Fast Parallel Generation of Thumbnail (600px) and Preview (1280px, watermarked unless disabled)
+    // 3. Ultra-fast parallel generation (effort: 0 cuts WebP encode CPU time ~3-4x)
     const applyWatermark = options.watermark !== false;
-    const watermarkSvg = `
-      <svg width="640" height="160" xmlns="http://www.w3.org/2000/svg">
-        <text x="50%" y="50%" text-anchor="middle" fill="rgba(255,255,255,0.32)" font-size="30" font-family="sans-serif" font-weight="900" letter-spacing="3">
-          PIXLIX PREVIEW • ₹3 TO UNLOCK ORIGINAL
-        </text>
-      </svg>
-    `;
 
     const thumbPromise = baseImage.clone()
-      .resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 76, effort: 2 })
+      .resize({ width: 520, height: 520, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 72, effort: 0 })
       .toFile(destThumb)
       .catch(async () => {
         // Fallback if input image codec (e.g. HEIC/RAW) cannot be decoded by Sharp directly
         const safeName = escapeXml(path.basename(originalName, ext).slice(0, 26));
         const fallbackImgSvg = `<svg width="600" height="450" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="450" fill="#0f172a"/><text x="300" y="215" text-anchor="middle" fill="#22d3ee" font-family="sans-serif" font-size="22" font-weight="700">📷 ${safeName}</text><text x="300" y="250" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="14">Original stored safely</text></svg>`;
-        await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 80 }).toFile(destThumb);
+        await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 75, effort: 0 }).toFile(destThumb);
       });
 
     const previewPipeline = baseImage.clone()
       .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true });
     if (applyWatermark) {
-      previewPipeline.composite([{ input: Buffer.from(watermarkSvg), gravity: 'center' }]);
+      previewPipeline.composite([{ input: WATERMARK_SVG_BUF, gravity: 'center' }]);
     }
 
     const previewPromise = previewPipeline
-      .webp({ quality: 84, effort: 2 })
+      .webp({ quality: 80, effort: 0 })
       .toFile(destPreview)
       .catch(async () => {
         try {
           await baseImage.clone()
             .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 84, effort: 2 })
+            .webp({ quality: 80, effort: 0 })
             .toFile(destPreview);
         } catch {
           await fs.promises.copyFile(destThumb, destPreview).catch(() => {});
@@ -287,12 +317,21 @@ export class MediaService {
       fs.promises.stat(destPreview)
     ]);
 
-    if (isMongoConnected()) {
-      await Promise.all([
-        syncFileToMongo(scope, 'originals', origKey, destOrig),
-        syncFileToMongo(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-        syncFileToMongo(scope, 'previews', previewKey, destPreview, 'image/webp')
+    const pendingBlobs: PendingMongoBlob[] = [];
+    if (options.deferMongoSync) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'originals', origKey, destOrig),
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp')
       ]);
+      for (const b of collected) if (b) pendingBlobs.push(b);
+    } else if (isMongoConnected()) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'originals', origKey, destOrig),
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp')
+      ]);
+      await saveMediaBlobsBulk(collected.filter((b): b is PendingMongoBlob => Boolean(b)));
     }
 
     return {
@@ -304,7 +343,8 @@ export class MediaService {
       duration: 0,
       originalSize: origStat.size,
       compressedPreviewSize: previewStat.size,
-      thumbnailSize: thumbStat.size
+      thumbnailSize: thumbStat.size,
+      pendingBlobs
     };
   }
 

@@ -11,7 +11,7 @@ export default async function handler(req: any, res: any) {
       if (!isMongoConnected()) {
         await connectMongoDB();
       }
-      await syncLatestFromMongoIfNewer(true);
+      await syncLatestFromMongoIfNewer(false);
     } else {
       await syncLatestFromMongoIfNewer(false);
     }

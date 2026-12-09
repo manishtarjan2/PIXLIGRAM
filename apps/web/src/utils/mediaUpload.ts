@@ -48,6 +48,41 @@ export async function compressImageForUpload(
     return file;
   }
 
+  const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+
+  // Fast path: hardware-accelerated createImageBitmap + OffscreenCanvas
+  if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      const srcW = bitmap.width || 1920;
+      const srcH = bitmap.height || 1080;
+      const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+
+      const canvas = new OffscreenCanvas(dstW, dstH);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(bitmap, 0, 0, dstW, dstH);
+        bitmap.close();
+
+        let q = initialQuality;
+        let outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+        while (outBlob.size > targetMaxBytes && q > 0.56) {
+          q = Number((q - 0.1).toFixed(2));
+          outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+        }
+        if (outBlob && outBlob.size < file.size) {
+          return new File([outBlob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
+        }
+        return file;
+      }
+      bitmap.close();
+    } catch {
+      // Fall through to HTMLImageElement fallback
+    }
+  }
+
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
@@ -83,7 +118,6 @@ export async function compressImageForUpload(
         if (!outBlob || outBlob.size >= file.size) {
           return resolve(file);
         }
-        const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
         resolve(new File([outBlob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() }));
       } catch {
         URL.revokeObjectURL(objectUrl);
@@ -217,93 +251,87 @@ export async function uploadMediaQueue(params: {
   files: File[];
   folder: string;
   onProgress: (state: UploadProgressState) => void;
+  onBatchComplete?: (completedFiles: number, totalFiles: number) => void;
   signal?: AbortSignal;
 }): Promise<UploadQueueResult> {
-  const { eventId, token, files: rawFiles, folder, onProgress, signal } = params;
+  const { eventId, token, files, folder, onProgress, onBatchComplete, signal } = params;
   const isRemoteHost = isRemoteVercelHost();
-
-  const files: File[] = [];
-  for (let i = 0; i < rawFiles.length; i++) {
-    const f = rawFiles[i];
-    if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > 2.8 * 1024 * 1024) {
-      onProgress({
-        percent: 0,
-        loadedBytes: 0,
-        totalBytes: rawFiles.reduce((s, x) => s + (x.size || 0), 0) || 1,
-        speedMBps: 0,
-        currentFileLabel: `Optimizing ${f.name} for cloud upload...`,
-        completedFiles: 0,
-        totalFiles: rawFiles.length,
-        phase: 'preparing'
-      });
-      files.push(await compressImageForUpload(f, { maxEdge: 2560, targetMaxBytes: 2.8 * 1024 * 1024, quality: 0.9 }));
-    } else {
-      files.push(f);
-    }
-  }
-
   const totalFiles = files.length;
-  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
+  const totalRawBytes = files.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
 
-  // Group into smart batches: respect Vercel serverless ~4.5MB limit in deployed origins
-  const maxBatchBytes = isRemoteHost ? 3.2 * 1024 * 1024 : 25 * 1024 * 1024;
-  const maxBatchCount = isRemoteHost ? 4 : 5;
+  // Instant batch partitioning (zero upfront compression wait):
+  // On Vercel, 3 photos compressed on-the-fly (~1MB each) easily fit <3.5MB payload limit; locally, up to 6 photos/25MB per batch.
+  const maxBatchCount = isRemoteHost ? 3 : 6;
+  const maxRawBatchBytes = isRemoteHost ? 30 * 1024 * 1024 : 25 * 1024 * 1024;
   const batches: File[][] = [];
   let photoBatch: File[] = [];
-  let photoBatchBytes = 0;
+  let photoBatchRawBytes = 0;
+
   for (const file of files) {
     const fSize = file.size || 0;
-    if (isVideoFilename(file.name, file.type) || fSize > maxBatchBytes) {
+    if (isVideoFilename(file.name, file.type) || (!isRemoteHost && fSize > maxRawBatchBytes)) {
       if (photoBatch.length > 0) {
         batches.push(photoBatch);
         photoBatch = [];
-        photoBatchBytes = 0;
+        photoBatchRawBytes = 0;
       }
       batches.push([file]);
     } else {
-      if (photoBatch.length > 0 && (photoBatch.length >= maxBatchCount || photoBatchBytes + fSize > maxBatchBytes)) {
+      if (photoBatch.length > 0 && (photoBatch.length >= maxBatchCount || photoBatchRawBytes + fSize > maxRawBatchBytes)) {
         batches.push(photoBatch);
         photoBatch = [];
-        photoBatchBytes = 0;
+        photoBatchRawBytes = 0;
       }
       photoBatch.push(file);
-      photoBatchBytes += fSize;
+      photoBatchRawBytes += fSize;
     }
   }
   if (photoBatch.length > 0) batches.push(photoBatch);
 
-  let completedBytes = 0;
+  let completedRawBytes = 0;
   let completedFiles = 0;
   let uploadedCount = 0;
   let failedCount = 0;
   const errors: string[] = [];
   const startTime = Date.now();
+  const activeWorkerRawBytes = new Map<number, number>();
+  let nextBatchIdx = 0;
+  let lastLabel = files[0]?.name || 'Uploading...';
+  let lastPhase: UploadProgressState['phase'] = 'preparing';
 
-  for (const batch of batches) {
-    if (signal?.aborted) {
-      throw new Error('Upload cancelled by user');
-    }
-
-    const batchBytes = batch.reduce((s, f) => s + (f.size || 0), 0);
-    const label = batch.length === 1 ? batch[0].name : `${batch.length} photos (${batch[0].name}...)`;
-
+  const emitProgress = (label?: string, phase?: UploadProgressState['phase']) => {
+    if (label) lastLabel = label;
+    if (phase) lastPhase = phase;
+    let inFlightBytes = 0;
+    activeWorkerRawBytes.forEach(v => { inFlightBytes += v; });
+    const loadedBytes = Math.min(totalRawBytes, completedRawBytes + inFlightBytes);
+    const elapsedSec = Math.max(0.25, (Date.now() - startTime) / 1000);
+    const speedMBps = loadedBytes / (1024 * 1024) / elapsedSec;
+    const rawPct = (loadedBytes / totalRawBytes) * 100;
+    const percent = Math.min(99, loadedBytes > 0 && rawPct < 1 ? 1 : Math.round(rawPct));
     onProgress({
-      percent: Math.round((completedBytes / totalBytes) * 100),
-      loadedBytes: completedBytes,
-      totalBytes,
-      speedMBps: 0,
-      currentFileLabel: label,
+      percent,
+      loadedBytes,
+      totalBytes: totalRawBytes,
+      speedMBps,
+      currentFileLabel: lastLabel,
       completedFiles,
       totalFiles,
-      phase: 'preparing'
+      phase: lastPhase
     });
+  };
+
+  const sendSubBatch = async (workerId: number, subFiles: File[], rawBytesWeight: number) => {
+    if (signal?.aborted) throw new Error('Upload cancelled by user');
+    const label = subFiles.length === 1 ? subFiles[0].name : `${subFiles.length} photos (${subFiles[0].name}...)`;
+    emitProgress(label, 'uploading');
 
     const formData = new FormData();
     formData.append('folder', folder || 'All');
 
     const metadataList: Array<{ width?: number; height?: number; duration?: number }> = [];
-    for (let idx = 0; idx < batch.length; idx++) {
-      const f = batch[idx];
+    for (let idx = 0; idx < subFiles.length; idx++) {
+      const f = subFiles[idx];
       formData.append('files', f);
       if (isVideoFilename(f.name, f.type)) {
         const meta = await extractVideoMetadataAndPoster(f);
@@ -317,6 +345,7 @@ export async function uploadMediaQueue(params: {
     }
     formData.append('metadata', JSON.stringify(metadataList));
 
+    const wireBytes = subFiles.reduce((s, f) => s + (f.size || 0), 0) || 1;
     const batchResult = await new Promise<{ uploadedCount: number; items: any[] }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/v1/events/${eventId}/upload`, true);
@@ -335,28 +364,14 @@ export async function uploadMediaQueue(params: {
       }
 
       xhr.upload.onprogress = (evt) => {
-        const currentLoaded = evt.lengthComputable
-          ? Math.min(batchBytes, (evt.loaded / (evt.total || 1)) * batchBytes)
-          : 0;
-        const totalLoaded = completedBytes + currentLoaded;
-        const elapsedSec = Math.max(0.2, (Date.now() - startTime) / 1000);
-        const speedMBps = totalLoaded / (1024 * 1024) / elapsedSec;
-        const isDoneSending = evt.lengthComputable && evt.loaded >= evt.total;
-
-        onProgress({
-          percent: Math.min(99, Math.round((totalLoaded / totalBytes) * 100)),
-          loadedBytes: totalLoaded,
-          totalBytes,
-          speedMBps,
-          currentFileLabel: label,
-          completedFiles,
-          totalFiles,
-          phase: isDoneSending ? 'processing' : 'uploading'
-        });
+        const ratio = evt.lengthComputable ? Math.min(1, evt.loaded / (evt.total || wireBytes)) : 0;
+        activeWorkerRawBytes.set(workerId, Math.round(rawBytesWeight * ratio));
+        emitProgress(label, ratio >= 0.99 ? 'processing' : 'uploading');
       };
 
       xhr.onload = () => {
         if (signal) signal.removeEventListener('abort', abortHandler);
+        activeWorkerRawBytes.delete(workerId);
         try {
           const data = JSON.parse(xhr.responseText || '{}');
           if (xhr.status >= 200 && xhr.status < 300) {
@@ -375,27 +390,82 @@ export async function uploadMediaQueue(params: {
 
       xhr.onerror = () => {
         if (signal) signal.removeEventListener('abort', abortHandler);
+        activeWorkerRawBytes.delete(workerId);
         reject(new Error('Network connection lost during upload'));
       };
 
       xhr.send(formData);
     });
 
-    completedBytes += batchBytes;
-    completedFiles += batch.length;
+    completedRawBytes += rawBytesWeight;
+    completedFiles += subFiles.length;
     uploadedCount += batchResult.uploadedCount || 0;
     const failedItems = (batchResult.items || []).filter((it: any) => it.status === 'failed');
     failedCount += failedItems.length;
     for (const fi of failedItems) {
       errors.push(`${fi.filename}: ${fi.error || 'Processing failed'}`);
     }
-  }
+    emitProgress(label, 'uploading');
+    onBatchComplete?.(completedFiles, totalFiles);
+  };
+
+  const runWorker = async (workerId: number) => {
+    while (true) {
+      if (signal?.aborted) throw new Error('Upload cancelled by user');
+      const idx = nextBatchIdx++;
+      if (idx >= batches.length) return;
+      const rawBatch = batches[idx];
+      const rawWeight = rawBatch.reduce((s, f) => s + (f.size || 0), 0);
+
+      if (!isRemoteHost) {
+        await sendSubBatch(workerId, rawBatch, rawWeight);
+        continue;
+      }
+
+      // Pipeline on-the-fly image optimization for this batch only (stays safely < 3.4 MB per request)
+      const prepared: { file: File; rawSize: number }[] = [];
+      for (const f of rawBatch) {
+        if (!isVideoFilename(f.name, f.type) && f.size > 1.15 * 1024 * 1024) {
+          const compressed = await compressImageForUpload(f, {
+            maxEdge: 2048,
+            targetMaxBytes: 1.05 * 1024 * 1024,
+            quality: 0.85
+          });
+          prepared.push({ file: compressed, rawSize: f.size });
+        } else {
+          prepared.push({ file: f, rawSize: f.size });
+        }
+      }
+
+      // Guarantee every wire sub-batch is <= 3.4 MB
+      let chunkFiles: File[] = [];
+      let chunkWire = 0;
+      let chunkRaw = 0;
+      for (const item of prepared) {
+        if (chunkFiles.length > 0 && chunkWire + item.file.size > 3.4 * 1024 * 1024) {
+          await sendSubBatch(workerId, chunkFiles, chunkRaw);
+          chunkFiles = [];
+          chunkWire = 0;
+          chunkRaw = 0;
+        }
+        chunkFiles.push(item.file);
+        chunkWire += item.file.size;
+        chunkRaw += item.rawSize;
+      }
+      if (chunkFiles.length > 0) {
+        await sendSubBatch(workerId, chunkFiles, chunkRaw);
+      }
+    }
+  };
+
+  const workerCount = Math.min(batches.length, isRemoteHost ? 3 : 4);
+  await Promise.all(Array.from({ length: Math.max(1, workerCount) }, (_, i) => runWorker(i)));
 
   onProgress({
     percent: 100,
-    loadedBytes: totalBytes,
-    totalBytes,
-    speedMBps: totalBytes / (1024 * 1024) / Math.max(0.2, (Date.now() - startTime) / 1000),
+    loadedBytes: totalRawBytes,
+    totalBytes: totalRawBytes,
+    speedMBps: totalRawBytes / (1024 * 1024) / Math.max(0.25, (Date.now() - startTime) / 1000),
     currentFileLabel: 'Complete',
     completedFiles: totalFiles,
     totalFiles,

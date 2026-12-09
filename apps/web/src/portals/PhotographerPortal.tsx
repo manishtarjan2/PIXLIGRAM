@@ -430,12 +430,20 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     });
 
     try {
+      let lastLiveRefreshAt = 0;
       const result = await uploadMediaQueue({
         eventId,
         token,
         files: uploadFiles,
         folder,
         onProgress: setUploadProgress,
+        onBatchComplete: (done, total) => {
+          const now = Date.now();
+          if (done < total && now - lastLiveRefreshAt >= 4000) {
+            lastLiveRefreshAt = now;
+            fetchMediaForEvent(eventId);
+          }
+        },
         signal: controller.signal
       });
       if (result.failedCount > 0) {
