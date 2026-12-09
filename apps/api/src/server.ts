@@ -496,15 +496,26 @@ app.post('/api/v1/auth/login', (req: Request, res: Response) => {
   if (user.role === 'photographer') {
     studioProfile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(user.id);
   } else if (user.role === 'customer') {
-    const evt = db.prepare('SELECT * FROM events WHERE customer_user_id = ? ORDER BY created_at DESC LIMIT 1').get(user.id) as any;
+    const evt = db.prepare(`
+      SELECT e.*, p.name as package_name, p.retention_days as package_retention_days
+      FROM events e
+      LEFT JOIN packages p ON e.package_id = p.id
+      WHERE e.customer_user_id = ?
+      ORDER BY e.created_at DESC LIMIT 1
+    `).get(user.id) as any;
     if (evt && evt.status !== 'suspended') {
+      const custVal = computeEventValidity(evt);
       customerEvent = {
         id: evt.id,
         publicCode: evt.public_event_code,
         title: evt.title,
         eventDate: evt.event_date,
         venue: evt.venue,
-        status: evt.status
+        status: evt.status,
+        packageName: evt.package_name || 'Standard',
+        retentionDays: custVal.retentionDays,
+        expiresAt: custVal.expiresAt,
+        remainingDays: custVal.remainingDays
       };
     }
   }
@@ -905,6 +916,31 @@ function attachEventInviteMeta(ev: any) {
 
 const EVENT_COVER_KEY_SQL = `COALESCE(NULLIF(e.cover_thumbnail_key, ''), (SELECT thumbnail_key FROM media_assets WHERE event_id = e.id AND thumbnail_key IS NOT NULL AND thumbnail_key != '' ORDER BY CASE WHEN type = 'photo' THEN 0 ELSE 1 END, created_at DESC LIMIT 1))`;
 
+function computeEventValidity(evt: {
+  created_at?: string | null;
+  retention_until?: string | null;
+  retention_days?: number | null;
+  package_retention_days?: number | null;
+}) {
+  const retentionDays = Number(evt.package_retention_days ?? evt.retention_days ?? 180) || 180;
+  let expiresAtDate: Date | null = null;
+  if (evt.retention_until) {
+    const parsed = new Date(evt.retention_until);
+    if (!Number.isNaN(parsed.getTime())) expiresAtDate = parsed;
+  }
+  if (!expiresAtDate) {
+    const baseMs = evt.created_at ? new Date(evt.created_at).getTime() : Date.now();
+    const validBase = Number.isFinite(baseMs) ? baseMs : Date.now();
+    expiresAtDate = new Date(validBase + retentionDays * 86400_000);
+  }
+  const remainingDays = Math.max(0, Math.ceil((expiresAtDate.getTime() - Date.now()) / 86400_000));
+  return {
+    retentionDays,
+    expiresAt: expiresAtDate.toISOString(),
+    remainingDays
+  };
+}
+
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   await reconcileEventMediaFromMongo();
   const events = db.prepare(`
@@ -922,7 +958,15 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
     ORDER BY e.created_at DESC
   `).all(req.user!.id) as any[];
 
-  res.json(events.map(ev => attachEventInviteMeta(ev)));
+  res.json(events.map(ev => {
+    const validity = computeEventValidity(ev);
+    return attachEventInviteMeta({
+      ...ev,
+      retention_days: validity.retentionDays,
+      expires_at: validity.expiresAt,
+      remaining_days: validity.remainingDays
+    });
+  }));
 });
 
 app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographer'), (req: Request, res: Response) => {
@@ -2417,7 +2461,7 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
   await reconcileEventMediaFromMongo();
   const userId = req.user!.id;
   const events = db.prepare(`
-    SELECT e.*,
+    SELECT e.*, p.name as package_name, p.retention_days as package_retention_days, p.storage_quota_gb as package_storage_gb,
       COALESCE(cel.linked_at, e.created_at) as linked_at,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id) as media_count,
       (SELECT COUNT(*) FROM media_assets WHERE event_id = e.id AND type = 'photo') as photo_count,
@@ -2425,24 +2469,33 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
       COALESCE(NULLIF(e.cover_thumbnail_key, ''), (SELECT COALESCE(thumbnail_key, preview_key) FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_key,
       COALESCE(CASE WHEN NULLIF(e.cover_thumbnail_key, '') IS NOT NULL THEN 'thumbnails' END, (SELECT CASE WHEN thumbnail_key IS NOT NULL THEN 'thumbnails' ELSE 'previews' END FROM media_assets WHERE event_id = e.id ORDER BY created_at DESC LIMIT 1)) as cover_folder
     FROM events e
+    LEFT JOIN packages p ON e.package_id = p.id
     LEFT JOIN customer_event_links cel ON cel.event_id = e.id AND cel.customer_user_id = ?
     WHERE (cel.customer_user_id = ? OR e.customer_user_id = ?) AND e.status != 'suspended'
     ORDER BY linked_at DESC
   `).all(userId, userId, userId) as any[];
 
-  res.json(events.map(e => ({
-    id: e.id,
-    publicCode: e.public_event_code,
-    title: e.title,
-    eventDate: e.event_date,
-    venue: e.venue,
-    status: e.status,
-    linked_at: e.linked_at,
-    media_count: e.media_count || 0,
-    photo_count: e.photo_count || 0,
-    video_count: e.video_count || 0,
-    coverUrl: e.cover_key ? `/api/v1/storage/${e.cover_folder}/${e.cover_key}` : null
-  })));
+  res.json(events.map(e => {
+    const validity = computeEventValidity(e);
+    return {
+      id: e.id,
+      publicCode: e.public_event_code,
+      title: e.title,
+      eventDate: e.event_date,
+      venue: e.venue,
+      status: e.status,
+      linked_at: e.linked_at,
+      packageName: e.package_name || 'Standard',
+      packageStorageGb: e.package_storage_gb || 50,
+      retentionDays: validity.retentionDays,
+      expiresAt: validity.expiresAt,
+      remainingDays: validity.remainingDays,
+      media_count: e.media_count || 0,
+      photo_count: e.photo_count || 0,
+      video_count: e.video_count || 0,
+      coverUrl: e.cover_key ? `/api/v1/storage/${e.cover_folder}/${e.cover_key}` : null
+    };
+  }));
 });
 
 // List Pending Event Gallery Invitations Sent via @username
@@ -2590,14 +2643,20 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
   // If user entered email instead of code:
   if (cleanCode.includes('@')) {
     event = db.prepare(`
-      SELECT e.* FROM events e 
+      SELECT e.*, p.name as package_name, p.retention_days as package_retention_days FROM events e 
+      LEFT JOIN packages p ON e.package_id = p.id
       JOIN users u ON e.customer_user_id = u.id 
       WHERE LOWER(u.email) = ? 
       ORDER BY e.created_at DESC LIMIT 1
     `).get(cleanCode.toLowerCase()) as any;
   }
   if (!event) {
-    event = db.prepare('SELECT * FROM events WHERE UPPER(public_event_code) = ?').get(cleanCode) as any;
+    event = db.prepare(`
+      SELECT e.*, p.name as package_name, p.retention_days as package_retention_days
+      FROM events e
+      LEFT JOIN packages p ON e.package_id = p.id
+      WHERE UPPER(e.public_event_code) = ?
+    `).get(cleanCode) as any;
   }
 
   if (!event) {
@@ -2626,6 +2685,7 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
     eventId: event.id
   });
 
+  const custValidity = computeEventValidity(event);
   res.json({
     token,
     event: {
@@ -2634,7 +2694,11 @@ app.post('/api/v1/customer/event-login', (req: Request, res: Response) => {
       title: event.title,
       eventDate: event.event_date,
       venue: event.venue,
-      status: event.status
+      status: event.status,
+      packageName: event.package_name || 'Standard',
+      retentionDays: custValidity.retentionDays,
+      expiresAt: custValidity.expiresAt,
+      remainingDays: custValidity.remainingDays
     }
   });
 });
@@ -2830,9 +2894,12 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
   const tokenParam = String(req.params.token || '').trim();
   await reconcileGuestSharesFromMongo({ token: tokenParam });
   const share = db.prepare(`
-    SELECT gs.*, e.title as event_title, e.event_date, e.venue, e.status as event_status
+    SELECT gs.*, e.title as event_title, e.event_date, e.venue, e.status as event_status,
+      e.created_at as event_created_at, e.retention_until as event_retention_until,
+      p.retention_days as package_retention_days
     FROM guest_shares gs
     JOIN events e ON gs.event_id = e.id
+    LEFT JOIN packages p ON e.package_id = p.id
     WHERE gs.token = ?
   `).get(tokenParam) as any;
 
@@ -2873,12 +2940,27 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     (m.type === 'video' && canViewVideos)
   );
 
+  const galleryValidity = computeEventValidity({
+    created_at: share.event_created_at,
+    retention_until: share.event_retention_until,
+    package_retention_days: share.package_retention_days
+  });
+  const inviteExpiresMs = share.expires_at ? new Date(share.expires_at).getTime() : NaN;
+  const galleryExpiresMs = new Date(galleryValidity.expiresAt).getTime();
+  const effectiveExpiresMs = Number.isFinite(inviteExpiresMs)
+    ? Math.min(inviteExpiresMs, galleryExpiresMs)
+    : galleryExpiresMs;
+  const effectiveRemainingDays = Math.max(0, Math.ceil((effectiveExpiresMs - Date.now()) / 86400_000));
+
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     event: {
       title: share.event_title,
       eventDate: share.event_date,
-      venue: share.venue
+      venue: share.venue,
+      expiresAt: new Date(effectiveExpiresMs).toISOString(),
+      remainingDays: effectiveRemainingDays,
+      retentionDays: galleryValidity.retentionDays
     },
     permissions: {
       canViewPhotos,

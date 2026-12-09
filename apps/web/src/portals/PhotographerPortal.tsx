@@ -1016,7 +1016,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                       <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <span className="text-slate-500 block text-[9px] uppercase font-bold">Package ({evt.package_storage_gb || 50} GB)</span>
+                            <span className="text-slate-500 block text-[9px] uppercase font-bold">
+                              Package ({evt.package_storage_gb || 50} GB • {evt.retention_days || evt.package_retention_days || 180} days)
+                            </span>
                             <span className="text-slate-300 font-semibold text-[11px] block truncate">{evt.package_name || 'Standard'}</span>
                           </div>
                           <div className="text-right shrink-0">
@@ -1034,14 +1036,18 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
                           const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
                           const pctLabel = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
+                          const retDays = Number(evt.retention_days ?? evt.package_retention_days ?? 180);
+                          const remDays = evt.remaining_days !== undefined
+                            ? Number(evt.remaining_days)
+                            : Math.max(0, Math.ceil((((evt.created_at ? new Date(evt.created_at).getTime() : Date.now()) + retDays * 86400000) - Date.now()) / 86400000));
                           return (
                             <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-slate-400">
-                                  Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB
+                                  Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB ({pctLabel}%)
                                 </span>
-                                <span className={`font-mono font-bold ${pct >= 90 ? 'text-rose-400' : pct >= 75 ? 'text-amber-400' : 'text-cyan-400'}`}>
-                                  {pctLabel}% full
+                                <span className={`font-mono font-bold ${remDays === 0 ? 'text-rose-400' : remDays <= 3 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                  {remDays === 0 ? 'Expired' : `${remDays} ${remDays === 1 ? 'day' : 'days'} left`}
                                 </span>
                               </div>
                               <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
@@ -1363,7 +1369,10 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                     <span>📍 {selectedEventWorkspace.venue || 'No venue'}</span>
                     <span>📅 {selectedEventWorkspace.event_date}</span>
                     <span className="hidden sm:inline">
-                      📦 {selectedEventWorkspace.package_name || 'Standard Tier'} ({selectedEventWorkspace.package_storage_gb || 50} GB)
+                      📦 {selectedEventWorkspace.package_name || 'Standard Tier'} ({selectedEventWorkspace.package_storage_gb || 50} GB •{' '}
+                      {selectedEventWorkspace.remaining_days !== undefined
+                        ? `${selectedEventWorkspace.remaining_days} ${selectedEventWorkspace.remaining_days === 1 ? 'day' : 'days'} valid`
+                        : `${selectedEventWorkspace.package_retention_days || 180} days plan`})
                     </span>
                   </div>
                 </div>
@@ -2420,7 +2429,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           <div className="text-sm font-black text-emerald-400">₹{p.price}</div>
                           <div className="text-[10px] text-slate-400 font-mono border-t border-slate-800/80 pt-1.5 flex items-center justify-between">
                             <span className="text-cyan-300 font-bold">{p.storage_quota_gb} GB</span>
-                            <span>{p.file_limit} files • {p.retention_days}d</span>
+                            <span>{p.file_limit} files • {p.retention_days} days</span>
                           </div>
                         </button>
                       );

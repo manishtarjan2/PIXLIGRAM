@@ -608,13 +608,26 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
                       </div>
 
                       <div className="p-4 flex flex-col gap-3 flex-1 justify-between">
-                        <div className="flex items-center gap-3 text-xs text-slate-400">
-                          <span className="inline-flex items-center gap-1">
-                            <ImageIcon className="w-3.5 h-3.5 text-cyan-400" /> {evt.photo_count ?? 0} Photos
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Film className="w-3.5 h-3.5 text-purple-400" /> {evt.video_count ?? 0} Videos
-                          </span>
+                        <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                          <div className="flex items-center gap-3">
+                            <span className="inline-flex items-center gap-1">
+                              <ImageIcon className="w-3.5 h-3.5 text-cyan-400" /> {evt.photo_count ?? 0} Photos
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <Film className="w-3.5 h-3.5 text-purple-400" /> {evt.video_count ?? 0} Videos
+                            </span>
+                          </div>
+                          {evt.remainingDays !== undefined && (
+                            <span className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold border ${
+                              evt.remainingDays === 0
+                                ? 'bg-rose-950/70 text-rose-300 border-rose-800'
+                                : evt.remainingDays <= 3
+                                  ? 'bg-amber-950/70 text-amber-300 border-amber-800'
+                                  : 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                            }`}>
+                              {evt.remainingDays === 0 ? 'Expired' : `Valid ${evt.remainingDays} ${evt.remainingDays === 1 ? 'day' : 'days'}`}
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2">
@@ -679,10 +692,25 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
             </span>
           </div>
           <h2 className="text-3xl sm:text-4xl font-extrabold text-white mt-2 tracking-tight">{session.event.title}</h2>
-          <p className="text-sm text-slate-400 mt-1 flex items-center gap-2">
+          <p className="text-sm text-slate-400 mt-1 flex flex-wrap items-center gap-2">
             <span>📍 {session.event.venue || 'Jaipur'}</span>
             <span>•</span>
             <span>📅 {session.event.eventDate}</span>
+            {session.event.remainingDays !== undefined && (
+              <>
+                <span>•</span>
+                <span className={`px-2 py-0.5 rounded-md text-xs font-mono font-bold border ${
+                  session.event.remainingDays === 0
+                    ? 'bg-rose-950 text-rose-300 border-rose-800'
+                    : session.event.remainingDays <= 3
+                      ? 'bg-amber-950 text-amber-300 border-amber-800'
+                      : 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
+                }`}>
+                  ⏳ {session.event.remainingDays === 0 ? 'Gallery Expired' : `Valid ${session.event.remainingDays} ${session.event.remainingDays === 1 ? 'day' : 'days'} left`}
+                  {session.event.expiresAt ? ` (until ${new Date(session.event.expiresAt).toLocaleDateString()})` : ''}
+                </span>
+              </>
+            )}
           </p>
         </div>
 

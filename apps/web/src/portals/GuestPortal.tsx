@@ -658,9 +658,23 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       {/* 1. Guest Event Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-6 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl">
         <div>
-          <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-950 border border-emerald-800 text-emerald-300 uppercase tracking-wider">
-            Verified Guest Invitation
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-950 border border-emerald-800 text-emerald-300 uppercase tracking-wider">
+              Verified Guest Invitation
+            </span>
+            {guestData.event.remainingDays !== undefined && (
+              <span className={`px-2.5 py-0.5 rounded text-[11px] font-mono font-bold border ${
+                guestData.event.remainingDays === 0
+                  ? 'bg-rose-950 border-rose-800 text-rose-300'
+                  : guestData.event.remainingDays <= 3
+                    ? 'bg-amber-950 border-amber-800 text-amber-300'
+                    : 'bg-cyan-950 border-cyan-800 text-cyan-300'
+              }`}>
+                ⏳ Valid {guestData.event.remainingDays} {guestData.event.remainingDays === 1 ? 'day' : 'days'} left
+                {guestData.event.expiresAt ? ` • Until ${new Date(guestData.event.expiresAt).toLocaleDateString()}` : ''}
+              </span>
+            )}
+          </div>
           <h2 className="text-2xl sm:text-3xl font-extrabold text-white mt-1.5">{guestData.event.title}</h2>
           <p className="text-xs text-slate-400 mt-0.5">📍 {guestData.event.venue} • 📅 {guestData.event.eventDate}</p>
         </div>
