@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import sharp from 'sharp';
 import { db } from './db';
-import { MEDIA_SCOPE_DIRS, collectMongoBlob, PendingMongoBlob } from './media';
+import { MEDIA_SCOPE_DIRS, collectMongoBlob, PendingMongoBlob, buildWatermarkSvg } from './media';
 import { isMongoConnected, saveMediaBlobsBulk } from './mongooseDb';
 
 const SAMPLE_PHOTOS = [
@@ -66,35 +66,14 @@ export async function generateDemoMediaAssets() {
         </svg>
       `;
 
-      const svgPreview = `
-        <svg width="1200" height="800" xmlns="http://www.w3.org/2000/svg">
-          <defs>
-            <linearGradient id="gp${i}" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stop-color="#0f172a" />
-              <stop offset="50%" stop-color="${item.color}" stop-opacity="0.6"/>
-              <stop offset="100%" stop-color="#020617" />
-            </linearGradient>
-          </defs>
-          <rect width="100%" height="100%" fill="url(#gp${i})" />
-          <text x="600" y="380" font-family="sans-serif" font-size="52" font-weight="bold" fill="#ffffff" text-anchor="middle">
-            ${item.text}
-          </text>
-          <g transform="rotate(-25 600 400)">
-            <rect x="80" y="345" width="1040" height="105" fill="rgba(0,0,0,0.62)" rx="12"/>
-            <text x="600" y="395" font-family="Arial, Helvetica, sans-serif" font-size="38" font-weight="900" fill="rgba(255,255,255,0.85)" text-anchor="middle" letter-spacing="8">
-              PIXLIGRAM
-            </text>
-            <text x="600" y="432" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="rgba(226,232,240,0.75)" text-anchor="middle" letter-spacing="4">
-              PREVIEW - RS 3 TO DOWNLOAD
-            </text>
-          </g>
-        </svg>
-      `;
-
       try {
         await sharp(Buffer.from(svgOriginal)).jpeg({ quality: 90 }).toFile(destOrig);
-        await sharp(Buffer.from(svgPreview)).webp({ quality: 75 }).toFile(destPreview);
-        await sharp(destPreview).resize({ width: 400 }).webp({ quality: 70 }).toFile(destThumb);
+        await sharp(destOrig).resize({ width: 520 }).webp({ quality: 72 }).toFile(destThumb);
+        const prevResized = await sharp(destOrig).resize({ width: 1200, height: 800, fit: 'inside' }).toBuffer({ resolveWithObject: true });
+        await sharp(prevResized.data)
+          .composite([{ input: buildWatermarkSvg(prevResized.info.width, prevResized.info.height), gravity: 'center' }])
+          .webp({ quality: 80 })
+          .toFile(destPreview);
       } catch (err) {
         console.warn(`Demo media sharp generation skipped for ${item.name}:`, err);
       }
