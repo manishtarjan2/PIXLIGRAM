@@ -3,7 +3,8 @@ import path from 'path';
 import fs from 'fs';
 import sharp from 'sharp';
 import { db } from './db';
-import { MEDIA_SCOPE_DIRS } from './media';
+import { MEDIA_SCOPE_DIRS, collectMongoBlob, PendingMongoBlob } from './media';
+import { isMongoConnected, saveMediaBlobsBulk } from './mongooseDb';
 
 const SAMPLE_PHOTOS = [
   { name: 'Haldi_Ceremony_Rituals_01.jpg', tag: 'Haldi', color: '#f59e0b', text: 'Haldi Ceremony' },
@@ -26,6 +27,8 @@ export async function generateDemoMediaAssets() {
       }
     } catch { }
   }
+
+  const pendingDemoBlobs: PendingMongoBlob[] = [];
 
   for (let i = 0; i < SAMPLE_PHOTOS.length; i++) {
     const item = SAMPLE_PHOTOS[i];
@@ -77,9 +80,12 @@ export async function generateDemoMediaAssets() {
             ${item.text}
           </text>
           <g transform="rotate(-25 600 400)">
-            <rect x="100" y="360" width="1000" height="80" fill="rgba(0,0,0,0.6)" rx="10"/>
-            <text x="600" y="415" font-family="sans-serif" font-size="36" font-weight="900" fill="rgba(255,255,255,0.7)" text-anchor="middle" letter-spacing="8">
-              PIXLIX PREVIEW - RS 3 TO DOWNLOAD
+            <rect x="80" y="345" width="1040" height="105" fill="rgba(0,0,0,0.62)" rx="12"/>
+            <text x="600" y="395" font-family="Arial, Helvetica, sans-serif" font-size="38" font-weight="900" fill="rgba(255,255,255,0.85)" text-anchor="middle" letter-spacing="8">
+              PIXLIGRAM
+            </text>
+            <text x="600" y="432" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="rgba(226,232,240,0.75)" text-anchor="middle" letter-spacing="4">
+              PREVIEW - RS 3 TO DOWNLOAD
             </text>
           </g>
         </svg>
@@ -94,6 +100,15 @@ export async function generateDemoMediaAssets() {
       }
     }
 
+    if (isMongoConnected()) {
+      const bOrig = await collectMongoBlob('events', 'originals', origKey, destOrig, 'image/jpeg');
+      const bThumb = await collectMongoBlob('events', 'thumbnails', thumbKey, destThumb, 'image/webp');
+      const bPrev = await collectMongoBlob('events', 'previews', previewKey, destPreview, 'image/webp');
+      if (bOrig) pendingDemoBlobs.push(bOrig);
+      if (bThumb) pendingDemoBlobs.push(bThumb);
+      if (bPrev) pendingDemoBlobs.push(bPrev);
+    }
+
     const origStat = fs.existsSync(destOrig) ? fs.statSync(destOrig) : { size: 2450000 };
 
     db.prepare(`
@@ -102,5 +117,9 @@ export async function generateDemoMediaAssets() {
         width, height, thumbnail_key, preview_key, processing_status, download_price
       ) VALUES (?, ?, 'usr_photog_1', ?, ?, 'photo', 'image/jpeg', ?, 1920, 1280, ?, ?, 'ready', 3.0)
     `).run(mediaId, eventId, origKey, item.name, origStat.size, thumbKey, previewKey);
+  }
+
+  if (pendingDemoBlobs.length > 0 && isMongoConnected()) {
+    await saveMediaBlobsBulk(pendingDemoBlobs);
   }
 }

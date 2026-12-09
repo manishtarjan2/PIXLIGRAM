@@ -151,15 +151,30 @@ export interface PendingMongoBlob {
   contentType: string;
 }
 
-const WATERMARK_SVG_BUF = Buffer.from(`
-  <svg width="640" height="160" xmlns="http://www.w3.org/2000/svg">
-    <text x="50%" y="50%" text-anchor="middle" fill="rgba(255,255,255,0.32)" font-size="30" font-family="sans-serif" font-weight="900" letter-spacing="3">
-      PIXLIX PREVIEW • ₹3 TO UNLOCK ORIGINAL
-    </text>
-  </svg>
-`);
+function buildWatermarkSvg(imgWidth: number, imgHeight: number): Buffer {
+  const safeW = Math.max(120, Math.floor(imgWidth));
+  const safeH = Math.max(50, Math.floor(imgHeight));
+  const boxW = Math.min(safeW, Math.max(180, Math.floor(safeW * 0.84)));
+  const boxH = Math.min(safeH, Math.max(54, Math.floor(boxW * 0.24)));
+  const titleSize = Math.max(16, Math.min(54, Math.round(boxH * 0.42)));
+  const subSize = Math.max(9, Math.min(20, Math.round(boxH * 0.16)));
+  const letterSpacing = Math.max(2, Math.round(titleSize * 0.16));
+  const titleY = Math.round(boxH * 0.50);
+  const subY = Math.round(boxH * 0.78);
+  const rx = Math.max(8, Math.round(boxH * 0.14));
 
-const VIDEO_BLOB_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.3gp']);
+  return Buffer.from(`
+    <svg width="${boxW}" height="${boxH}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="0" y="0" width="${boxW}" height="${boxH}" rx="${rx}" fill="rgba(2,6,23,0.42)" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+      <text x="50%" y="${titleY}" text-anchor="middle" fill="rgba(255,255,255,0.78)" font-size="${titleSize}" font-family="Arial, Helvetica, sans-serif" font-weight="900" letter-spacing="${letterSpacing}">
+        PIXLIGRAM
+      </text>
+      <text x="50%" y="${subY}" text-anchor="middle" fill="rgba(226,232,240,0.72)" font-size="${subSize}" font-family="Arial, Helvetica, sans-serif" font-weight="700" letter-spacing="2">
+        PREVIEW - UNLOCK ORIGINAL
+      </text>
+    </svg>
+  `);
+}
 
 export async function collectMongoBlob(
   scope: MediaScope,
@@ -170,15 +185,7 @@ export async function collectMongoBlob(
 ): Promise<PendingMongoBlob | null> {
   try {
     const stat = await fs.promises.stat(filePath);
-    const ext = path.extname(filePath).toLowerCase();
-    const isVideoFile = VIDEO_BLOB_EXTS.has(ext) || Boolean(mime && mime.startsWith('video/'));
-    if (bucket === 'originals' && scope === 'events' && !isVideoFile) {
-      // Event photos use WebP previews on cloud (saves Atlas 512MB quota while originals stay on local disk)
-      return null;
-    }
-    const maxBytes = bucket === 'originals'
-      ? (isVideoFile ? 4.5 * 1024 * 1024 : 2 * 1024 * 1024)
-      : 4.5 * 1024 * 1024;
+    const maxBytes = 4.5 * 1024 * 1024;
     if (stat.size > 0 && stat.size <= maxBytes) {
       const buffer = await fs.promises.readFile(filePath);
       return {
@@ -299,16 +306,24 @@ export class MediaService {
         await sharp(Buffer.from(fallbackImgSvg)).webp({ quality: 75, effort: 0 }).toFile(destThumb);
       });
 
-    const previewPipeline = baseImage.clone()
-      .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true });
-    if (applyWatermark) {
-      previewPipeline.composite([{ input: WATERMARK_SVG_BUF, gravity: 'center' }]);
-    }
+    const previewPromise = (async () => {
+      try {
+        const resized = await baseImage.clone()
+          .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+          .toBuffer({ resolveWithObject: true });
 
-    const previewPromise = previewPipeline
-      .webp({ quality: 80, effort: 0 })
-      .toFile(destPreview)
-      .catch(async () => {
+        if (applyWatermark) {
+          const wmBuf = buildWatermarkSvg(resized.info.width || width, resized.info.height || height);
+          await sharp(resized.data)
+            .composite([{ input: wmBuf, gravity: 'center' }])
+            .webp({ quality: 80, effort: 0 })
+            .toFile(destPreview);
+        } else {
+          await sharp(resized.data)
+            .webp({ quality: 80, effort: 0 })
+            .toFile(destPreview);
+        }
+      } catch {
         try {
           await baseImage.clone()
             .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
@@ -317,7 +332,8 @@ export class MediaService {
         } catch {
           await fs.promises.copyFile(destThumb, destPreview).catch(() => {});
         }
-      });
+      }
+    })();
 
     await Promise.all([thumbPromise, previewPromise]);
 
@@ -327,17 +343,48 @@ export class MediaService {
       fs.promises.stat(destPreview)
     ]);
 
+    const collectOriginalPhotoBlob = async (): Promise<PendingMongoBlob | null> => {
+      const direct = await collectMongoBlob(scope, 'originals', origKey, destOrig);
+      if (direct) return direct;
+      if (scope === 'events') {
+        try {
+          let q = 90;
+          let outBuf = await baseImage.clone()
+            .resize({ width: 3000, height: 3000, fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: q })
+            .toBuffer();
+          while (outBuf.length > 4.2 * 1024 * 1024 && q > 65) {
+            q -= 8;
+            outBuf = await baseImage.clone()
+              .resize({ width: 3000, height: 3000, fit: 'inside', withoutEnlargement: true })
+              .jpeg({ quality: q })
+              .toBuffer();
+          }
+          if (outBuf.length <= 4.5 * 1024 * 1024) {
+            return {
+              scope,
+              bucket: 'originals',
+              key: origKey,
+              buffer: outBuf,
+              contentType: 'image/jpeg'
+            };
+          }
+        } catch { }
+      }
+      return null;
+    };
+
     const pendingBlobs: PendingMongoBlob[] = [];
     if (options.deferMongoSync) {
       const collected = await Promise.all([
-        collectMongoBlob(scope, 'originals', origKey, destOrig),
+        collectOriginalPhotoBlob(),
         collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
         collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp')
       ]);
       for (const b of collected) if (b) pendingBlobs.push(b);
     } else if (isMongoConnected()) {
       const collected = await Promise.all([
-        collectMongoBlob(scope, 'originals', origKey, destOrig),
+        collectOriginalPhotoBlob(),
         collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
         collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp')
       ]);

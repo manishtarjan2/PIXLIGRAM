@@ -2315,15 +2315,16 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   // Map to preview URLs (support both /api/v1/storage and /storage)
   const items = media.map((m: any) => {
     const previewSize = getPreviewFileSize(m);
+    const demoVer = m.preview_key && String(m.preview_key).startsWith('demo_') ? '?v=2' : '';
     return {
       ...m,
       previewSize,
       isStreamCompressed: Boolean(previewSize && previewSize > 0),
-      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
-      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${demoVer}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}${demoVer}` : null,
       streamUrl: `/api/v1/media/${m.id}/stream`,
-      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
-      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${demoVer}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}${demoVer}` : null,
     };
   });
 
@@ -2816,11 +2817,11 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       height: m.height,
       duration: m.duration || 0,
       folder_name: m.folder_name || 'All',
-      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
-      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?v=2' : ''}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}${String(m.preview_key).startsWith('demo_') ? '?v=2' : ''}` : null,
       streamUrl: m.type === 'video' ? `/api/v1/guest/access/${encodeURIComponent(tokenParam)}/media/${m.id}/stream` : null,
-      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}` : null,
-      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}` : null,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?v=2' : ''}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}${String(m.preview_key).startsWith('demo_') ? '?v=2' : ''}` : null,
       downloadPrice: m.download_price || 3.0
     }))
   });
