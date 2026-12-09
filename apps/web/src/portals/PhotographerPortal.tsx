@@ -916,14 +916,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               </div>
 
               {/* Event Cards Grid */}
-              <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+              <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredEvents.map(evt => (
                   <div
                     key={evt.id}
                     onClick={() => openEventWorkspace(evt)}
-                    className="p-5 rounded-3xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 transition-all space-y-4 shadow-xl flex flex-col justify-between cursor-pointer group"
+                    className="p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 transition-all space-y-3 shadow-lg flex flex-col justify-between cursor-pointer group"
                   >
-                    <div className="space-y-3">
+                    <div className="space-y-2.5">
                       {/* Top Header Bar (Code, Status, Quick Edit & Delete) */}
                       <div className="flex justify-between items-center gap-2">
                         <span className="px-2.5 py-1 rounded-lg bg-cyan-950/60 border border-cyan-800/60 text-cyan-400 font-mono text-xs font-bold">
@@ -960,8 +960,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                       </div>
 
                       {/* Passport-Size Cover Photo + Event Title & Details */}
-                      <div className="flex items-center gap-4">
-                        <div className="relative w-20 h-24 sm:w-[88px] sm:h-[112px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5 group/thumb">
+                      <div className="flex items-center gap-3">
+                        <div className="relative w-16 h-20 sm:w-[72px] sm:h-[88px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5 group/thumb">
                           {evt.coverUrl || evt.cover_thumbnail_key ? (
                             <img
                               src={evt.coverUrl || `/api/v1/storage/thumbnails/${evt.cover_thumbnail_key}`}
@@ -985,48 +985,33 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           </button>
                         </div>
 
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <h3 className="text-lg sm:text-xl font-bold text-white tracking-tight group-hover:text-cyan-400 transition-colors flex items-start justify-between gap-2">
-                            <span className="leading-snug break-words">{evt.title}</span>
-                            <FolderOpen className="w-4 h-4 shrink-0 mt-1 text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <h3 className="text-base sm:text-lg font-bold text-white tracking-tight group-hover:text-cyan-400 transition-colors flex items-start justify-between gap-2">
+                            <span className="leading-tight truncate">{evt.title}</span>
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0 mt-0.5 text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
                           </h3>
-                          <p className="text-xs text-slate-400 flex items-center gap-1 truncate">
+                          <p className="text-[11px] text-slate-400 flex items-center gap-1 truncate">
                             <span>📍</span>
                             <span className="truncate">{evt.venue || 'No venue'}</span>
                           </p>
-                          <p className="text-xs text-slate-400 flex items-center gap-1">
+                          <p className="text-[11px] text-slate-400 flex items-center gap-1">
                             <span>📅</span>
                             <span>{evt.event_date}</span>
                           </p>
                         </div>
                       </div>
 
-                      <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2.5">
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <span className="text-slate-500 block text-[10px] uppercase font-bold">Package</span>
-                            <span className="text-slate-300 font-semibold block">{evt.package_name || 'Standard'}</span>
-                            <span className="text-[11px] text-emerald-400 font-mono font-bold">
-                              {evt.package_storage_gb || 50} GB • {evt.package_file_limit || 2000} files
-                            </span>
+                      <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="text-slate-500 block text-[9px] uppercase font-bold">Package ({evt.package_storage_gb || 50} GB)</span>
+                            <span className="text-slate-300 font-semibold text-[11px] block truncate">{evt.package_name || 'Standard'}</span>
                           </div>
-                          <div>
-                            <span className="text-slate-500 block text-[10px] uppercase font-bold">Stored Media</span>
-                            <span className="text-cyan-400 font-semibold block">
-                              {evt.media_count} items ({evt.video_count || 0} vid)
+                          <div className="text-right shrink-0">
+                            <span className="text-slate-500 block text-[9px] uppercase font-bold">Media</span>
+                            <span className="text-cyan-400 font-semibold text-[11px] whitespace-nowrap">
+                              {evt.media_count} / {evt.package_file_limit || 2000} ({evt.video_count || 0} vid)
                             </span>
-                            {(() => {
-                              const usedBytes = Number(evt.storage_bytes || 0);
-                              const usedMB = usedBytes / (1024 * 1024);
-                              const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
-                              const quotaGB = Number(evt.package_storage_gb || 50);
-                              const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
-                              return (
-                                <span className={`text-[11px] font-mono font-semibold ${pct >= 90 ? 'text-rose-400' : pct >= 75 ? 'text-amber-400' : 'text-slate-400'}`}>
-                                  {usedFormatted} used
-                                </span>
-                              );
-                            })()}
                           </div>
                         </div>
 
@@ -1038,7 +1023,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
                           const pctLabel = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
                           return (
-                            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+                            <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-slate-400">
                                   Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB
@@ -1047,7 +1032,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                                   {pctLabel}% full
                                 </span>
                               </div>
-                              <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                              <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
                                 <div
                                   className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-gradient-to-r from-cyan-500 to-emerald-400'}`}
                                   style={{ width: `${usedBytes > 0 ? Math.max(2, pct) : 0}%` }}
@@ -1060,48 +1045,48 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                     </div>
 
                     {/* Event Action Toolbar (SRS 4.3) */}
-                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                    <div className="pt-2.5 border-t border-slate-800 space-y-1.5">
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
                           openEventWorkspace(evt);
                         }}
-                        className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-slate-950 font-bold text-xs transition-all flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
+                        className="w-full py-1.5 px-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-slate-950 font-bold text-xs transition-all flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
                       >
-                        <FolderOpen className="w-4 h-4" /> Open Event & Manage Media
+                        <FolderOpen className="w-3.5 h-3.5" /> Open Event & Manage Media
                       </button>
 
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-2 gap-1.5">
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             openEventWorkspace(evt, true);
                           }}
-                          className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
+                          className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
                         >
-                          <Edit3 className="w-3.5 h-3.5 text-slate-400" /> Edit Details
+                          <Edit3 className="w-3 h-3 text-slate-400" /> Edit Details
                         </button>
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             setCredentialModalEvent(evt);
                           }}
-                          className="py-2 px-3 rounded-xl bg-slate-800 text-cyan-300 hover:bg-cyan-950/60 border border-cyan-800/40 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
+                          className="py-1.5 px-2.5 rounded-xl bg-slate-800 text-cyan-300 hover:bg-cyan-950/60 border border-cyan-800/40 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
                           title="Customer Delivery Credentials"
                         >
-                          <KeyRound className="w-3.5 h-3.5" /> Credentials
+                          <KeyRound className="w-3 h-3" /> Credentials
                         </button>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-2 gap-1.5">
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             openAssignModal(evt);
                           }}
-                          className="py-2 px-2.5 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white text-[11px] sm:text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                          className="py-1.5 px-2 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 whitespace-nowrap"
                         >
-                          <Users className="w-3.5 h-3.5 shrink-0" /> Assign Cameraman
+                          <Users className="w-3 h-3 shrink-0" /> Assign Cameraman
                         </button>
 
                         {evt.status !== 'published' ? (
@@ -1110,16 +1095,16 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                               e.stopPropagation();
                               handlePublish(evt.id);
                             }}
-                            className="py-2 px-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-[11px] sm:text-xs hover:brightness-110 shadow-md shadow-cyan-500/20 whitespace-nowrap"
+                            className="py-1.5 px-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-[11px] hover:brightness-110 shadow-md shadow-cyan-500/20 whitespace-nowrap"
                           >
                             Deliver & Publish
                           </button>
                         ) : (
                           <div
-                            className="py-2 px-2.5 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-300 text-[11px] sm:text-xs font-semibold text-center flex items-center justify-center gap-1.5 whitespace-nowrap"
+                            className="py-1.5 px-2 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-300 text-[11px] font-semibold text-center flex items-center justify-center gap-1 whitespace-nowrap"
                             title="Active Master Customer Access"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" /> Active Access
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" /> Active Access
                           </div>
                         )}
                       </div>
