@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   compressImageForUpload,
+  compressVideoForUpload,
   extractVideoMetadataAndPoster,
   formatDuration,
   formatFileSize,
@@ -58,6 +59,7 @@ import { PostDetailModal } from './social/PostDetailModal';
 import { MomentViewerModal } from './social/MomentViewerModal';
 import { SocialSheetsModal } from './social/SocialSheetsModal';
 import { PingChatView, ChatThreadMode, ChatLocationPayload } from './social/PingChatView';
+import { VybeReelsPlayer } from './social/VybeReelsPlayer';
 
 interface SocialFeedPageProps {
   token: string | null;
@@ -202,13 +204,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [savingArrange, setSavingArrange] = useState(false);
   const [likedPostsModalOpen, setLikedPostsModalOpen] = useState(false);
   const [profileQrModalOpen, setProfileQrModalOpen] = useState(false);
-  const [vybePausedMap, setVybePausedMap] = useState<Record<string, boolean>>({});
-  const [vybeProgressMap, setVybeProgressMap] = useState<Record<string, number>>({});
   const [activeVybeIndex, setActiveVybeIndex] = useState(0);
-  const vybeContainerRef = useRef<HTMLDivElement | null>(null);
-  const vybeSlideRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const vybeVideoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
-  const pendingVybePostIdRef = useRef<string | null>(null);
+  const [pendingVybeTargetId, setPendingVybeTargetId] = useState<string | null>(null);
 
   // Per-post interactive UI state
   const [commentInputs, setCommentInputs] = useState<Record<string, string>>({});
@@ -311,6 +308,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [dmSearch, setDmSearch] = useState('');
   const [shareToDmPost, setShareToDmPost] = useState<any>(null);
   const [sendingSharePostId, setSendingSharePostId] = useState<string | null>(null);
+  const [sentShareKeys, setSentShareKeys] = useState<string[]>([]);
   const lastDmTapRef = useRef<{ id: string; time: number }>({ id: '', time: 0 });
   const [pingEmojiOpen, setPingEmojiOpen] = useState(false);
   const [pingEmojiSeed, setPingEmojiSeed] = useState(0);
@@ -1555,11 +1553,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   };
 
   const openPostInVybe = (postId: string) => {
-    pendingVybePostIdRef.current = postId;
+    setPendingVybeTargetId(postId);
     const vybePosts = posts.filter(p => p.type === 'video');
     const idx = vybePosts.findIndex(p => p.id === postId);
     setActiveVybeIndex(idx >= 0 ? idx : 0);
-    setVybePausedMap(prev => ({ ...prev, [postId]: false }));
     setVybeMuted(false);
     setActiveProfileKey(null);
     setEditingProfile(false);
@@ -1568,10 +1565,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
   useEffect(() => {
     if (feedScope === 'clips') {
-      if (!pendingVybePostIdRef.current) {
+      if (!pendingVybeTargetId) {
         setActiveVybeIndex(0);
       }
-      setVybePausedMap({});
     }
     const identityKey = `${voterKey}|${myProfileKey}`;
     const tabParam = feedScope === 'following' ? 'following' : feedScope === 'fitcheck' ? 'fitcheck' : 'all';
@@ -1649,28 +1645,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }, 280);
     return () => clearTimeout(timer);
   }, [editUsername, editingProfile, myProfileKey]);
-
-  useEffect(() => {
-    if (feedScope !== 'clips') return;
-    const targetId = pendingVybePostIdRef.current;
-    if (!targetId) return;
-    const vybePosts = posts.filter(p => p.type === 'video');
-    const idx = vybePosts.findIndex(p => p.id === targetId);
-    if (idx < 0) return;
-    setActiveVybeIndex(idx);
-    const timer = setTimeout(() => {
-      const slide = vybeSlideRefs.current[idx];
-      if (slide) {
-        slide.scrollIntoView({ behavior: 'auto', block: 'start' });
-      }
-      const vid = vybeVideoRefs.current[targetId];
-      if (vid) {
-        vid.play().catch(() => { });
-      }
-      pendingVybePostIdRef.current = null;
-    }, 60);
-    return () => clearTimeout(timer);
-  }, [feedScope, posts]);
 
   useEffect(() => {
     if (initialProfileKey) {
@@ -2713,7 +2687,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         : 10 * 1024 * 1024;
       const uploadList: File[] = [];
       for (const f of rawUploadList) {
-        if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoBudget) {
+        if (isRemoteHost && isVideoFilename(f.name, f.type) && f.size > 3.2 * 1024 * 1024) {
+          setUploadStatusText(`Compressing video ${f.name} for cloud upload...`);
+          const comp = await compressVideoForUpload(f, {
+            targetMaxBytes: 3.2 * 1024 * 1024,
+            onProgress: (pct) => setUploadStatusText(`Compressing video (${pct}%): ${f.name}...`)
+          });
+          uploadList.push(comp.file);
+        } else if (isRemoteHost && !isVideoFilename(f.name, f.type) && f.size > perPhotoBudget) {
           setUploadStatusText(`Optimizing ${f.name} for upload...`);
           uploadList.push(await compressImageForUpload(f, { maxEdge: 1920, targetMaxBytes: perPhotoBudget, quality: 0.86 }));
         } else {
@@ -3381,6 +3362,23 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     } catch { }
   };
 
+  const openShareToFriendsSheet = (post: any) => {
+    if (!isLoggedIn) {
+      showToast('Please log in to share with friends.', 'error');
+      onOpenLogin?.();
+      return;
+    }
+    loadProfilesList();
+    setSentShareKeys([]);
+    setShareToDmPost(post);
+  };
+
+  const handleCopyPostLink = (post: any) => {
+    const shareUrl = `${window.location.origin}/?tab=feed&post=${post.id}`;
+    navigator.clipboard.writeText(shareUrl);
+    showToast(post.type === 'video' ? 'Reel link copied!' : 'Post link copied to share!');
+  };
+
   const handleForwardPostToDm = async (partnerKey: string, partnerName: string) => {
     if (!shareToDmPost || sendingSharePostId) return;
     setSendingSharePostId(partnerKey);
@@ -3397,13 +3395,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           recipientKey: partnerKey,
           recipientName: partnerName,
           sharedPostId: shareToDmPost.id,
-          body: `Shared ${shareToDmPost.author_name}'s post`
+          body: shareToDmPost.type === 'video'
+            ? `Shared ${shareToDmPost.author_name}'s Vybe reel`
+            : `Shared ${shareToDmPost.author_name}'s post`
         })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not send ping');
-      setShareToDmPost(null);
-      showToast(`Pinged ${partnerName}!`);
+      if (!res.ok) throw new Error(data.error || 'Could not share');
+      setSentShareKeys(prev => (prev.includes(partnerKey) ? prev : [...prev, partnerKey]));
+      showToast(`Shared with ${partnerName}!`);
       loadInbox(true);
     } catch (err: any) {
       showToast(err.message, 'error');
@@ -4967,355 +4967,41 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               )}
             </div>
           ) : feedScope === 'clips' ? (
-            /* Dedicated Instagram Reels-Style Fullscreen 9:16 Vertical Vybe Player */
-            <div data-keep-dark="true" className="fixed inset-x-0 top-0 bottom-[58px] z-30 bg-black md:static md:inset-auto md:z-auto md:bg-transparent md:relative flex items-center justify-center md:gap-4">
-              <div
-                ref={vybeContainerRef}
-                onScroll={() => {
-                  const container = vybeContainerRef.current;
-                  if (!container) return;
-                  const containerRect = container.getBoundingClientRect();
-                  const centerY = containerRect.top + containerRect.height / 2;
-                  let closestIdx = 0;
-                  let closestDist = Infinity;
-                  vybeSlideRefs.current.forEach((slide, idx) => {
-                    if (!slide) return;
-                    const r = slide.getBoundingClientRect();
-                    const dist = Math.abs(r.top + r.height / 2 - centerY);
-                    if (dist < closestDist) {
-                      closestDist = dist;
-                      closestIdx = idx;
-                    }
-                  });
-                  if (closestIdx !== activeVybeIndex) {
-                    setActiveVybeIndex(closestIdx);
-                  }
-                  filteredPosts.forEach((p, idx) => {
-                    const vid = vybeVideoRefs.current[p.id];
-                    if (!vid) return;
-                    if (idx === closestIdx) {
-                      if (!vybePausedMap[p.id] && vid.paused) {
-                        vid.play().catch(() => { });
-                      }
-                    } else if (!vid.paused) {
-                      vid.pause();
-                    }
-                  });
-                }}
-                className="w-full h-full md:max-w-[430px] md:h-[calc(100vh-28px)] overflow-y-scroll snap-y snap-mandatory no-scrollbar rounded-none md:rounded-3xl"
-              >
-                {filteredPosts.map((post, idx) => {
-                  const comments = post.comments || [];
-                  const isPaused = Boolean(vybePausedMap[post.id]);
-                  const pct = vybeProgressMap[post.id] || 0;
-                  return (
-                    <div
-                      key={post.id}
-                      ref={el => { vybeSlideRefs.current[idx] = el; }}
-                      className="w-full h-full snap-start snap-always flex items-center justify-center p-0 md:py-1"
-                    >
-                      <div className="relative w-full h-full md:max-w-[420px] rounded-none md:rounded-3xl bg-black border-0 md:border md:border-slate-800/90 shadow-2xl overflow-hidden select-none">
-                        {/* Video Stage (Tap = Play/Pause, Double-Tap = Like) */}
-                        <video
-                          ref={el => {
-                            vybeVideoRefs.current[post.id] = el;
-                            if (el && idx === activeVybeIndex && !isPaused && el.paused) {
-                              el.play().catch(() => { });
-                            }
-                          }}
-                          src={post.streamUrl}
-                          poster={post.previewUrl || post.thumbnailUrl || undefined}
-                          loop
-                          playsInline
-                          muted={vybeMuted}
-                          preload="auto"
-                          onTimeUpdate={e => {
-                            const v = e.currentTarget;
-                            if (v.duration > 0) {
-                              setVybeProgressMap(prev => ({ ...prev, [post.id]: (v.currentTime / v.duration) * 100 }));
-                            }
-                          }}
-                          onClick={() => {
-                            const now = Date.now();
-                            if (lastTapRef.current.id === post.id && now - lastTapRef.current.time < 280) {
-                              lastTapRef.current = { id: '', time: 0 };
-                              if (!post.likedByMe) handleToggleLike(post);
-                              setDoubleTapHeartId(post.id);
-                              setTimeout(() => setDoubleTapHeartId(null), 700);
-                              return;
-                            }
-                            lastTapRef.current = { id: post.id, time: now };
-                            const vid = vybeVideoRefs.current[post.id];
-                            if (!vid) return;
-                            if (vid.paused) {
-                              vid.play().catch(() => { });
-                              setVybePausedMap(prev => ({ ...prev, [post.id]: false }));
-                            } else {
-                              vid.pause();
-                              setVybePausedMap(prev => ({ ...prev, [post.id]: true }));
-                            }
-                          }}
-                          className="w-full h-full object-cover cursor-pointer"
-                        />
-
-                        {/* Top Overlay: Back + Vybe Badge + Mute/Unmute + Create Reel */}
-                        <div className="absolute top-0 inset-x-0 p-3.5 bg-gradient-to-b from-black/75 via-black/25 to-transparent flex items-center justify-between gap-2 pointer-events-none">
-                          <div className="flex items-center gap-2 pointer-events-auto">
-                            <button
-                              type="button"
-                              onClick={e => { e.stopPropagation(); setFeedScope('all'); }}
-                              className="p-2 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-white hover:bg-black/80 transition-colors"
-                              title="Back to Feed"
-                              aria-label="Back to Feed"
-                            >
-                              <ArrowLeft className="w-4 h-4" />
-                            </button>
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/10 text-[11px] font-extrabold text-amber-300">
-                              <VybeIcon className="w-3.5 h-3.5" /> Vybe
-                              {post.duration > 0 && (
-                                <span className="text-[10px] font-mono text-white/75 ml-1">{formatDuration(post.duration)}</span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 pointer-events-auto">
-                            <button
-                              type="button"
-                              onClick={e => { e.stopPropagation(); setVybeMuted(m => !m); }}
-                              className="p-2 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white hover:bg-black/80 transition-colors"
-                              title={vybeMuted ? 'Unmute Vybe' : 'Mute Vybe'}
-                            >
-                              {vybeMuted ? <VolumeX className="w-4 h-4 text-rose-300" /> : <Volume2 className="w-4 h-4 text-emerald-300" />}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                setComposerMode('vybe');
-                                setComposerAspect('9:16');
-                                setComposerOpen(true);
-                              }}
-                              className="p-2 rounded-full bg-amber-500 text-slate-950 hover:brightness-110 transition-all shadow"
-                              title="Create Vybe Reel"
-                            >
-                              <PlusSquare className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Paused Center Indicator */}
-                        {isPaused && (
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
-                            <div className="w-14 h-14 rounded-full bg-black/65 backdrop-blur-md border border-white/20 flex items-center justify-center text-white">
-                              <Play className="w-6 h-6 fill-white ml-0.5" />
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Double-Tap Heart Animation */}
-                        {doubleTapHeartId === post.id && (
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center animate-in zoom-in duration-150">
-                            <Heart className="w-24 h-24 text-rose-500 fill-rose-500 drop-shadow-2xl" />
-                          </div>
-                        )}
-
-                        {/* Right-Side Vertical Reels Action Rail */}
-                        <div className="absolute right-2.5 bottom-14 flex flex-col items-center gap-3.5 z-10">
-                          <button
-                            type="button"
-                            onClick={e => { e.stopPropagation(); handleToggleLike(post); }}
-                            className="flex flex-col items-center gap-1 group"
-                          >
-                            <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center group-active:scale-125 transition-transform">
-                              <Heart className={`w-5 h-5 ${post.likedByMe ? 'text-rose-500 fill-rose-500' : 'text-white'}`} />
-                            </div>
-                            <span className="text-[11px] font-bold text-white drop-shadow">{post.likes_count || 0}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              setReplyTarget(null);
-                              setSheetCommentText('');
-                              setCommentSheetPostId(post.id);
-                            }}
-                            className="flex flex-col items-center gap-1 group"
-                          >
-                            <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-cyan-400/60">
-                              <MessageCircle className="w-5 h-5 text-white" />
-                            </div>
-                            <span className="text-[11px] font-bold text-white drop-shadow">{comments.length}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={e => { e.stopPropagation(); loadProfilesList(); setShareToDmPost(post); }}
-                            className="flex flex-col items-center gap-1"
-                            title="Send in Ping"
-                          >
-                            <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-emerald-300 hover:bg-black/80">
-                              <PingIcon className="w-5 h-5" />
-                            </div>
-                            <span className="text-[10px] font-semibold text-white/90 drop-shadow">Ping</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={e => { e.stopPropagation(); handleSharePost(post); }}
-                            className="w-9 h-9 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-white hover:text-cyan-300"
-                            title="Copy Share Link"
-                          >
-                            <Share2 className="w-4 h-4" />
-                          </button>
-
-                          <a
-                            href={post.downloadUrl}
-                            download
-                            onClick={e => e.stopPropagation()}
-                            className="w-9 h-9 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-white hover:text-amber-300"
-                            title="Download Vybe Reel"
-                          >
-                            <Download className="w-4 h-4" />
-                          </a>
-
-                          {canDeletePost(post) && (
-                            <button
-                              type="button"
-                              onClick={e => { e.stopPropagation(); handleDeletePost(post); }}
-                              className="w-9 h-9 rounded-full bg-rose-950/80 backdrop-blur-md border border-rose-500/40 flex items-center justify-center text-rose-300 hover:bg-rose-600 hover:text-white"
-                              title="Delete Vybe Reel"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Bottom-Left Creator, Follow & Caption Overlay */}
-                        <div className="absolute bottom-0 inset-x-0 px-4 pt-12 pb-4 bg-gradient-to-t from-black/90 via-black/55 to-transparent pr-16 space-y-2 pointer-events-none">
-                          <div className="flex items-center gap-2.5 pointer-events-auto flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => openProfile(post.profileKey, 'posts')}
-                              className="flex items-center gap-2 min-w-0"
-                            >
-                              {(() => {
-                                const vybeMoment = getMomentStatusForProfile(post.profileKey);
-                                const vybeRing = vybeMoment.hasMoment
-                                  ? 'p-[2px] pixligram-ring'
-                                  : 'p-[1.5px] bg-slate-700';
-                                return (
-                                  <div className={`w-8 h-8 rounded-full shrink-0 ${vybeRing}`}>
-                                    <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 flex items-center justify-center text-[10px] font-black text-white uppercase">
-                                      {post.author_avatar ? (
-                                        <img src={post.author_avatar} alt={post.author_name} className="w-full h-full object-cover" />
-                                      ) : (
-                                        post.author_name.slice(0, 2)
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })()}
-                              <span className="text-xs sm:text-sm font-extrabold text-white truncate drop-shadow">
-                                {post.author_name}
-                                {post.fusionPartners?.length > 0 && (
-                                  <span className="text-fuchsia-300 font-bold"> × {post.fusionPartners[0].displayName}</span>
-                                )}
-                              </span>
-                            </button>
-                            {post.fusionPartners?.length > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-gradient-to-r from-cyan-500/25 to-fuchsia-500/25 border border-fuchsia-400/40 text-[10px] font-bold text-fuchsia-200 inline-flex items-center gap-1">
-                                <FusionIcon className="w-3 h-3 text-cyan-300" /> Fusion
-                              </span>
-                            )}
-                            {post.profileKey && post.profileKey !== myProfileKey && (
-                              <button
-                                type="button"
-                                onClick={e => { e.stopPropagation(); handleToggleFollow(post.profileKey, post.author_name); }}
-                                className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold border transition-all shrink-0 ${post.isFollowingAuthor
-                                  ? 'bg-black/50 border-white/25 text-emerald-300'
-                                  : 'bg-white text-slate-950 border-white hover:bg-cyan-400 hover:border-cyan-400'
-                                  }`}
-                              >
-                                {post.isFollowingAuthor ? 'Following' : 'Follow'}
-                              </button>
-                            )}
-                          </div>
-
-                          {post.caption && (
-                            <p className="text-xs text-slate-100 leading-snug line-clamp-2 drop-shadow pointer-events-auto">
-                              {post.caption}
-                            </p>
-                          )}
-
-                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-300 pointer-events-auto">
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                handleUseAudioFromPost(post);
-                              }}
-                              className="px-2.5 py-1 rounded-full bg-black/75 hover:bg-amber-400 hover:text-slate-950 backdrop-blur-md border border-amber-400/50 text-amber-200 font-bold inline-flex items-center gap-1.5 transition-colors shadow"
-                              title="Use this video audio to create your own reel"
-                            >
-                              <Music className="w-3 h-3 animate-spin" style={{ animationDuration: '5s' }} />
-                              <span className="truncate max-w-[165px]">{post.audio?.title || `Original Audio • ${post.author_name}`}</span>
-                              <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[9px] uppercase">Use Audio</span>
-                            </button>
-                            {post.location && (
-                              <span className="inline-flex items-center gap-0.5">
-                                <MapPin className="w-3 h-3 text-rose-400" /> {post.location}
-                              </span>
-                            )}
-                            <span className="text-slate-400">{formatTimeAgo(post.created_at)}</span>
-                          </div>
-                        </div>
-
-                        {/* Bottom Live Progress Bar */}
-                        <div className="absolute bottom-0 inset-x-0 h-[3px] bg-white/20">
-                          <div
-                            className="h-full bg-gradient-to-r from-amber-400 via-rose-500 to-fuchsia-500 transition-all duration-150"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Desktop Up/Down Vybe Navigation Chevrons */}
-              {filteredPosts.length > 1 && (
-                <div className="hidden md:flex flex-col gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={activeVybeIndex <= 0}
-                    onClick={() => {
-                      const target = Math.max(0, activeVybeIndex - 1);
-                      vybeSlideRefs.current[target]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }}
-                    className="w-10 h-10 rounded-full bg-slate-900 border border-slate-800 text-slate-200 hover:text-white hover:border-amber-400/50 disabled:opacity-30 flex items-center justify-center transition-all shadow-lg"
-                    title="Previous Vybe"
-                  >
-                    <ChevronUp className="w-5 h-5" />
-                  </button>
-                  <div className="text-[10px] text-center font-mono text-slate-400">
-                    {activeVybeIndex + 1}/{filteredPosts.length}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={activeVybeIndex >= filteredPosts.length - 1}
-                    onClick={() => {
-                      const target = Math.min(filteredPosts.length - 1, activeVybeIndex + 1);
-                      vybeSlideRefs.current[target]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }}
-                    className="w-10 h-10 rounded-full bg-slate-900 border border-slate-800 text-slate-200 hover:text-white hover:border-amber-400/50 disabled:opacity-30 flex items-center justify-center transition-all shadow-lg"
-                    title="Next Vybe"
-                  >
-                    <ChevronDown className="w-5 h-5" />
-                  </button>
-                </div>
-              )}
-            </div>
+            <VybeReelsPlayer
+              reels={filteredPosts}
+              activeIndex={activeVybeIndex}
+              onChangeActiveIndex={setActiveVybeIndex}
+              muted={vybeMuted}
+              onToggleMuted={() => setVybeMuted(m => !m)}
+              myProfileKey={myProfileKey}
+              initialTargetPostId={pendingVybeTargetId}
+              onClearInitialTarget={() => setPendingVybeTargetId(null)}
+              canDeletePost={canDeletePost}
+              getMomentStatusForProfile={getMomentStatusForProfile}
+              onBackToFeed={() => setFeedScope('all')}
+              onCreateVybe={() => {
+                if (!isLoggedIn) {
+                  showToast('Please log in to create a Vybe reel.', 'error');
+                  onOpenLogin?.();
+                  return;
+                }
+                setComposerMode('vybe');
+                setComposerAspect('9:16');
+                setComposerOpen(true);
+              }}
+              onOpenProfile={openProfile}
+              onToggleLike={handleToggleLike}
+              onToggleSave={handleToggleSave}
+              onToggleFollow={handleToggleFollow}
+              onOpenComments={postId => {
+                setReplyTarget(null);
+                setSheetCommentText('');
+                setCommentSheetPostId(postId);
+              }}
+              onOpenShareToFriends={openShareToFriendsSheet}
+              onUseAudio={handleUseAudioFromPost}
+              onDeletePost={handleDeletePost}
+            />
           ) : (
             /* Scrollable Feed Cards */
             <div className="max-w-xl mx-auto space-y-5">
@@ -7998,8 +7684,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onToggleFollow={handleToggleFollow}
         shareToDmPost={shareToDmPost}
         sendingSharePostId={sendingSharePostId}
-        onCloseShareToDm={() => setShareToDmPost(null)}
+        sentShareKeys={sentShareKeys}
+        onCloseShareToDm={() => { setShareToDmPost(null); setSentShareKeys([]); }}
         onForwardPostToDm={handleForwardPostToDm}
+        onCopyShareLink={handleCopyPostLink}
+        onSystemSharePost={handleSharePost}
         settingsOpen={settingsOpen}
         onCloseSettings={() => setSettingsOpen(false)}
         onOpenNotifications={() => {

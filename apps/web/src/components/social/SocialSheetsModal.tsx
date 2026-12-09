@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
-  Bookmark, Camera, Edit3, Heart, LogOut, Menu, Moon, QrCode,
-  Search, ShieldCheck, Sparkles, Sun, User, Volume2, VolumeX, Wallet, X
+  Bookmark, Camera, Check, Copy, Download, Edit3, Heart, LogOut, Menu, Moon, QrCode,
+  Search, Send, Share2, ShieldCheck, Sparkles, Sun, User, Volume2, VolumeX, Wallet, X
 } from 'lucide-react';
 import { formatTimeAgo } from './socialConstants';
 import { PingIcon, VybeIcon } from './SocialIcons';
@@ -39,8 +39,11 @@ interface SocialSheetsModalProps {
 
   shareToDmPost: any;
   sendingSharePostId: string | null;
+  sentShareKeys?: string[];
   onCloseShareToDm: () => void;
   onForwardPostToDm: (profileKey: string, displayName: string) => void;
+  onCopyShareLink?: (post: any) => void;
+  onSystemSharePost?: (post: any) => void;
 
   settingsOpen: boolean;
   onCloseSettings: () => void;
@@ -102,8 +105,11 @@ export const SocialSheetsModal: React.FC<SocialSheetsModalProps> = ({
   onToggleFollow,
   shareToDmPost,
   sendingSharePostId,
+  sentShareKeys = [],
   onCloseShareToDm,
   onForwardPostToDm,
+  onCopyShareLink,
+  onSystemSharePost,
   settingsOpen,
   onCloseSettings,
   onOpenNotifications,
@@ -130,6 +136,7 @@ export const SocialSheetsModal: React.FC<SocialSheetsModalProps> = ({
   onOpenChatWith,
   showToast
 }) => {
+  const [shareSearch, setShareSearch] = useState('');
   const sheetPost = commentSheetPostId ? posts.find(p => p.id === commentSheetPostId) : null;
 
   return (
@@ -396,52 +403,147 @@ export const SocialSheetsModal: React.FC<SocialSheetsModalProps> = ({
         </div>
       )}
 
-      {shareToDmPost && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4">
-          <div className="w-full sm:max-w-md bg-slate-900 border border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[75vh] overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-              <span className="w-6" />
-              <h3 className="text-sm font-extrabold text-white">Send Post in Ping</h3>
-              <button
-                type="button"
-                onClick={onCloseShareToDm}
-                className="p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
-              {profilesList.filter(p => !p.isOwnProfile).length === 0 ? (
-                <div className="py-10 text-center text-xs text-slate-400">No creators available to ping yet.</div>
-              ) : (
-                profilesList
-                  .filter(p => !p.isOwnProfile)
-                  .map(p => (
-                    <div key={`share_dm_${p.profileKey}`} className="p-2.5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-10 h-10 rounded-full overflow-hidden bg-slate-800 flex items-center justify-center text-xs font-bold text-white uppercase shrink-0">
-                          {p.avatarUrl ? <img src={p.avatarUrl} alt={p.displayName} className="w-full h-full object-cover" /> : String(p.displayName || 'PX').slice(0, 2)}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-white truncate">{p.displayName}</div>
-                          <div className="text-[11px] text-slate-400 truncate">{p.username}</div>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={sendingSharePostId === p.profileKey}
-                        onClick={() => onForwardPostToDm(p.profileKey, p.displayName)}
-                        className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-cyan-500 text-white font-bold text-xs shrink-0"
-                      >
-                        {sendingSharePostId === p.profileKey ? 'Sending...' : 'Send'}
-                      </button>
+      {shareToDmPost && (() => {
+        const cleanQuery = shareSearch.trim().toLowerCase();
+        const friendCandidates = profilesList
+          .filter(p => !p.isOwnProfile)
+          .filter(p => {
+            if (!cleanQuery) return true;
+            return (
+              String(p.displayName || '').toLowerCase().includes(cleanQuery) ||
+              String(p.username || '').toLowerCase().includes(cleanQuery)
+            );
+          })
+          .sort((a, b) => Number(Boolean(b.isFollowing)) - Number(Boolean(a.isFollowing)));
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+            onClick={() => { setShareSearch(''); onCloseShareToDm(); }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              className="w-full sm:max-w-md bg-slate-900 border border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[82vh] overflow-hidden"
+            >
+              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                <span className="w-6" />
+                <h3 className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                  <Send className="w-4 h-4 text-cyan-400" />
+                  {shareToDmPost.type === 'video' ? 'Share Reel to Friends' : 'Share to Friends'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => { setShareSearch(''); onCloseShareToDm(); }}
+                  className="p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="px-3 pt-3 pb-2 border-b border-slate-800/80 space-y-2.5">
+                <div className="flex items-center gap-2.5 p-2 rounded-2xl bg-slate-950/70 border border-slate-800/80">
+                  <div className="w-10 h-12 rounded-xl overflow-hidden bg-slate-800 shrink-0">
+                    {(shareToDmPost.thumbnailUrl || shareToDmPost.previewUrl) && (
+                      <img
+                        src={shareToDmPost.thumbnailUrl || shareToDmPost.previewUrl}
+                        alt={shareToDmPost.author_name}
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold text-white truncate">{shareToDmPost.author_name}</div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {shareToDmPost.caption || (shareToDmPost.type === 'video' ? 'Vybe Reel' : 'Pixligram Post')}
                     </div>
-                  ))
-              )}
+                  </div>
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={shareSearch}
+                    onChange={e => setShareSearch(e.target.value)}
+                    placeholder="Search friends by name or @username..."
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                {friendCandidates.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">No matching friends found.</div>
+                ) : (
+                  friendCandidates.map(p => {
+                    const isSent = sentShareKeys.includes(p.profileKey);
+                    const isSending = sendingSharePostId === p.profileKey;
+                    return (
+                      <div key={`share_dm_${p.profileKey}`} className="p-2.5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-10 h-10 rounded-full overflow-hidden bg-slate-800 flex items-center justify-center text-xs font-bold text-white uppercase shrink-0">
+                            {p.avatarUrl ? <img src={p.avatarUrl} alt={p.displayName} className="w-full h-full object-cover" /> : String(p.displayName || 'PX').slice(0, 2)}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
+                              <span className="truncate">{p.displayName}</span>
+                              {p.isFollowing && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[9px] font-bold">Friend</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400 truncate">{p.username}</div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSending || isSent}
+                          onClick={() => onForwardPostToDm(p.profileKey, p.displayName)}
+                          className={`px-4 py-1.5 rounded-xl font-bold text-xs shrink-0 inline-flex items-center gap-1.5 transition-all ${isSent
+                            ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                            : 'bg-gradient-to-r from-fuchsia-500 to-cyan-500 text-white hover:brightness-110 disabled:opacity-60'
+                            }`}
+                        >
+                          {isSent ? (
+                            <><Check className="w-3.5 h-3.5" /> Sent</>
+                          ) : isSending ? (
+                            'Sending...'
+                          ) : (
+                            <><Send className="w-3 h-3" /> Send</>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="p-3 border-t border-slate-800 bg-slate-950/80 grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onCopyShareLink?.(shareToDmPost)}
+                  className="py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-bold text-slate-200 flex items-center justify-center gap-1.5"
+                >
+                  <Copy className="w-3.5 h-3.5 text-cyan-400" /> Copy Link
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSystemSharePost?.(shareToDmPost)}
+                  className="py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-bold text-slate-200 flex items-center justify-center gap-1.5"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-fuchsia-400" /> Share Via
+                </button>
+                <a
+                  href={shareToDmPost.downloadUrl}
+                  download
+                  className="py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-bold text-slate-200 flex items-center justify-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-amber-400" /> Download
+                </a>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {settingsOpen && (
         <div
