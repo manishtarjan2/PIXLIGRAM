@@ -230,6 +230,9 @@ if (!process.env.VERCEL) {
 // Health check
 app.get('/api/v1/health', async (_req: Request, res: Response) => {
   await ensureAppReady();
+  if (!isMongoConnected()) {
+    await connectMongoDB();
+  }
   res.json({
     status: 'ok',
     brand: 'PixLix',

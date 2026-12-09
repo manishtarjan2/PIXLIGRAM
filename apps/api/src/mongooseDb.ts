@@ -158,7 +158,8 @@ let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
 
 export async function connectMongoDB(): Promise<boolean> {
-  if (isConnected && mongoose.connection.readyState === 1) {
+  if (mongoose.connection.readyState === 1) {
+    isConnected = true;
     return true;
   }
   if (connectPromise) {
@@ -174,10 +175,14 @@ export async function connectMongoDB(): Promise<boolean> {
   connectPromise = (async () => {
     try {
       console.log('🔌 Connecting to MongoDB Atlas...');
-      await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
-      isConnected = true;
+      await mongoose.connect(uri, {
+        serverSelectionTimeoutMS: 8000,
+        socketTimeoutMS: 20000,
+        maxPoolSize: 5
+      });
+      isConnected = mongoose.connection.readyState === 1;
       console.log('🍃 MongoDB Atlas connected successfully to database:', mongoose.connection.name);
-      return true;
+      return isConnected;
     } catch (err: any) {
       console.error('⚠️  MongoDB Atlas Connection Notice:', err.message);
       isConnected = false;
@@ -191,7 +196,7 @@ export async function connectMongoDB(): Promise<boolean> {
 }
 
 export function isMongoConnected(): boolean {
-  return isConnected && mongoose.connection.readyState === 1;
+  return mongoose.connection.readyState === 1;
 }
 
 export async function loadSqliteSnapshotFromMongo(): Promise<Buffer | null> {

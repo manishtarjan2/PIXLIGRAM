@@ -2,6 +2,7 @@ import initSqlJs, { Database } from 'sql.js';
 import path from 'path';
 import fs from 'fs';
 import {
+  connectMongoDB,
   isMongoConnected,
   loadSqliteSnapshotFromMongo,
   saveSqliteSnapshotToMongo
@@ -35,9 +36,14 @@ function queueMongoSync(buffer: Buffer) {
 }
 
 export async function flushDbSync(): Promise<void> {
-  if (needsCloudSync && sqlDb && isMongoConnected()) {
-    const buffer = Buffer.from(sqlDb.export());
-    queueMongoSync(buffer);
+  if (needsCloudSync && sqlDb) {
+    if (!isMongoConnected()) {
+      await connectMongoDB();
+    }
+    if (isMongoConnected()) {
+      const buffer = Buffer.from(sqlDb.export());
+      queueMongoSync(buffer);
+    }
   }
   await pendingSyncChain;
 }
