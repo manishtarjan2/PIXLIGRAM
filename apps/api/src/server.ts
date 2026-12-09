@@ -3057,18 +3057,19 @@ app.get('/api/v1/downloads/:token', async (req: Request, res: Response) => {
 // ==========================================
 
 app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store');
-  await ensureAppReady();
-  if (!isMongoConnected()) await connectMongoDB();
   try {
-    await Promise.race([
-      Promise.all([
-        syncLatestFromMongoIfNewer(false),
-        reconcileGuestSharesFromMongo()
-      ]),
-      new Promise(resolve => setTimeout(resolve, 2500))
-    ]);
-  } catch { }
+    res.setHeader('Cache-Control', 'no-store');
+    await ensureAppReady();
+    if (!isMongoConnected()) await connectMongoDB();
+    try {
+      await Promise.race([
+        Promise.all([
+          syncLatestFromMongoIfNewer(false),
+          reconcileGuestSharesFromMongo()
+        ]),
+        new Promise(resolve => setTimeout(resolve, 2500))
+      ]);
+    } catch { }
 
   const totalUsers = db.prepare('SELECT COUNT(*) as count FROM users').get() as any;
   const totalEvents = db.prepare('SELECT COUNT(*) as count FROM events').get() as any;
@@ -3127,7 +3128,7 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
   const socialPostAgg = db.prepare(`
     SELECT
       COUNT(*) as totalPosts,
-      SUM(CASE WHEN is_vybe = 1 THEN 1 ELSE 0 END) as vybesCount,
+      SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END) as vybesCount,
       SUM(CASE WHEN fit_check_meta IS NOT NULL AND fit_check_meta != '' THEN 1 ELSE 0 END) as fitChecksCount
     FROM social_posts
   `).get() as any;
@@ -3249,6 +3250,10 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
     payouts,
     guestShares
   });
+  } catch (err: any) {
+    console.error('Admin dashboard error:', err);
+    res.status(500).json({ error: err?.message || 'Admin dashboard query failed' });
+  }
 });
 
 // Admin provision new user / studio / customer / crew account
@@ -3571,7 +3576,7 @@ app.get('/api/v1/admin/social', authMiddleware, requireRole('admin'), (_req: Req
   res.json({
     posts: posts.map(p => ({
       ...p,
-      is_vybe: Boolean(p.is_vybe),
+      is_vybe: p.media_type === 'video',
       has_fit_check: Boolean(p.fit_check_meta),
       thumbUrl: p.thumbnail_key
         ? `/api/v1/storage/thumbnails/${p.thumbnail_key}`
