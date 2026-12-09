@@ -9,3 +9,6 @@ uploads
 *.log
 *.sqlite
 *.sqlite-*
+
+.vercel
+.env*
