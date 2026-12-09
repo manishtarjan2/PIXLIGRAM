@@ -173,6 +173,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [uploading, setUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadStatusText, setUploadStatusText] = useState('');
+  const [uploadJobMeta, setUploadJobMeta] = useState<{ thumbUrl: string | null; isVideo: boolean; label: string; mode: string } | null>(null);
   const [composerError, setComposerError] = useState('');
   const [isDraggingComposer, setIsDraggingComposer] = useState(false);
   const [composerAspect, setComposerAspect] = useState<'auto' | '1:1' | '4:5' | '9:16' | '16:9'>('auto');
@@ -2675,6 +2676,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const handlePublishMoment = async (e: React.FormEvent) => {
     e.preventDefault();
     setComposerError('');
+    if (uploading) {
+      showToast('A post is already uploading in the background...', 'error');
+      return;
+    }
     if (!isLoggedIn) {
       showToast('Please log in to publish posts or Moments.', 'error');
       onOpenLogin?.();
@@ -2692,13 +2697,87 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       localStorage.setItem('pixlix_social_name', cleanAuthor);
     } catch { }
 
+    // Snapshot composer state immediately so user goes straight to the Feed with Instagram-style top upload progress
+    const snapMode = composerMode;
+    const snapFiles = [...composerFiles];
+    const snapCaption = caption.trim();
+    const snapLocation = location.trim();
+    const snapEventTag = eventTag.trim();
+    const snapCollageLayout = composerCollageLayout;
+    const snapFusionPartners = [...fusionPartners];
+    const snapAudioSource = selectedAudioSource;
+    const snapAudioMode = composerAudioMode;
+    const snapLook = composerLook;
+    const snapEffect = composerEffect;
+    const snapStickers = [...composerStickers];
+    const snapFcOutfitTitle = fcOutfitTitle.trim();
+    const snapFcVibe = fcVibe;
+    const snapFcBrands = fcBrands.trim();
+    const snapFcProducts = [...fcProducts];
+    const snapStoryPayload: StoryMetaData = {
+      look: composerLook,
+      storyText: storyText.trim(),
+      fontStyle: storyFont,
+      textColor: storyColor,
+      textBg: storyTextBg,
+      textPos: storyTextPos,
+      mentions: storyMentions,
+      location: location.trim(),
+      musicMood: storyMusicMood.trim()
+    };
+
+    const firstSnap = snapFiles[0];
+    const firstIsVid = Boolean(firstSnap && isVideoFilename(firstSnap.name, firstSnap.type));
+    const jobThumbUrl = firstSnap && !firstIsVid ? URL.createObjectURL(firstSnap) : null;
+    const jobLabel =
+      snapMode === 'moment'
+        ? '24h Moment'
+        : snapMode === 'vybe'
+          ? 'Vybe Reel'
+          : snapMode === 'fitcheck'
+            ? 'Fit Check'
+            : snapFiles.length > 1
+              ? `${snapFiles.length}-item Collage`
+              : 'Pixligram Post';
+
+    setUploadJobMeta({ thumbUrl: jobThumbUrl, isVideo: firstIsVid, label: jobLabel, mode: snapMode });
     setUploading(true);
-    setUploadPercent(0);
-    setUploadStatusText('Preparing upload...');
+    setUploadPercent(1);
+    setUploadStatusText(snapMode === 'moment' ? 'Sharing Moment...' : snapMode === 'vybe' ? 'Sharing Vybe reel...' : 'Sharing to Feed...');
+
+    // Close composer immediately & jump to the Feed page
+    stopInAppCamera();
+    handlePickComposerFile(null);
+    setCaption('');
+    setLocation('');
+    setEventTag('');
+    setFcOutfitTitle('');
+    setFcBrands('');
+    setFcProducts([{ name: '', price: '', url: '' }]);
+    setComposerLook('natural');
+    setComposerEffect('none');
+    setComposerStickers([]);
+    setComposerStickerInput('');
+    setComposerAspect('auto');
+    setComposerCollageLayout('grid');
+    composerAudioRef.current?.pause();
+    setComposerAudioPlaying(false);
+    setSelectedAudioSource(null);
+    setComposerAudioMode('replace');
+    setComposerAudioPickerOpen(false);
+    setMobileComposerTool('none');
+    resetStoryFields();
+    setComposerError('');
+    setComposerOpen(false);
+    setActiveProfileKey(null);
+    setFeedScope('all');
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch { }
 
     try {
       const formData = new FormData();
-      const rawUploadList = composerMode === 'moment' || composerMode === 'vybe' ? [composerFiles[0]] : composerFiles;
+      const rawUploadList = snapMode === 'moment' || snapMode === 'vybe' ? [snapFiles[0]] : snapFiles;
       const isRemoteHost = isRemoteVercelHost();
       const perPhotoLimit = isRemoteHost ? 3.0 * 1024 * 1024 : 15 * 1024 * 1024;
       const preExtractedByFile = new Map<File, Awaited<ReturnType<typeof extractVideoMetadataAndPoster>>>();
@@ -2710,17 +2789,20 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           const vMeta = await extractVideoMetadataAndPoster(f);
           const shortEdge = Math.min(vMeta.width || 1080, vMeta.height || 1920);
           const budget = getVybeVideoBudget(vMeta.duration, vMeta.width, vMeta.height);
-          const effectiveMaxBytes = composerMode === 'moment'
+          const effectiveMaxBytes = snapMode === 'moment'
             ? Math.min(budget.maxBytes, 24 * 1024 * 1024)
             : budget.maxBytes;
           const isExtra = shortEdge > 1080 || f.size > effectiveMaxBytes;
           if (isExtra) {
-            setUploadStatusText(`Compressing ${f.name} to 1080p max (${Math.round(effectiveMaxBytes / (1024 * 1024))} MB limit)...`);
+            setUploadStatusText(`Compressing ${f.name} to 1080p max...`);
             const comp = await compressVideoForUpload(f, {
               targetMaxBytes: effectiveMaxBytes,
               maxShortEdge: 1080,
               preExtractedMeta: vMeta,
-              onProgress: (pct) => setUploadStatusText(`Compressing video (${pct}%): ${f.name}...`)
+              onProgress: (pct) => {
+                setUploadPercent(Math.max(2, Math.min(45, Math.round(pct * 0.45))));
+                setUploadStatusText(`Preparing video (${pct}%)...`);
+              }
             });
             preExtractedByFile.set(comp.file, comp.meta);
             uploadList.push(comp.file);
@@ -2746,71 +2828,60 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           for (const f of uploadList) {
             formData.append('files', f);
           }
-          formData.append('collageLayout', composerCollageLayout);
+          formData.append('collageLayout', snapCollageLayout);
         }
       } else {
         if (uploadList.length > 1) {
-          formData.append('collageLayout', composerCollageLayout);
+          formData.append('collageLayout', snapCollageLayout);
         }
       }
       formData.append('authorName', cleanAuthor);
-      if (caption.trim()) formData.append('caption', caption.trim());
-      if (location.trim()) formData.append('location', location.trim());
-      if (eventTag.trim()) formData.append('eventTag', eventTag.trim().toUpperCase());
-      if (composerMode !== 'moment' && fusionPartners.length > 0) {
+      if (snapCaption) formData.append('caption', snapCaption);
+      if (snapLocation) formData.append('location', snapLocation);
+      if (snapEventTag) formData.append('eventTag', snapEventTag.toUpperCase());
+      if (snapMode !== 'moment' && snapFusionPartners.length > 0) {
         formData.append(
           'fusionPartners',
-          JSON.stringify(fusionPartners.map(f => ({ profileKey: f.profileKey, username: f.username })))
+          JSON.stringify(snapFusionPartners.map(f => ({ profileKey: f.profileKey, username: f.username })))
         );
       }
-      if (composerMode !== 'moment' && selectedAudioSource) {
-        formData.append('postMode', composerMode);
-        if (selectedAudioSource.postId) {
-          formData.append('audioSourcePostId', selectedAudioSource.postId);
-        } else if (selectedAudioSource.musicTrackId) {
-          formData.append('musicTrackId', selectedAudioSource.musicTrackId);
+      if (snapMode !== 'moment' && snapAudioSource) {
+        formData.append('postMode', snapMode);
+        if (snapAudioSource.postId) {
+          formData.append('audioSourcePostId', snapAudioSource.postId);
+        } else if (snapAudioSource.musicTrackId) {
+          formData.append('musicTrackId', snapAudioSource.musicTrackId);
         }
-        formData.append('audioTitle', selectedAudioSource.title);
-        formData.append('audioMode', composerAudioMode);
+        formData.append('audioTitle', snapAudioSource.title);
+        formData.append('audioMode', snapAudioMode);
       }
-      if (composerMode !== 'moment' && (composerLook !== 'natural' || composerEffect !== 'none' || composerStickers.length > 0)) {
+      if (snapMode !== 'moment' && (snapLook !== 'natural' || snapEffect !== 'none' || snapStickers.length > 0)) {
         formData.append(
           'visualMeta',
           JSON.stringify({
-            look: composerLook,
-            effect: composerEffect,
-            stickers: composerStickers
+            look: snapLook,
+            effect: snapEffect,
+            stickers: snapStickers
           })
         );
       }
-      if (composerMode === 'fitcheck') {
-        const cleanProducts = fcProducts
+      if (snapMode === 'fitcheck') {
+        const cleanProducts = snapFcProducts
           .map(p => ({ name: p.name.trim(), price: p.price.trim(), url: p.url.trim() }))
           .filter(p => p.name || p.price || p.url);
         formData.append(
           'fitCheckMeta',
           JSON.stringify({
             isFitCheck: true,
-            outfitTitle: fcOutfitTitle.trim() || 'Fit Check Look',
-            vibe: fcVibe || 'Streetwear',
-            brands: fcBrands.trim(),
+            outfitTitle: snapFcOutfitTitle || 'Fit Check Look',
+            vibe: snapFcVibe || 'Streetwear',
+            brands: snapFcBrands,
             products: cleanProducts
           })
         );
       }
-      if (composerMode === 'moment') {
-        const storyPayload: StoryMetaData = {
-          look: composerLook,
-          storyText: storyText.trim(),
-          fontStyle: storyFont,
-          textColor: storyColor,
-          textBg: storyTextBg,
-          textPos: storyTextPos,
-          mentions: storyMentions,
-          location: location.trim(),
-          musicMood: storyMusicMood.trim()
-        };
-        formData.append('storyMeta', JSON.stringify(storyPayload));
+      if (snapMode === 'moment') {
+        formData.append('storyMeta', JSON.stringify(snapStoryPayload));
       }
 
       const videoMetaList: any[] = [];
@@ -2824,7 +2895,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           hasAnyVideo = true;
           const cachedMeta = preExtractedByFile.get(currentFile);
           if (!cachedMeta) {
-            setUploadStatusText(`Extracting video poster & duration (${idx + 1}/${uploadList.length})...`);
+            setUploadStatusText(`Preparing video (${idx + 1}/${uploadList.length})...`);
           }
           const extracted = cachedMeta || (await extractVideoMetadataAndPoster(currentFile));
           videoMetaList[idx] = {
@@ -2842,8 +2913,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           }
           if (useSplitOrChunked) {
             const objectKey = await uploadSocialChunkedFile(currentFile, token || '', (pct) => {
-              setUploadPercent(pct);
-              setUploadStatusText(`Uploading high-quality ${composerMode === 'vybe' ? 'Vybe' : 'video'} (${pct}%)...`);
+              setUploadPercent(Math.max(5, Math.min(96, pct)));
+              setUploadStatusText(`Uploading ${snapMode === 'vybe' ? 'Vybe reel' : 'video'}...`);
             });
             chunkedVideosPayload.push({
               objectKey,
@@ -2858,8 +2929,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         } else {
           videoMetaList[idx] = {};
           if (useSplitOrChunked) {
-            setUploadStatusText(`Uploading high-res photo (${idx + 1}/${uploadList.length})...`);
-            setUploadPercent(Math.min(95, Math.round(((idx + 0.5) / uploadList.length) * 100)));
+            setUploadStatusText(`Uploading photo ${idx + 1} of ${uploadList.length}...`);
+            setUploadPercent(Math.max(5, Math.min(95, Math.round(((idx + 0.5) / uploadList.length) * 100))));
             const staged = await stageSocialPhoto(currentFile, token || '');
             stagedItemsPayload.push(staged);
           }
@@ -2876,15 +2947,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
 
       setUploadStatusText(
-        composerMode === 'moment'
-          ? 'Adding to Moments...'
-          : composerMode === 'vybe'
-            ? 'Uploading Vybe reel...'
+        snapMode === 'moment'
+          ? 'Sharing Moment...'
+          : snapMode === 'vybe'
+            ? 'Finishing Vybe reel...'
             : uploadList.length > 1
-              ? `Uploading ${uploadList.length} collage photos...`
-              : 'Uploading media...'
+              ? `Sharing ${uploadList.length} photos...`
+              : 'Sharing post...'
       );
-      const endpoint = composerMode === 'moment' ? '/api/v1/social/moments' : '/api/v1/social/posts';
+      const endpoint = snapMode === 'moment' ? '/api/v1/social/moments' : '/api/v1/social/posts';
       const created: any = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', endpoint);
@@ -2892,10 +2963,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         }
         xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable) {
-            const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+          if (ev.lengthComputable && !useSplitOrChunked) {
+            const pct = Math.max(5, Math.min(98, Math.round((ev.loaded / ev.total) * 100)));
             setUploadPercent(pct);
-            if (pct >= 99) setUploadStatusText('Processing preview on server...');
+            if (pct >= 98) setUploadStatusText('Finalizing post...');
           }
         };
         xhr.onload = () => {
@@ -2911,22 +2982,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         xhr.send(formData);
       });
 
-      const publishedMode = composerMode;
+      const publishedMode = snapMode;
       const publishedCount = uploadList.length;
       setUploadPercent(100);
+      setUploadStatusText('Posted!');
       if (publishedMode === 'moment') {
         await loadMoments();
       } else {
         setPosts(prev => [created, ...prev]);
-        if (publishedMode === 'vybe') {
-          setActiveProfileKey(null);
-          setFeedScope('clips');
-        } else if (publishedMode === 'fitcheck') {
-          setActiveProfileKey(null);
-          setFeedScope('fitcheck');
-        } else if (activeProfileKey === myProfileKey) {
-          openProfile(myProfileKey, profileTab);
-        }
         if (!currentUser?.id) {
           const updatedMine = [created.id, ...myPostIds];
           setMyPostIds(updatedMine);
@@ -2936,28 +2999,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         }
       }
 
-      handlePickComposerFile(null);
-      setCaption('');
-      setLocation('');
-      setEventTag('');
-      setFcOutfitTitle('');
-      setFcBrands('');
-      setFcProducts([{ name: '', price: '', url: '' }]);
-      setComposerLook('natural');
-      setComposerEffect('none');
-      setComposerStickers([]);
-      setComposerStickerInput('');
-      setComposerAspect('auto');
-      setComposerCollageLayout('grid');
-      composerAudioRef.current?.pause();
-      setComposerAudioPlaying(false);
-      setSelectedAudioSource(null);
-      setComposerAudioMode('replace');
-      setComposerAudioPickerOpen(false);
-      setMobileComposerTool('none');
-      resetStoryFields();
-      setComposerError('');
-      setComposerOpen(false);
       showToast(
         publishedMode === 'moment'
           ? 'Moment added (visible for 24h)!'
@@ -2974,9 +3015,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       setComposerError(msg);
       showToast(msg, 'error');
     } finally {
+      if (jobThumbUrl) {
+        try { URL.revokeObjectURL(jobThumbUrl); } catch { }
+      }
       setUploading(false);
       setUploadPercent(0);
       setUploadStatusText('');
+      setUploadJobMeta(null);
     }
   };
 
@@ -3845,6 +3890,40 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
         {/* Main Center/Right Column */}
         <div className="flex-1 min-w-0 space-y-3 sm:space-y-5">
+          {/* Instagram-style Top Feed Upload Progress Bar */}
+          {uploading && (
+            <div className="p-2.5 sm:p-3 rounded-2xl bg-slate-900/95 border border-slate-800 shadow-lg space-y-2 animate-in fade-in duration-150">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-xl overflow-hidden bg-slate-950 border border-slate-800 shrink-0 flex items-center justify-center">
+                    {uploadJobMeta?.thumbUrl && !uploadJobMeta.isVideo ? (
+                      <img src={uploadJobMeta.thumbUrl} alt="Uploading" className="w-full h-full object-cover" />
+                    ) : (
+                      <Film className="w-5 h-5 text-cyan-400 animate-pulse" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-white truncate">
+                      {uploadStatusText || 'Sharing to Pixligram...'}
+                    </p>
+                    <p className="text-[10px] text-slate-400 truncate">
+                      {uploadJobMeta?.label || 'Uploading media'}
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-xs font-mono font-extrabold text-cyan-300 shrink-0">
+                  {uploadPercent}%
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-fuchsia-500 via-amber-400 to-cyan-400 transition-all duration-200"
+                  style={{ width: `${Math.max(4, uploadPercent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* 1. Moments Strip Only (All navigation moved to Desktop Sidebar + Mobile Header & Bottom Bar) */}
           {!activeProfileKey && feedScope !== 'people' && feedScope !== 'notifications' && feedScope !== 'messages' && feedScope !== 'clips' && (
             <div className="p-2.5 sm:p-4 rounded-2xl sm:rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-fuchsia-950/35 border border-slate-800/90 shadow-xl space-y-2.5">
