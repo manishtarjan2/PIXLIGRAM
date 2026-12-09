@@ -121,6 +121,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [workspaceEditOpen, setWorkspaceEditOpen] = useState<boolean>(false);
   const [workspaceUploadFolder, setWorkspaceUploadFolder] = useState<string>('All');
   const [skipDuplicatesOnUpload, setSkipDuplicatesOnUpload] = useState<boolean>(true);
+  const [compressVideosOnUpload, setCompressVideosOnUpload] = useState<boolean>(true);
   const [isBatchOperating, setIsBatchOperating] = useState<boolean>(false);
 
   const isPhotographer = user?.role === 'photographer';
@@ -438,6 +439,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         files: uploadFiles,
         folder,
         skipDuplicates: skipDuplicatesOnUpload,
+        compressVideos: compressVideosOnUpload,
         onProgress: setUploadProgress,
         onBatchComplete: (done, total) => {
           const now = Date.now();
@@ -450,7 +452,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       });
       const skipNote = result.skippedCount > 0 ? ` • Skipped ${result.skippedCount} already uploaded` : '';
       if (result.failedCount > 0) {
-        showToast(`Uploaded ${result.uploadedCount} file(s)${skipNote}; ${result.failedCount} failed`, 'error');
+        const errHint = result.errors?.[0] ? ` (${result.errors[0]})` : '';
+        showToast(`Uploaded ${result.uploadedCount} file(s)${skipNote}; ${result.failedCount} failed${errHint}`, 'error');
       } else if (result.uploadedCount === 0 && result.skippedCount > 0) {
         showToast(`All ${result.skippedCount} file(s) are already uploaded in "${folder}"!`);
       } else {
@@ -1467,15 +1470,26 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
                     {!isUploading && (
-                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={skipDuplicatesOnUpload}
-                          onChange={e => setSkipDuplicatesOnUpload(e.target.checked)}
-                          className="accent-cyan-400 rounded"
-                        />
-                        <span>Skip existing (Resume)</span>
-                      </label>
+                      <>
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={compressVideosOnUpload}
+                            onChange={e => setCompressVideosOnUpload(e.target.checked)}
+                            className="accent-cyan-400 rounded"
+                          />
+                          <span>Compress videos</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={skipDuplicatesOnUpload}
+                            onChange={e => setSkipDuplicatesOnUpload(e.target.checked)}
+                            className="accent-cyan-400 rounded"
+                          />
+                          <span>Skip existing (Resume)</span>
+                        </label>
+                      </>
                     )}
                     {!isUploading && (
                       <button
@@ -1532,7 +1546,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-300 truncate max-w-md">
-                        {uploadProgress.phase === 'preparing' ? 'Preparing video poster / metadata:' : uploadProgress.phase === 'processing' ? 'Finalizing on server:' : 'Uploading:'} <strong className="text-white">{uploadProgress.currentFileLabel}</strong>
+                        {uploadProgress.phase === 'compressing' ? 'Compressing video:' : uploadProgress.phase === 'preparing' ? 'Checking / preparing:' : uploadProgress.phase === 'processing' ? 'Finalizing on server:' : 'Uploading:'} <strong className="text-white">{uploadProgress.currentFileLabel}</strong>
                       </span>
                       <div className="flex items-center gap-3 shrink-0 font-mono text-[11px]">
                         <span className="text-cyan-400 font-bold">{uploadProgress.percent}%</span>
@@ -2356,8 +2370,16 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                     </button>
                   </div>
                   {isUploading && uploadProgress && (
-                    <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
-                      <div className="h-full bg-cyan-400 transition-all duration-200" style={{ width: `${uploadProgress.percent}%` }} />
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] text-slate-300">
+                        <span className="truncate">
+                          {uploadProgress.phase === 'compressing' ? 'Compressing video:' : uploadProgress.phase === 'processing' ? 'Finalizing:' : 'Uploading:'} {uploadProgress.currentFileLabel}
+                        </span>
+                        <span className="font-mono text-cyan-400">{uploadProgress.percent}%</span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                        <div className="h-full bg-cyan-400 transition-all duration-200" style={{ width: `${uploadProgress.percent}%` }} />
+                      </div>
                     </div>
                   )}
                 </div>

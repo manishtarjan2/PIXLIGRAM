@@ -144,6 +144,19 @@ const MediaBlobSchema = new Schema({
   updatedAt: { type: Date, default: Date.now }
 });
 
+const MediaChunkSchema = new Schema({
+  _id: { type: String, required: true },
+  scope: { type: String, required: true, default: 'events' },
+  key: { type: String, required: true, index: true },
+  chunkIndex: { type: Number, required: true },
+  totalChunks: { type: Number, required: true },
+  chunkSize: { type: Number, required: true },
+  totalSize: { type: Number, required: true },
+  contentType: { type: String, default: 'video/mp4' },
+  data: { type: Buffer, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -155,6 +168,7 @@ export const DownloadEntitlementModel = mongoose.models.DownloadEntitlement || m
 export const AuditLogModel = mongoose.models.AuditLog || mongoose.model('AuditLog', AuditLogSchema);
 export const SqliteSnapshotModel = mongoose.models.SqliteSnapshot || mongoose.model('SqliteSnapshot', SqliteSnapshotSchema, 'app_sqlite_snapshots');
 export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('MediaBlob', MediaBlobSchema, 'app_media_blobs');
+export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('MediaChunk', MediaChunkSchema, 'app_media_chunks');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -368,6 +382,110 @@ export async function updateMediaAssetsInMongo(filter: Record<string, any>, setF
   }
 }
 
+export async function saveMediaChunkToMongo(params: {
+  scope?: string;
+  key: string;
+  chunkIndex: number;
+  totalChunks: number;
+  chunkSize: number;
+  totalSize: number;
+  contentType?: string;
+  buffer: Buffer;
+}): Promise<boolean> {
+  if (!isMongoConnected() || !params.buffer || params.buffer.length === 0 || params.buffer.length > MAX_MONGO_MEDIA_BYTES) {
+    return false;
+  }
+  const scope = params.scope || 'events';
+  const cleanKey = params.key.replace(/^.*[\\/]/, '');
+  const id = `${scope}/${cleanKey}::${params.chunkIndex}`;
+  try {
+    await MediaChunkModel.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          scope,
+          key: cleanKey,
+          chunkIndex: params.chunkIndex,
+          totalChunks: params.totalChunks,
+          chunkSize: params.chunkSize,
+          totalSize: params.totalSize,
+          contentType: params.contentType || 'video/mp4',
+          data: params.buffer,
+          updatedAt: new Date()
+        }
+      },
+      { upsert: true }
+    );
+    return true;
+  } catch (err: any) {
+    console.warn('MongoDB media chunk save warning:', err?.message || err);
+    return false;
+  }
+}
+
+export async function getMediaChunkMetaFromMongo(
+  key: string,
+  preferredScope = 'events'
+): Promise<{ key: string; scope: string; totalChunks: number; chunkSize: number; totalSize: number; contentType: string } | null> {
+  if (!isMongoConnected() || !key) return null;
+  const cleanKey = key.replace(/^.*[\\/]/, '');
+  const scopes = preferredScope === 'social' ? ['social', 'events'] : ['events', 'social'];
+  try {
+    for (const sc of scopes) {
+      const doc = await MediaChunkModel.findById(`${sc}/${cleanKey}::0`)
+        .select('key scope totalChunks chunkSize totalSize contentType')
+        .lean<{ key?: string; scope?: string; totalChunks?: number; chunkSize?: number; totalSize?: number; contentType?: string } | null>();
+      if (doc && doc.totalSize && doc.chunkSize && doc.totalChunks) {
+        return {
+          key: doc.key || cleanKey,
+          scope: doc.scope || sc,
+          totalChunks: doc.totalChunks,
+          chunkSize: doc.chunkSize,
+          totalSize: doc.totalSize,
+          contentType: doc.contentType || 'video/mp4'
+        };
+      }
+    }
+    return null;
+  } catch (err: any) {
+    console.warn('MongoDB chunk meta warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function loadMediaChunkFromMongo(
+  key: string,
+  chunkIndex: number,
+  scope = 'events'
+): Promise<Buffer | null> {
+  if (!isMongoConnected()) return null;
+  const cleanKey = key.replace(/^.*[\\/]/, '');
+  try {
+    const doc = await MediaChunkModel.findById(`${scope}/${cleanKey}::${chunkIndex}`)
+      .select('data')
+      .lean<{ data?: any } | null>();
+    if (!doc?.data) return null;
+    return Buffer.isBuffer(doc.data)
+      ? doc.data
+      : doc.data?.buffer
+        ? Buffer.from(doc.data.buffer)
+        : Buffer.from(doc.data);
+  } catch (err: any) {
+    console.warn('MongoDB chunk read warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function deleteMediaChunksFromMongo(keys: string[]): Promise<void> {
+  const cleanKeys = keys.filter(Boolean).map(k => String(k).replace(/^.*[\\/]/, ''));
+  if (!isMongoConnected() || cleanKeys.length === 0) return;
+  try {
+    await MediaChunkModel.deleteMany({ key: { $in: cleanKeys } });
+  } catch (err: any) {
+    console.warn('MongoDB chunk delete warning:', err?.message || err);
+  }
+}
+
 export async function markMediaAssetsDeletedInMongo(
   filter: Record<string, any>,
   blobKeysToRemove: Array<{ scope: string; bucket: string; key?: string | null }> = []
@@ -380,6 +498,12 @@ export async function markMediaAssetsDeletedInMongo(
       .map(b => `${b.scope}/${b.bucket}/${String(b.key).replace(/^.*[\\/]/, '')}`);
     if (ids.length > 0) {
       await MediaBlobModel.deleteMany({ _id: { $in: ids } });
+    }
+    const origKeys = blobKeysToRemove
+      .filter(b => b.bucket === 'originals' && Boolean(b.key))
+      .map(b => String(b.key));
+    if (origKeys.length > 0) {
+      await deleteMediaChunksFromMongo(origKeys);
     }
   } catch (err: any) {
     console.warn('MongoDB MediaAsset delete warning:', err?.message || err);

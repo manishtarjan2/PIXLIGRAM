@@ -120,7 +120,8 @@ export function UploaderPortal({ token, user, onLoginSuccess, showToast }: any) 
       });
       const skipNote = res.skippedCount > 0 ? ` • Skipped ${res.skippedCount} already uploaded` : '';
       if (res.failedCount > 0) {
-        showToast(`Uploaded ${res.uploadedCount} file(s)${skipNote}; ${res.failedCount} failed`, 'error');
+        const errHint = res.errors?.[0] ? ` (${res.errors[0]})` : '';
+        showToast(`Uploaded ${res.uploadedCount} file(s)${skipNote}; ${res.failedCount} failed${errHint}`, 'error');
       } else if (res.uploadedCount === 0 && res.skippedCount > 0) {
         showToast(`All ${res.skippedCount} file(s) are already uploaded in "${selectedFolder}"!`);
       } else {
@@ -340,7 +341,7 @@ export function UploaderPortal({ token, user, onLoginSuccess, showToast }: any) 
                     <div className="space-y-2 pt-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-slate-300 truncate max-w-md">
-                          {uploadProgress.phase === 'preparing' ? 'Preparing video:' : uploadProgress.phase === 'processing' ? 'Finalizing:' : 'Uploading:'} <strong className="text-white">{uploadProgress.currentFileLabel}</strong>
+                          {uploadProgress.phase === 'compressing' ? 'Compressing video:' : uploadProgress.phase === 'preparing' ? 'Preparing video:' : uploadProgress.phase === 'processing' ? 'Finalizing:' : 'Uploading:'} <strong className="text-white">{uploadProgress.currentFileLabel}</strong>
                         </span>
                         <div className="flex items-center gap-3 font-mono text-[11px]">
                           <span className="text-cyan-400 font-bold">{uploadProgress.percent}%</span>

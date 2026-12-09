@@ -13,7 +13,7 @@ import qrcode from 'qrcode';
 
 import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion } from './db';
 import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
-import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo, PendingMongoBlob } from './media';
+import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo, collectMongoBlob, PendingMongoBlob } from './media';
 import { PaymentService } from './payment';
 import { seedDemoEventAndMedia } from './demoSeed';
 import { generateDemoMediaAssets } from './demoMedia';
@@ -22,6 +22,8 @@ import {
   connectMongoDB,
   isMongoConnected,
   saveMediaBlobsBulk,
+  saveMediaChunkToMongo,
+  deleteMediaChunksFromMongo,
   upsertMediaAssetsToMongo,
   fetchMediaAssetsFromMongo,
   updateMediaAssetsInMongo,
@@ -1568,19 +1570,92 @@ app.get('/api/v1/uploader/assigned-events', authMiddleware, requireRole('uploade
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.3gp', '.mpeg', '.mpg']);
 
-app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: Request, res: Response) => {
-  const eventId = req.params.id;
+function authorizeEventUpload(req: Request, res: Response, eventId: string): any | null {
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
-  if (!event) return res.status(404).json({ error: 'Event not found' });
-
-  // Verify permission: Photographer owner, assigned uploader, or admin
+  if (!event) {
+    res.status(404).json({ error: 'Event not found' });
+    return null;
+  }
   const isOwner = event.photographer_id === req.user!.id;
   const isAdmin = req.user!.role === 'admin';
   const isAssigned = db.prepare('SELECT id FROM uploader_assignments WHERE event_id = ? AND uploader_user_id = ?').get(eventId, req.user!.id);
-
   if (!isOwner && !isAdmin && !isAssigned) {
-    return res.status(403).json({ error: 'Not authorized to upload to this event' });
+    res.status(403).json({ error: 'Not authorized to upload to this event' });
+    return null;
   }
+  return event;
+}
+
+function loadExistingFolderNameSets(eventId: string, targetFolder: string): { names: Set<string>; stems: Set<string> } {
+  const names = new Set<string>();
+  const stems = new Set<string>();
+  const existingRows = db.prepare(
+    `SELECT original_filename, COALESCE(folder_name, 'All') as folder_name FROM media_assets WHERE event_id = ?`
+  ).all(eventId) as Array<{ original_filename: string; folder_name: string }>;
+  const normFolder = targetFolder.toLowerCase();
+  for (const r of existingRows) {
+    if (String(r.folder_name || 'All').toLowerCase() === normFolder && r.original_filename) {
+      const lower = r.original_filename.toLowerCase();
+      names.add(lower);
+      stems.add(lower.replace(/\.[^.]+$/, ''));
+    }
+  }
+  return { names, stems };
+}
+
+async function streamEventMediaAsset(
+  req: Request,
+  res: Response,
+  media: any,
+  opts: { downloadOriginal?: boolean } = {}
+) {
+  if (opts.downloadOriginal) {
+    let filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
+    let downloadMime = media.mime_type;
+    let downloadName = media.original_filename;
+    if (!fs.existsSync(filePath)) {
+      if (media.type === 'video' && media.object_key) {
+        const streamed = await MediaService.streamMongoChunksWithRange(req, res, media.object_key, downloadMime, downloadName, 'events');
+        if (streamed) return;
+      }
+      if (media.type !== 'video' && media.preview_key) {
+        const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
+        if (fallbackPreview) {
+          filePath = fallbackPreview;
+          downloadMime = 'image/webp';
+          const base = path.basename(media.original_filename || media.id, path.extname(media.original_filename || ''));
+          downloadName = `${base}_HD.webp`;
+        }
+      }
+    }
+    return MediaService.streamFileWithRange(req, res, filePath, downloadMime, downloadName);
+  }
+
+  await ensureStorageFile('originals', media.object_key, 'events');
+  if (media.stream_preview_key) {
+    await ensureStorageFile('previews', media.stream_preview_key, 'events');
+  }
+  let { filePath, mimeType } = resolveStreamFile(media);
+  if (!fs.existsSync(filePath)) {
+    if (media.type === 'video' && media.object_key) {
+      const streamed = await MediaService.streamMongoChunksWithRange(req, res, media.object_key, mimeType, undefined, 'events');
+      if (streamed) return;
+    }
+    if (media.type !== 'video' && media.preview_key) {
+      const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
+      if (prevPath) {
+        filePath = prevPath;
+        mimeType = 'image/webp';
+      }
+    }
+  }
+  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+}
+
+app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  const event = authorizeEventUpload(req, res, eventId);
+  if (!event) return;
 
   const allFiles = (req.files as Express.Multer.File[]) || [];
   const files = allFiles.filter(f => f.fieldname === 'files');
@@ -1801,6 +1876,196 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
   });
 });
 
+// Chunked cloud upload for compressed/large videos (>3.4MB) that exceed single-request serverless payload limits
+app.post('/api/v1/events/:id/upload-chunk', authMiddleware, upload.single('chunk'), async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  const event = authorizeEventUpload(req, res, eventId);
+  if (!event) {
+    if (req.file?.path) fs.unlink(req.file.path, () => { });
+    return;
+  }
+
+  const chunkFile = req.file;
+  if (!chunkFile) {
+    return res.status(400).json({ error: 'Missing video chunk payload' });
+  }
+
+  try {
+    const objectKey = path.basename(String(req.body.objectKey || '').trim());
+    const chunkIndex = parseInt(String(req.body.chunkIndex ?? '-1'), 10);
+    const totalChunks = parseInt(String(req.body.totalChunks ?? '0'), 10);
+    const chunkSize = parseInt(String(req.body.chunkSize ?? '0'), 10);
+    const totalSize = parseInt(String(req.body.totalSize ?? '0'), 10);
+    const contentType = String(req.body.contentType || 'video/mp4').trim() || 'video/mp4';
+
+    if (!objectKey || chunkIndex < 0 || totalChunks <= 0 || chunkIndex >= totalChunks || chunkSize <= 0 || totalSize <= 0) {
+      return res.status(400).json({ error: 'Invalid video chunk metadata' });
+    }
+
+    const buffer = await fs.promises.readFile(chunkFile.path);
+    if (!isMongoConnected()) await connectMongoDB();
+
+    if (isMongoConnected()) {
+      const saved = await saveMediaChunkToMongo({
+        scope: 'events',
+        key: objectKey,
+        chunkIndex,
+        totalChunks,
+        chunkSize,
+        totalSize,
+        contentType,
+        buffer
+      });
+      if (!saved) {
+        return res.status(500).json({ error: 'Failed to persist video chunk to cloud storage' });
+      }
+    } else {
+      const destOrig = path.join(MEDIA_SCOPE_DIRS.events.originals, objectKey);
+      if (chunkIndex === 0) {
+        await fs.promises.writeFile(destOrig, buffer);
+      } else {
+        await fs.promises.appendFile(destOrig, buffer);
+      }
+    }
+
+    res.json({ ok: true, objectKey, chunkIndex });
+  } catch (err: any) {
+    console.error('Chunk upload error:', err);
+    res.status(500).json({ error: err?.message || 'Chunk upload failed' });
+  } finally {
+    fs.unlink(chunkFile.path, () => { });
+  }
+});
+
+app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.single('poster'), async (req: Request, res: Response) => {
+  const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  const event = authorizeEventUpload(req, res, eventId);
+  if (!event) {
+    if (req.file?.path) fs.unlink(req.file.path, () => { });
+    return;
+  }
+
+  const posterFile = req.file;
+  try {
+    const objectKey = path.basename(String(req.body.objectKey || '').trim());
+    const originalFilename = String(req.body.rawName || req.body.origName || objectKey).trim();
+    const targetFolder = String(req.body.folder || 'All').trim() || 'All';
+    const skipDuplicates = req.body.skipDuplicates !== '0';
+    const totalSize = parseInt(String(req.body.totalSize ?? '0'), 10);
+    const width = Math.max(1, Math.round(Number(req.body.width) || 1280));
+    const height = Math.max(1, Math.round(Number(req.body.height) || 720));
+    const duration = Math.max(0, Number(Number(req.body.duration || 0).toFixed(1)));
+    const resolvedMime = MediaService.getMimeType(originalFilename, String(req.body.mimeType || 'video/mp4'));
+
+    if (!objectKey || totalSize <= 0) {
+      return res.status(400).json({ error: 'Invalid upload completion metadata' });
+    }
+
+    if (skipDuplicates) {
+      await reconcileEventMediaFromMongo(eventId, false);
+      const { names, stems } = loadExistingFolderNameSets(eventId, targetFolder);
+      const lower = originalFilename.toLowerCase();
+      const stem = lower.replace(/\.[^.]+$/, '');
+      if (names.has(lower) || stems.has(stem)) {
+        await deleteMediaChunksFromMongo([objectKey]);
+        return res.json({
+          uploadedCount: 0,
+          skippedCount: 1,
+          items: [{ original_filename: originalFilename, status: 'skipped' }]
+        });
+      }
+    }
+
+    const baseKey = objectKey.replace(/\.[^.]+$/, '');
+    const thumbKey = `${baseKey}_vthumb.webp`;
+    const previewKey = `${baseKey}_vprev.webp`;
+    const destThumb = path.join(MEDIA_SCOPE_DIRS.events.thumbnails, thumbKey);
+    const destPreview = path.join(MEDIA_SCOPE_DIRS.events.previews, previewKey);
+
+    let posterBuf: Buffer | null = null;
+    if (posterFile?.path && fs.existsSync(posterFile.path)) {
+      posterBuf = await fs.promises.readFile(posterFile.path).catch(() => null);
+    }
+    await MediaService.writeVideoPosterPair(destThumb, destPreview, originalFilename, width, height, duration, posterBuf);
+
+    const pendingBlobs: PendingMongoBlob[] = [];
+    const collected = await Promise.all([
+      collectMongoBlob('events', 'thumbnails', thumbKey, destThumb, 'image/webp'),
+      collectMongoBlob('events', 'previews', previewKey, destPreview, 'image/webp')
+    ]);
+    for (const b of collected) if (b) pendingBlobs.push(b);
+
+    const mediaId = `med_${uuidv4().slice(0, 8)}`;
+    const createdAt = new Date().toISOString();
+    const row = {
+      id: mediaId,
+      event_id: eventId,
+      uploaded_by: req.user!.id,
+      object_key: objectKey,
+      original_filename: originalFilename,
+      type: 'video',
+      mime_type: resolvedMime,
+      size: totalSize,
+      width,
+      height,
+      duration,
+      folder_name: targetFolder,
+      thumbnail_key: thumbKey,
+      preview_key: previewKey,
+      stream_preview_key: null,
+      processing_status: 'ready',
+      download_price: 3.0,
+      created_at: createdAt
+    };
+
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO media_assets (
+          id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
+          width, height, duration, thumbnail_key, preview_key, stream_preview_key, folder_name, processing_status, download_price, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 3.0, ?)
+      `).run(
+        row.id, row.event_id, row.uploaded_by, row.object_key, row.original_filename,
+        row.type, row.mime_type, row.size, row.width, row.height, row.duration,
+        row.thumbnail_key, row.preview_key, row.stream_preview_key, row.folder_name, row.created_at
+      );
+      if (event.status === 'awaiting_payment' || event.status === 'uploading') {
+        db.prepare(`UPDATE events SET status = 'ready' WHERE id = ?`).run(eventId);
+      }
+    })();
+
+    if (!isMongoConnected()) await connectMongoDB();
+    await Promise.all([
+      pendingBlobs.length > 0 ? saveMediaBlobsBulk(pendingBlobs) : Promise.resolve(),
+      upsertMediaAssetsToMongo([row])
+    ]);
+
+    res.json({
+      uploadedCount: 1,
+      skippedCount: 0,
+      items: [{
+        id: mediaId,
+        original_filename: originalFilename,
+        type: 'video',
+        size: totalSize,
+        width,
+        height,
+        duration,
+        folder_name: targetFolder,
+        thumbnailUrl: `/api/v1/storage/thumbnails/${thumbKey}`,
+        previewUrl: `/api/v1/storage/previews/${previewKey}`,
+        streamUrl: `/api/v1/media/${mediaId}/stream`,
+        status: 'ready'
+      }]
+    });
+  } catch (err: any) {
+    console.error('Chunk upload finalize error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to finalize video upload' });
+  } finally {
+    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+  }
+});
+
 // Customer stats & download activity (SRS 4.5)
 app.get('/api/v1/customer/events/:id/activity', authMiddleware, (req: Request, res: Response) => {
   const eventId = req.params.id;
@@ -1873,19 +2138,7 @@ app.get('/api/v1/media/:mediaId/stream', authMiddleware, async (req: Request, re
     return res.status(403).json({ error: 'Not authorized to stream this media' });
   }
 
-  await ensureStorageFile('originals', media.object_key, 'events');
-  if (media.stream_preview_key) {
-    await ensureStorageFile('previews', media.stream_preview_key, 'events');
-  }
-  let { filePath, mimeType } = resolveStreamFile(media);
-  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
-    const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
-    if (prevPath) {
-      filePath = prevPath;
-      mimeType = 'image/webp';
-    }
-  }
-  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+  return streamEventMediaAsset(req, res, media);
 });
 
 // Customer & Studio can download their own original media for free (Master Access)
@@ -1909,19 +2162,7 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
     }
   }
 
-  let filePath = (await ensureStorageFile('originals', media.object_key, 'events')) || resolveStorageFileOrDefault('originals', media.object_key, 'events');
-  let downloadMime = media.mime_type;
-  let downloadName = media.original_filename;
-  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
-    const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
-    if (fallbackPreview) {
-      filePath = fallbackPreview;
-      downloadMime = 'image/webp';
-      const base = path.basename(media.original_filename || media.id, path.extname(media.original_filename || ''));
-      downloadName = `${base}_HD.webp`;
-    }
-  }
-  return MediaService.streamFileWithRange(req, res, filePath, downloadMime, downloadName);
+  return streamEventMediaAsset(req, res, media, { downloadOriginal: true });
 });
 
 // List media for an event (with scoped visibility)
@@ -2393,7 +2634,11 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
     return res.status(403).json({ error: 'Guest access link expired' });
   }
 
-  const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(req.params.mediaId, share.event_id) as any;
+  let media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(req.params.mediaId, share.event_id) as any;
+  if (!media) {
+    await reconcileEventMediaFromMongo(share.event_id, true);
+    media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(req.params.mediaId, share.event_id) as any;
+  }
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
   if (media.type === 'video' && !share.can_view_videos) {
@@ -2403,19 +2648,7 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
     return res.status(403).json({ error: 'Photo viewing is disabled for this guest invite' });
   }
 
-  await ensureStorageFile('originals', media.object_key, 'events');
-  if (media.stream_preview_key) {
-    await ensureStorageFile('previews', media.stream_preview_key, 'events');
-  }
-  let { filePath, mimeType } = resolveStreamFile(media);
-  if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
-    const prevPath = await ensureStorageFile('previews', media.preview_key, 'events');
-    if (prevPath) {
-      filePath = prevPath;
-      mimeType = 'image/webp';
-    }
-  }
-  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+  return streamEventMediaAsset(req, res, media);
 });
 
 // Create Order for ₹3 Photo Download (SRS 4.6, 5.5, BR-06)

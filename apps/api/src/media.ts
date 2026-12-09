@@ -6,8 +6,10 @@ import { execFile } from 'child_process';
 import { Request, Response } from 'express';
 import {
   connectMongoDB,
+  getMediaChunkMetaFromMongo,
   isMongoConnected,
   loadMediaBlobFromMongo,
+  loadMediaChunkFromMongo,
   saveMediaBlobToMongo,
   saveMediaBlobsBulk
 } from './mongooseDb';
@@ -487,6 +489,54 @@ export class MediaService {
       posterBuf = await this.extractVideoFrameBuffer(destOrig);
     }
 
+    await this.writeVideoPosterPair(destThumb, destPreview, originalName, width, height, duration, posterBuf);
+
+    // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
+    this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+
+    const pendingBlobs: PendingMongoBlob[] = [];
+    if (options.deferMongoSync) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
+        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
+      ]);
+      for (const b of collected) if (b) pendingBlobs.push(b);
+    } else if (isMongoConnected()) {
+      const collected = await Promise.all([
+        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
+        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
+      ]);
+      await saveMediaBlobsBulk(collected.filter((b): b is PendingMongoBlob => Boolean(b)));
+    }
+
+    return {
+      objectKey: origKey,
+      thumbnailKey: thumbKey,
+      previewKey: previewKey,
+      streamPreviewKey: FFMPEG_BIN ? streamPreviewKey : null,
+      width,
+      height,
+      duration,
+      originalSize: origStat.size,
+      pendingBlobs
+    };
+  }
+
+  /**
+   * Generate thumbnail (520px WebP) and preview (1280px WebP) poster files from a client poster buffer or fallback SVG.
+   */
+  static async writeVideoPosterPair(
+    destThumb: string,
+    destPreview: string,
+    originalName: string,
+    width: number,
+    height: number,
+    duration: number,
+    posterBuf?: Buffer | null
+  ): Promise<void> {
+    const ext = path.extname(originalName).toLowerCase() || '.mp4';
     let posterGenerated = false;
     if (posterBuf && posterBuf.length > 0) {
       try {
@@ -529,38 +579,88 @@ export class MediaService {
       await sharp(Buffer.from(fallbackSvg)).webp({ quality: 80 }).toFile(destThumb);
       await fs.promises.copyFile(destThumb, destPreview);
     }
+  }
 
-    // 3. Compress web-streaming MP4 preview copy in background while original stays untouched
-    this.enqueueVideoPreviewCompression(destOrig, streamPreviewKey, onCompressedReady, scope);
+  /**
+   * HTTP 206 Partial Content range streaming directly from MongoDB chunk documents (never buffers entire video in RAM).
+   */
+  static async streamMongoChunksWithRange(
+    req: Request,
+    res: Response,
+    key: string,
+    mimeType: string,
+    downloadFilename?: string,
+    preferredScope: MediaScope = 'events'
+  ): Promise<boolean> {
+    if (!isMongoConnected()) {
+      await connectMongoDB();
+    }
+    const meta = await getMediaChunkMetaFromMongo(key, preferredScope);
+    if (!meta) return false;
 
-    const pendingBlobs: PendingMongoBlob[] = [];
-    if (options.deferMongoSync) {
-      const collected = await Promise.all([
-        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
-        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
-      ]);
-      for (const b of collected) if (b) pendingBlobs.push(b);
-    } else if (isMongoConnected()) {
-      const collected = await Promise.all([
-        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
-        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
-      ]);
-      await saveMediaBlobsBulk(collected.filter((b): b is PendingMongoBlob => Boolean(b)));
+    const totalSize = meta.totalSize;
+    const chunkSize = meta.chunkSize;
+    const resolvedMime = mimeType || meta.contentType || this.getMimeType(key);
+
+    if (downloadFilename) {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
+      res.setHeader('Cache-Control', 'private, no-transform');
+    } else {
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const range = req.headers.range;
+    let start = 0;
+    let end = totalSize - 1;
+    let isPartial = false;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      start = parseInt(parts[0], 10);
+      end = parts[1] ? Math.min(parseInt(parts[1], 10), totalSize - 1) : totalSize - 1;
+      if (isNaN(start) || start >= totalSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return true;
+      }
+      isPartial = true;
     }
 
-    return {
-      objectKey: origKey,
-      thumbnailKey: thumbKey,
-      previewKey: previewKey,
-      streamPreviewKey: FFMPEG_BIN ? streamPreviewKey : null,
-      width,
-      height,
-      duration,
-      originalSize: origStat.size,
-      pendingBlobs
-    };
+    const contentLength = end - start + 1;
+    res.status(isPartial ? 206 : 200);
+    if (isPartial) {
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+    }
+    res.setHeader('Content-Length', contentLength);
+    res.setHeader('Content-Type', resolvedMime);
+
+    const startChunk = Math.floor(start / chunkSize);
+    const endChunk = Math.floor(end / chunkSize);
+
+    try {
+      for (let idx = startChunk; idx <= endChunk; idx++) {
+        if (res.writableEnded || res.destroyed) break;
+        const buf = await loadMediaChunkFromMongo(meta.key, idx, meta.scope);
+        if (!buf) break;
+        const chunkGlobalStart = idx * chunkSize;
+        const sliceStart = Math.max(0, start - chunkGlobalStart);
+        const sliceEnd = Math.min(buf.length, end - chunkGlobalStart + 1);
+        if (sliceEnd > sliceStart) {
+          const ok = res.write(buf.subarray(sliceStart, sliceEnd));
+          if (!ok) {
+            await new Promise<void>(resolve => res.once('drain', resolve));
+          }
+        }
+      }
+      if (!res.writableEnded) res.end();
+    } catch (err) {
+      console.warn('MongoDB chunk stream error:', err);
+      if (!res.headersSent) res.status(500).end();
+      else if (!res.writableEnded) res.end();
+    }
+    return true;
   }
 
   /**

@@ -237,7 +237,242 @@ export interface UploadProgressState {
   completedFiles: number;
   totalFiles: number;
   skippedFiles?: number;
-  phase: 'preparing' | 'uploading' | 'processing';
+  phase: 'preparing' | 'compressing' | 'uploading' | 'processing';
+}
+
+function pickSupportedRecorderMime(): { mimeType: string; ext: string } | null {
+  if (typeof MediaRecorder === 'undefined') return null;
+  const candidates = [
+    { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: '.mp4' },
+    { mimeType: 'video/mp4', ext: '.mp4' },
+    { mimeType: 'video/webm;codecs=vp9,opus', ext: '.webm' },
+    { mimeType: 'video/webm;codecs=vp8,opus', ext: '.webm' },
+    { mimeType: 'video/webm', ext: '.webm' }
+  ];
+  for (const c of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(c.mimeType)) return c;
+    } catch { }
+  }
+  return null;
+}
+
+export async function compressVideoForUpload(
+  file: File,
+  options: {
+    targetMaxBytes?: number;
+    onProgress?: (pct: number) => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<{ file: File; meta: VideoMetaResult; compressed: boolean }> {
+  const targetMaxBytes = options.targetMaxBytes ?? 3.2 * 1024 * 1024;
+  const fallbackMeta = await extractVideoMetadataAndPoster(file);
+  if (file.size <= targetMaxBytes) {
+    return { file, meta: fallbackMeta, compressed: false };
+  }
+
+  const mimeChoice = pickSupportedRecorderMime();
+  if (!mimeChoice || typeof document === 'undefined') {
+    return { file, meta: fallbackMeta, compressed: false };
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.playsInline = true;
+    video.muted = true; // start muted until AudioContext attaches (prevents audio playback out loud)
+
+    let settled = false;
+    let rafId = 0;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let recorder: MediaRecorder | null = null;
+    let audioCtx: AudioContext | null = null;
+    let destStream: MediaStream | null = null;
+
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (stallTimer) clearTimeout(stallTimer);
+      try {
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
+      } catch { }
+      try {
+        destStream?.getTracks().forEach(t => t.stop());
+      } catch { }
+      try {
+        audioCtx?.close().catch(() => { });
+      } catch { }
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch { }
+      URL.revokeObjectURL(objectUrl);
+      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+    };
+
+    const finishFallback = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ file, meta: fallbackMeta, compressed: false });
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Upload cancelled by user'));
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    video.onerror = () => finishFallback();
+
+    video.onloadedmetadata = async () => {
+      try {
+        const srcW = video.videoWidth || fallbackMeta.width || 1280;
+        const srcH = video.videoHeight || fallbackMeta.height || 720;
+        const duration = isFinite(video.duration) && video.duration > 0 ? video.duration : (fallbackMeta.duration || 0);
+
+        // If duration cannot be determined, skip re-encoding safely
+        if (!duration || duration <= 0) {
+          return finishFallback();
+        }
+
+        // Target bitrate sized toward 3.2 MB while preserving crisp >=360 kbps watchability
+        const rawTargetBps = Math.floor(((targetMaxBytes * 8) / Math.max(duration, 1)) - 72_000);
+        const videoBps = Math.max(360_000, Math.min(1_400_000, rawTargetBps));
+        const maxEdge = videoBps < 500_000 ? 854 : videoBps < 850_000 ? 1024 : 1280;
+        const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+        const dstW = Math.max(2, Math.floor((srcW * scale) / 2) * 2);
+        const dstH = Math.max(2, Math.floor((srcH * scale) / 2) * 2);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = dstW;
+        canvas.height = dstH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx || typeof canvas.captureStream !== 'function') {
+          return finishFallback();
+        }
+
+        const stream = canvas.captureStream(24);
+        // Capture audio silently via WebAudio without playing through device speakers
+        try {
+          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+          if (AudioCtx) {
+            audioCtx = new AudioCtx();
+            video.muted = false;
+            const source = audioCtx.createMediaElementSource(video);
+            const dest = audioCtx.createMediaStreamDestination();
+            source.connect(dest);
+            dest.stream.getAudioTracks().forEach(track => stream.addTrack(track));
+          }
+        } catch {
+          video.muted = true;
+        }
+        destStream = stream;
+
+        const chunks: BlobPart[] = [];
+        try {
+          recorder = new MediaRecorder(stream, {
+            mimeType: mimeChoice.mimeType,
+            videoBitsPerSecond: videoBps,
+            audioBitsPerSecond: 64_000
+          });
+        } catch {
+          recorder = new MediaRecorder(stream, { mimeType: mimeChoice.mimeType });
+        }
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        recorder.onstop = () => {
+          if (settled) return;
+          settled = true;
+          const outBlob = new Blob(chunks, { type: mimeChoice.mimeType.split(';')[0] });
+          cleanup();
+          if (outBlob.size > 1024 && outBlob.size < file.size) {
+            const baseName = file.name.replace(/\.[^.]+$/, '') || 'video';
+            const outFile = new File([outBlob], `${baseName}${mimeChoice.ext}`, {
+              type: mimeChoice.mimeType.split(';')[0],
+              lastModified: Date.now()
+            });
+            options.onProgress?.(100);
+            resolve({
+              file: outFile,
+              meta: {
+                width: dstW,
+                height: dstH,
+                duration,
+                posterBlob: fallbackMeta.posterBlob
+              },
+              compressed: true
+            });
+          } else {
+            resolve({ file, meta: fallbackMeta, compressed: false });
+          }
+        };
+
+        const renderLoop = () => {
+          if (settled) return;
+          if (!video.paused && !video.ended) {
+            ctx.drawImage(video, 0, 0, dstW, dstH);
+            if (duration > 0) {
+              const pct = Math.min(99, Math.max(1, Math.round((video.currentTime / duration) * 100)));
+              options.onProgress?.(pct);
+            }
+          }
+          if (video.ended) {
+            try {
+              if (recorder && recorder.state !== 'inactive') recorder.stop();
+            } catch {
+              finishFallback();
+            }
+            return;
+          }
+          rafId = requestAnimationFrame(renderLoop);
+        };
+
+        video.onended = () => {
+          if (settled) return;
+          ctx.drawImage(video, 0, 0, dstW, dstH);
+          try {
+            if (recorder && recorder.state !== 'inactive') recorder.stop();
+          } catch {
+            finishFallback();
+          }
+        };
+
+        stallTimer = setTimeout(() => {
+          finishFallback();
+        }, Math.max(40_000, Math.round(duration * 1000) + 20_000));
+
+        ctx.drawImage(video, 0, 0, dstW, dstH);
+        recorder.start(500);
+        try {
+          if (audioCtx && audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+          }
+          await video.play();
+          rafId = requestAnimationFrame(renderLoop);
+        } catch {
+          finishFallback();
+        }
+      } catch {
+        finishFallback();
+      }
+    };
+
+    video.src = objectUrl;
+  });
 }
 
 export interface UploadQueueResult {
@@ -253,11 +488,12 @@ export async function uploadMediaQueue(params: {
   files: File[];
   folder: string;
   skipDuplicates?: boolean;
+  compressVideos?: boolean;
   onProgress: (state: UploadProgressState) => void;
   onBatchComplete?: (completedFiles: number, totalFiles: number) => void;
   signal?: AbortSignal;
 }): Promise<UploadQueueResult> {
-  const { eventId, token, files: selectedFiles, folder, skipDuplicates = true, onProgress, onBatchComplete, signal } = params;
+  const { eventId, token, files: selectedFiles, folder, skipDuplicates = true, compressVideos = true, onProgress, onBatchComplete, signal } = params;
   const isRemoteHost = isRemoteVercelHost();
   const targetFolder = (folder || 'All').trim() || 'All';
   const normFolder = targetFolder.toLowerCase();
@@ -410,7 +646,7 @@ export async function uploadMediaQueue(params: {
       const rawName = rawNameMap.get(f) || f.name;
       formData.append('files', f);
       if (isVideoFilename(rawName, f.type)) {
-        const meta = await extractVideoMetadataAndPoster(f);
+        const meta = preExtractedVideoMeta.get(f) || await extractVideoMetadataAndPoster(f);
         metadataList.push({ width: meta.width, height: meta.height, duration: meta.duration, rawName });
         if (meta.posterBlob) {
           formData.append(`poster_${idx}`, meta.posterBlob, `poster_${idx}.jpg`);
@@ -486,6 +722,118 @@ export async function uploadMediaQueue(params: {
     onBatchComplete?.(completedFiles, totalFiles);
   };
 
+  const preExtractedVideoMeta = new WeakMap<File, VideoMetaResult>();
+
+  const sendChunkedVideo = async (
+    workerId: number,
+    videoFile: File,
+    rawName: string,
+    meta: VideoMetaResult,
+    rawBytesWeight: number
+  ) => {
+    if (signal?.aborted) throw new Error('Upload cancelled by user');
+    const CHUNK_SIZE = 2.2 * 1024 * 1024;
+    const totalChunks = Math.ceil(videoFile.size / CHUNK_SIZE);
+    const extMatch = videoFile.name.match(/(\.[^.]+)$/);
+    const ext = extMatch ? extMatch[1].toLowerCase() : '.mp4';
+    const randHex = Math.random().toString(16).slice(2, 10);
+    const objectKey = `${Date.now()}_${randHex}_vid${ext}`;
+    const contentType = videoFile.type || 'video/mp4';
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      if (signal?.aborted) throw new Error('Upload cancelled by user');
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(videoFile.size, start + CHUNK_SIZE);
+      const slice = videoFile.slice(start, end, contentType);
+      const label = `${rawName} (part ${chunkIndex + 1}/${totalChunks})`;
+
+      const form = new FormData();
+      form.append('objectKey', objectKey);
+      form.append('chunkIndex', String(chunkIndex));
+      form.append('totalChunks', String(totalChunks));
+      form.append('chunkSize', String(CHUNK_SIZE));
+      form.append('totalSize', String(videoFile.size));
+      form.append('contentType', contentType);
+      form.append('chunk', slice, `chunk_${chunkIndex}${ext}`);
+
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/v1/events/${eventId}/upload-chunk`, true);
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+        const abortHandler = () => {
+          xhr.abort();
+          reject(new Error('Upload cancelled by user'));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            abortHandler();
+            return;
+          }
+          signal.addEventListener('abort', abortHandler, { once: true });
+        }
+
+        xhr.upload.onprogress = (evt) => {
+          const chunkRatio = evt.lengthComputable ? Math.min(1, evt.loaded / (evt.total || slice.size || 1)) : 0;
+          const overallRatio = Math.min(1, (start + chunkRatio * (end - start)) / Math.max(1, videoFile.size));
+          activeWorkerRawBytes.set(workerId, Math.round(rawBytesWeight * overallRatio));
+          emitProgress(label, 'uploading');
+        };
+
+        xhr.onload = () => {
+          if (signal) signal.removeEventListener('abort', abortHandler);
+          try {
+            const data = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300) resolve();
+            else reject(new Error(data.error || `Chunk error (${xhr.status})`));
+          } catch {
+            reject(new Error(`Chunk upload failed with status ${xhr.status}`));
+          }
+        };
+
+        xhr.onerror = () => {
+          if (signal) signal.removeEventListener('abort', abortHandler);
+          reject(new Error('Network connection lost during video chunk upload'));
+        };
+
+        xhr.send(form);
+      });
+    }
+
+    emitProgress(`${rawName} (finalizing...)`, 'processing');
+    const completeForm = new FormData();
+    completeForm.append('objectKey', objectKey);
+    completeForm.append('rawName', rawName);
+    completeForm.append('folder', targetFolder);
+    completeForm.append('skipDuplicates', skipDuplicates ? '1' : '0');
+    completeForm.append('totalSize', String(videoFile.size));
+    completeForm.append('mimeType', contentType);
+    completeForm.append('width', String(meta.width || 1280));
+    completeForm.append('height', String(meta.height || 720));
+    completeForm.append('duration', String(meta.duration || 0));
+    if (meta.posterBlob) {
+      completeForm.append('poster', meta.posterBlob, 'poster.jpg');
+    }
+
+    const res = await fetch(`/api/v1/events/${eventId}/upload-chunk/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: completeForm,
+      signal
+    });
+    const completeData = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(completeData.error || `Failed to finalize video (${res.status})`);
+    }
+    activeWorkerRawBytes.delete(workerId);
+    completedRawBytes += rawBytesWeight;
+    completedFiles += 1;
+    uploadedCount += completeData.uploadedCount || 0;
+    skippedCount += completeData.skippedCount || 0;
+    emitProgress(rawName, 'uploading');
+    onBatchComplete?.(completedFiles, totalFiles);
+  };
+
   const runWorker = async (workerId: number) => {
     while (true) {
       if (signal?.aborted) throw new Error('Upload cancelled by user');
@@ -493,6 +841,49 @@ export async function uploadMediaQueue(params: {
       if (idx >= batches.length) return;
       const rawBatch = batches[idx];
       const rawWeight = rawBatch.reduce((s, f) => s + (f.size || 0), 0);
+
+      // Single video path: compress first when needed, then upload directly (<=3.4MB) or chunked (>3.4MB on cloud)
+      if (rawBatch.length === 1 && isVideoFilename(rawBatch[0].name, rawBatch[0].type)) {
+        const origVideo = rawBatch[0];
+        const origRawName = origVideo.name;
+        try {
+          let fileToSend = origVideo;
+          let meta: VideoMetaResult;
+          const shouldCompress = compressVideos && origVideo.size > 3.2 * 1024 * 1024;
+          if (shouldCompress) {
+            emitProgress(`${origRawName} (0%)`, 'compressing');
+            const compRes = await compressVideoForUpload(origVideo, {
+              targetMaxBytes: 3.2 * 1024 * 1024,
+              signal,
+              onProgress: (pct) => {
+                activeWorkerRawBytes.set(workerId, Math.round(rawWeight * 0.25 * (pct / 100)));
+                emitProgress(`${origRawName} (${pct}%)`, 'compressing');
+              }
+            });
+            fileToSend = compRes.file;
+            meta = compRes.meta;
+            rawNameMap.set(fileToSend, origRawName);
+          } else {
+            meta = await extractVideoMetadataAndPoster(origVideo);
+          }
+          preExtractedVideoMeta.set(fileToSend, meta);
+
+          if (isRemoteHost && fileToSend.size > 3.4 * 1024 * 1024) {
+            await sendChunkedVideo(workerId, fileToSend, origRawName, meta, rawWeight);
+          } else {
+            await sendSubBatch(workerId, [fileToSend], rawWeight);
+          }
+        } catch (err: any) {
+          if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
+          activeWorkerRawBytes.delete(workerId);
+          completedRawBytes += rawWeight;
+          completedFiles += 1;
+          failedCount += 1;
+          errors.push(`${origRawName}: ${err?.message || 'Video upload failed'}`);
+          emitProgress(origRawName, 'uploading');
+        }
+        continue;
+      }
 
       if (!isRemoteHost) {
         try {
@@ -506,16 +897,6 @@ export async function uploadMediaQueue(params: {
           errors.push(`${rawBatch[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
           emitProgress(rawBatch[0]?.name, 'uploading');
         }
-        continue;
-      }
-
-      // On Vercel cloud, fail fast cleanly on single videos > 4.4 MB without crashing remaining photos
-      if (rawBatch.length === 1 && isVideoFilename(rawBatch[0].name, rawBatch[0].type) && rawBatch[0].size > 4.4 * 1024 * 1024) {
-        completedRawBytes += rawWeight;
-        completedFiles += 1;
-        failedCount += 1;
-        errors.push(`${rawBatch[0].name}: Video exceeds cloud 4.5 MB upload limit (${formatFileSize(rawBatch[0].size)}).`);
-        emitProgress(rawBatch[0].name, 'uploading');
         continue;
       }
 
