@@ -151,11 +151,13 @@ export interface PendingMongoBlob {
   contentType: string;
 }
 
-function buildWatermarkSvg(imgWidth: number, imgHeight: number): Buffer {
-  const safeW = Math.max(120, Math.floor(imgWidth));
-  const safeH = Math.max(50, Math.floor(imgHeight));
-  const boxW = Math.min(safeW, Math.max(180, Math.floor(safeW * 0.68)));
-  const boxH = Math.min(safeH, Math.max(44, Math.floor(boxW * (38 / 156))));
+export function buildWatermarkSvg(imgWidth: number, imgHeight: number): Buffer {
+  const maxW = Math.max(1, Math.floor(imgWidth));
+  const maxH = Math.max(1, Math.floor(imgHeight));
+  const desiredW = Math.min(maxW, Math.max(80, Math.floor(maxW * 0.68)));
+  const desiredH = Math.min(maxH, Math.max(20, Math.floor(desiredW * (38 / 156))));
+  const boxW = Math.min(maxW, Math.max(1, Math.round(desiredH * (156 / 38))));
+  const boxH = Math.min(maxH, Math.max(1, Math.round(boxW * (38 / 156))));
 
   // Pure SVG vector paths (zero system-font dependency so serverless Linux never renders tofu boxes)
   const glyphs = [

@@ -1750,7 +1750,16 @@ async function streamEventMediaAsset(
           if (streamedPrev) return;
         }
       }
-      if (media.type !== 'video' && media.preview_key) {
+      if (media.type !== 'video' && media.thumbnail_key) {
+        const fallbackThumb = await ensureStorageFile('thumbnails', media.thumbnail_key, 'events');
+        if (fallbackThumb) {
+          filePath = fallbackThumb;
+          downloadMime = 'image/webp';
+          const base = path.basename(media.original_filename || media.id, path.extname(media.original_filename || ''));
+          downloadName = `${base}.webp`;
+        }
+      }
+      if (!fs.existsSync(filePath) && media.type !== 'video' && media.preview_key) {
         const fallbackPreview = await ensureStorageFile('previews', media.preview_key, 'events');
         if (fallbackPreview) {
           filePath = fallbackPreview;
@@ -2315,16 +2324,17 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   // Map to preview URLs (support both /api/v1/storage and /storage)
   const items = media.map((m: any) => {
     const previewSize = getPreviewFileSize(m);
-    const demoVer = m.preview_key && String(m.preview_key).startsWith('demo_') ? '?v=2' : '';
+    const demoThumbVer = m.thumbnail_key && String(m.thumbnail_key).startsWith('demo_') ? '?wm=3' : '';
+    const previewVer = '?wm=3';
     return {
       ...m,
       previewSize,
       isStreamCompressed: Boolean(previewSize && previewSize > 0),
-      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${demoVer}` : null,
-      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}${demoVer}` : null,
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${demoThumbVer}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}${previewVer}` : null,
       streamUrl: `/api/v1/media/${m.id}/stream`,
-      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${demoVer}` : null,
-      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}${demoVer}` : null,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${demoThumbVer}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}${previewVer}` : null,
     };
   });
 
@@ -2817,11 +2827,11 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       height: m.height,
       duration: m.duration || 0,
       folder_name: m.folder_name || 'All',
-      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?v=2' : ''}` : null,
-      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}${String(m.preview_key).startsWith('demo_') ? '?v=2' : ''}` : null,
+      thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?wm=3' : ''}` : null,
+      previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}?wm=3` : null,
       streamUrl: m.type === 'video' ? `/api/v1/guest/access/${encodeURIComponent(tokenParam)}/media/${m.id}/stream` : null,
-      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?v=2' : ''}` : null,
-      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}${String(m.preview_key).startsWith('demo_') ? '?v=2' : ''}` : null,
+      directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?wm=3' : ''}` : null,
+      directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}?wm=3` : null,
       downloadPrice: m.download_price || 3.0
     }))
   });
