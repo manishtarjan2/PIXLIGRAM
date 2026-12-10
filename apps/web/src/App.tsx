@@ -1,32 +1,21 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
-  Camera, Lock, QrCode, Download, ShieldCheck,
-  UploadCloud, ArrowRight, Eye, CheckCircle2, AlertCircle,
-  Layers, CreditCard, RefreshCw, LogOut, Users, Sparkles, Heart, KeyRound, Building2,
-  Menu, X, Home as HomeIcon, ChevronRight, Edit3, Trash2, Image as ImageIcon,
-  Folder, FolderPlus, ArrowLeft, CheckSquare, Square, Maximize2, FolderOpen,
-  Film, Play, Copy, Link2, UserMinus, StopCircle, User, PlusSquare, Search, ScanLine,
-  Sun, Moon
+  Camera, Lock, QrCode, ShieldCheck, CheckCircle2, ArrowLeft, UploadCloud,
+  RefreshCw, LogOut, Sparkles, KeyRound, ScanLine, Heart, ChevronRight, Search,
+  Menu, X, Home as HomeIcon, Image as ImageIcon,
+  User, PlusSquare, Sun, Moon, AlertCircle
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
-import jsQR from 'jsqr';
-import { PaymentModal } from './components/PaymentModal';
-import { ModernHome } from './components/ModernHome';
-import { AuthModal } from './components/AuthModal';
-import { StudioAuthPage } from './components/StudioAuthPage';
-import { CustomerAuthPage } from './components/CustomerAuthPage';
-import { MediaLightbox } from './components/MediaLightbox';
-import { MediaFilterDropdown } from './components/MediaFilterDropdown';
-import { SegmentedMediaSwitch } from './components/SegmentedMediaSwitch';
-import { SocialFeedPage, PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from './components/SocialFeedPage';
-import { PasswordInput } from './components/PasswordInput';
-import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from './utils/mediaUpload';
-import { HomeView } from './portals/HomeView';
-import { PhotographerPortal } from './portals/PhotographerPortal';
-import { UploaderPortal } from './portals/UploaderPortal';
-import { CustomerPortal } from './portals/CustomerPortal';
-import { GuestPortal } from './portals/GuestPortal';
-import { AdminPortal } from './portals/AdminPortal';
+import { PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from './components/social/SocialIcons';
+import { PortalSkeleton } from './components/SkeletonLoaders';
+
+const ModernHome = lazy(() => import('./components/ModernHome').then(m => ({ default: m.ModernHome })));
+const AuthModal = lazy(() => import('./components/AuthModal').then(m => ({ default: m.AuthModal })));
+const SocialFeedPage = lazy(() => import('./components/SocialFeedPage').then(m => ({ default: m.SocialFeedPage })));
+const PhotographerPortal = lazy(() => import('./portals/PhotographerPortal').then(m => ({ default: m.PhotographerPortal })));
+const UploaderPortal = lazy(() => import('./portals/UploaderPortal').then(m => ({ default: m.UploaderPortal })));
+const CustomerPortal = lazy(() => import('./portals/CustomerPortal').then(m => ({ default: m.CustomerPortal })));
+const GuestPortal = lazy(() => import('./portals/GuestPortal').then(m => ({ default: m.GuestPortal })));
+const AdminPortal = lazy(() => import('./portals/AdminPortal').then(m => ({ default: m.AdminPortal })));
 
 function isJwtActive(tok: string | null): boolean {
   if (!tok || typeof tok !== 'string') return false;
@@ -854,6 +843,7 @@ export default function App() {
             )}
           </div>
         )}
+        <Suspense fallback={<PortalSkeleton />}>
         {activeTab === 'home' && (
           <ModernHome
             setActiveTab={setActiveTab}
@@ -971,6 +961,7 @@ export default function App() {
             showToast={showToast}
           />
         )}
+        </Suspense>
       </main>
 
       {!isVybeFullscreen && (
@@ -1062,17 +1053,19 @@ export default function App() {
 
       {/* Global Authentication Modal (Pure Customer & Crew, Studio is on separate page) */}
       {showAuthModal && (
-        <AuthModal
-          initialRole={authModalRole}
-          onClose={() => setShowAuthModal(false)}
-          onLoginSuccess={(token, user) => {
-            handleLoginSuccess(token, user);
-            if (user.role === 'customer') setActiveTab('customer');
-            else if (user.role === 'uploader') setActiveTab('uploader');
-            else if (user.role === 'admin') setActiveTab('admin');
-          }}
-          showToast={showToast}
-        />
+        <Suspense fallback={null}>
+          <AuthModal
+            initialRole={authModalRole}
+            onClose={() => setShowAuthModal(false)}
+            onLoginSuccess={(token, user) => {
+              handleLoginSuccess(token, user);
+              if (user.role === 'customer') setActiveTab('customer');
+              else if (user.role === 'uploader') setActiveTab('uploader');
+              else if (user.role === 'admin') setActiveTab('admin');
+            }}
+            showToast={showToast}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -18,14 +18,15 @@ import { CustomerAuthPage } from '../components/CustomerAuthPage';
 import { MediaLightbox } from '../components/MediaLightbox';
 import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
-import { SocialFeedPage, PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from '../components/SocialFeedPage';
 import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, compressImageForUpload, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [events, setEvents] = useState<any[]>([]);
+  const [loadingEvents, setLoadingEvents] = useState(false);
   const [packages, setPackages] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(false);
@@ -125,10 +126,12 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [skipDuplicatesOnUpload, setSkipDuplicatesOnUpload] = useState<boolean>(true);
   const [compressVideosOnUpload, setCompressVideosOnUpload] = useState<boolean>(true);
   const [isBatchOperating, setIsBatchOperating] = useState<boolean>(false);
+  const [visibleWorkspaceCount, setVisibleWorkspaceCount] = useState(36);
 
   const isPhotographer = user?.role === 'photographer';
 
   const fetchEvents = async () => {
+    if (events.length === 0) setLoadingEvents(true);
     try {
       const res = await fetch('/api/v1/photographer/events', {
         headers: { Authorization: `Bearer ${token}` }
@@ -139,6 +142,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       }
     } catch (e) {
       console.error(e);
+    } finally {
+      setLoadingEvents(false);
     }
   };
 
@@ -928,6 +933,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               </div>
 
               {/* Event Cards Grid */}
+              {loadingEvents && events.length === 0 ? (
+                <EventCardsSkeleton count={3} />
+              ) : (
               <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredEvents.map(evt => (
                   <div
@@ -1130,6 +1138,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   </div>
                 ))}
               </div>
+              )}
             </div>
           )}
 
@@ -1930,7 +1939,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               </div>
             </div>
 
-            {filteredWorkspaceMedia.length === 0 && !loadingMedia ? (
+            {loadingMedia && filteredWorkspaceMedia.length === 0 ? (
+              <MediaGridSkeleton count={10} />
+            ) : filteredWorkspaceMedia.length === 0 && !loadingMedia ? (
               <div className="p-8 sm:p-12 rounded-2xl sm:rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-2 sm:space-y-3">
                 <Camera className="w-10 h-10 sm:w-12 sm:h-12 text-slate-600 mx-auto" />
                 <h4 className="text-sm sm:text-base font-bold text-white">No media in "{workspaceFolder}"</h4>
@@ -1939,13 +1950,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                 </p>
               </div>
             ) : (
+              <>
               <div className={`grid ${workspaceGridDensity === 'compact'
                 ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3'
                 : workspaceGridDensity === 'large'
                   ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 sm:gap-5'
                   : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-4'
                 }`}>
-                {filteredWorkspaceMedia.map(m => {
+                {filteredWorkspaceMedia.slice(0, visibleWorkspaceCount).map(m => {
                   const isSelected = selectedMediaIds.includes(m.id);
                   const isVid = m.type === 'video';
                   const thumbSrc = m.thumbnailUrl || (m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : '');
@@ -2091,6 +2103,12 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   );
                 })}
               </div>
+              <LazyLoadSentinel
+                hasMore={filteredWorkspaceMedia.length > visibleWorkspaceCount}
+                onLoadMore={() => setVisibleWorkspaceCount(c => c + 36)}
+                label={`Load more media (${filteredWorkspaceMedia.length - visibleWorkspaceCount} remaining)`}
+              />
+              </>
             )}
           </div>
         </div>
@@ -2620,7 +2638,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                 {loadingMedia && <span className="text-xs text-cyan-400 flex items-center gap-1"><RefreshCw className="w-3 h-3 animate-spin" /> Loading photos...</span>}
               </div>
 
-              {eventMediaList.length === 0 && !loadingMedia ? (
+              {loadingMedia && eventMediaList.length === 0 ? (
+                <MediaGridSkeleton count={8} />
+              ) : eventMediaList.length === 0 && !loadingMedia ? (
                 <div className="p-8 rounded-2xl bg-slate-950 border border-slate-800 text-center space-y-2">
                   <Camera className="w-8 h-8 text-slate-600 mx-auto" />
                   <p className="text-xs text-slate-400">No media uploaded to this event gallery yet. Upload photos above!</p>

@@ -18,9 +18,9 @@ import { CustomerAuthPage } from '../components/CustomerAuthPage';
 import { MediaLightbox } from '../components/MediaLightbox';
 import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
-import { SocialFeedPage, PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from '../components/SocialFeedPage';
 import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 
 export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, showToast }: any) {
   const activeAuthToken = token || (typeof window !== 'undefined' ? localStorage.getItem('pixnex_token') : null);
@@ -37,6 +37,8 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [pendingInvites, setPendingInvites] = useState<any[]>([]);
   const [respondingInviteId, setRespondingInviteId] = useState<string | null>(null);
   const [loadingLinkedEvents, setLoadingLinkedEvents] = useState(false);
+  const [loadingGalleryMedia, setLoadingGalleryMedia] = useState(false);
+  const [visibleGalleryCount, setVisibleGalleryCount] = useState(36);
   const [linkingEvent, setLinkingEvent] = useState(false);
   const [media, setMedia] = useState<any[]>([]);
   const [shares, setShares] = useState<any[]>([]);
@@ -233,10 +235,13 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   };
 
   const loadEventGallery = async (eventId: string) => {
+    setLoadingGalleryMedia(true);
     try {
       const res = await fetch(`/api/v1/events/${eventId}/media`);
       if (res.ok) setMedia(await res.json());
-    } catch (e) { }
+    } catch (e) { } finally {
+      setLoadingGalleryMedia(false);
+    }
   };
 
   const loadGuestShares = async (eventId: string, tok: string) => {
@@ -563,9 +568,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
               </div>
 
               {loadingLinkedEvents && linkedEvents.length === 0 ? (
-                <div className="p-10 rounded-3xl bg-slate-900/60 border border-slate-800 text-center text-slate-400 text-sm">
-                  Loading your linked galleries...
-                </div>
+                <EventCardsSkeleton count={2} />
               ) : linkedEvents.length === 0 ? (
                 <div className="p-8 rounded-3xl bg-slate-900/60 border border-dashed border-slate-700 text-center space-y-3">
                   <div className="w-12 h-12 rounded-2xl bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
@@ -588,6 +591,8 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
                           <img
                             src={evt.coverUrl}
                             alt={evt.title}
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -874,15 +879,18 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
           )}
 
           {/* Photo & Video Grid */}
-          {filteredMedia.length === 0 ? (
+          {loadingGalleryMedia && media.length === 0 ? (
+            <MediaGridSkeleton count={10} />
+          ) : filteredMedia.length === 0 ? (
             <div className="p-12 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-2">
               <Camera className="w-10 h-10 text-slate-600 mx-auto" />
               <p className="text-sm font-bold text-white">No photos or videos found</p>
               <p className="text-xs text-slate-400">Your studio hasn't uploaded media to this category yet, or try clearing the filter.</p>
             </div>
           ) : (
+            <>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
-              {filteredMedia.map(m => {
+              {filteredMedia.slice(0, visibleGalleryCount).map(m => {
                 const isVid = m.type === 'video';
                 const isSelected = selectedMediaIds.includes(m.id);
                 return (
@@ -975,6 +983,12 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
                 );
               })}
             </div>
+            <LazyLoadSentinel
+              hasMore={filteredMedia.length > visibleGalleryCount}
+              onLoadMore={() => setVisibleGalleryCount(c => c + 36)}
+              label={`Load more gallery media (${filteredMedia.length - visibleGalleryCount} remaining)`}
+            />
+            </>
           )}
 
           {/* Customer Full-Resolution Lightbox & Video Player (Free Master Access) */}

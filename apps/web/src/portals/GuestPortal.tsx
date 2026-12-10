@@ -18,9 +18,9 @@ import { CustomerAuthPage } from '../components/CustomerAuthPage';
 import { MediaLightbox } from '../components/MediaLightbox';
 import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
-import { SocialFeedPage, PingIcon, VybeIcon, PixligramWordmark, PixligramEmblem } from '../components/SocialFeedPage';
 import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { LazyLoadSentinel } from '../components/SkeletonLoaders';
 
 export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenSocialTarget }: any) {
   const [accessMode, setAccessMode] = useState<'guest' | 'event'>('guest');
@@ -49,6 +49,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [downloadProgressText, setDownloadProgressText] = useState('');
   const [showPaymentModal, setShowPaymentModal] = useState<any>(null);
   const [showBatchPaymentItems, setShowBatchPaymentItems] = useState<any[] | null>(null);
+  const [visibleGuestCount, setVisibleGuestCount] = useState(36);
 
   const stopCameraScanner = () => {
     if (qrStreamRef.current) {
@@ -828,8 +829,9 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           <p className="text-xs text-slate-400">Try selecting another category or check permissions with the event host.</p>
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
-          {filteredItems.map((item: any) => {
+          {filteredItems.slice(0, visibleGuestCount).map((item: any) => {
             const isPurchased = purchasedPhotos.includes(item.id) || Boolean(purchasedDownloadUrls[item.id]);
             const isSelected = selectedMediaIds.includes(item.id);
             const isVid = item.type === 'video';
@@ -952,6 +954,12 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
             );
           })}
         </div>
+        <LazyLoadSentinel
+          hasMore={filteredItems.length > visibleGuestCount}
+          onLoadMore={() => setVisibleGuestCount(c => c + 36)}
+          label={`Load more guest photos (${filteredItems.length - visibleGuestCount} remaining)`}
+        />
+        </>
       )}
 
       {/* 4. Watermarked Preview / Video Stream & ₹3 Checkout Modal */}

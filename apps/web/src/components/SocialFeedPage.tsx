@@ -36,6 +36,7 @@ import {
   PING_EMOJI_GROUPS, generatePingEmojis, getOrCreateLocalKey, formatTimeAgo
 } from './social/socialConstants';
 import { VisualEffectsAndStickersLayer, StoryOverlayLayer } from './social/VisualOverlays';
+import { SocialFeedSkeleton, LazyLoadSentinel } from './SkeletonLoaders';
 
 function readSocialCache<T>(key: string, fallback: T): T {
   try {
@@ -115,6 +116,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [loading, setLoading] = useState<boolean>(
     () => readSocialCache<any[]>(`pixligram_feed_posts_v1_${initialCacheScope}`, []).length === 0
   );
+  const [visibleFeedCount, setVisibleFeedCount] = useState(10);
   const [searchQuery, setSearchQuery] = useState('');
   const [lightboxPost, setLightboxPost] = useState<any>(null);
   const [modalMediaIndex, setModalMediaIndex] = useState<number>(0);
@@ -5105,9 +5107,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               onOpenLightboxPost={setLightboxPost}
             />
           ) : loading ? (
-            <div className="p-12 text-center text-slate-400 text-sm flex items-center justify-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin text-cyan-400" /> Loading feed...
-            </div>
+            <SocialFeedSkeleton />
           ) : filteredPosts.length === 0 ? (
             <div className="p-10 sm:p-14 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-3">
               <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-fuchsia-500/20 to-cyan-500/20 border border-fuchsia-500/30 flex items-center justify-center mx-auto text-fuchsia-300">
@@ -5200,9 +5200,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               onDeletePost={handleDeletePost}
             />
           ) : (
-            /* Scrollable Feed Cards */
+            /* Scrollable Feed Cards (Windowed Lazy Rendering) */
             <div className="max-w-xl mx-auto space-y-5">
-              {filteredPosts.map(post => {
+              {filteredPosts.slice(0, visibleFeedCount).map(post => {
                 const isVid = post.type === 'video';
                 const comments = post.comments || [];
 
@@ -6041,6 +6041,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                   </article>
                 );
               })}
+              <LazyLoadSentinel
+                hasMore={filteredPosts.length > visibleFeedCount}
+                onLoadMore={() => setVisibleFeedCount(c => c + 10)}
+                label={`Load more posts (${filteredPosts.length - visibleFeedCount} remaining)`}
+              />
             </div>
           )}
         </div>

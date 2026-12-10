@@ -7,6 +7,7 @@ import {
   CheckCircle2, Menu, ChevronRight, Building2, User
 } from 'lucide-react';
 import { PasswordInput } from '../components/PasswordInput';
+import { AdminDashboardSkeleton, MediaGridSkeleton } from '../components/SkeletonLoaders';
 
 type AdminSection =
   | 'overview'
@@ -958,7 +959,9 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
           {activeSection === 'overview' && (
             <div className="space-y-6">
               {/* Top 6 KPI Cards */}
-              {dashboard && (
+              {!dashboard && loadingDash ? (
+                <AdminDashboardSkeleton />
+              ) : dashboard && (
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
                   <button
                     onClick={() => selectSection('users-studios')}
@@ -1348,7 +1351,9 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                 </div>
               </div>
 
-              {activeSection === 'social-moments' ? (
+              {socialLoading && !socialData ? (
+                <MediaGridSkeleton count={6} />
+              ) : activeSection === 'social-moments' ? (
                 <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
                   {filteredSocialMoments.map((m: any) => (
                     <div key={m.id} className="p-4 rounded-2xl bg-slate-950 border border-slate-800 flex gap-3 items-start">
@@ -1356,7 +1361,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                         {m.media_type === 'video' && !m.thumbnail_key ? (
                           <Film className="w-6 h-6 text-fuchsia-400" />
                         ) : (
-                          <img src={m.thumbUrl} alt="" className="w-full h-full object-cover" />
+                          <img src={m.thumbUrl} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                         )}
                       </div>
                       <div className="flex-1 min-w-0 space-y-1 text-xs">
@@ -1389,7 +1394,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                         {p.media_type === 'video' && !p.thumbnail_key ? (
                           <Film className="w-6 h-6 text-fuchsia-400" />
                         ) : (
-                          <img src={p.thumbUrl} alt="" className="w-full h-full object-cover" />
+                          <img src={p.thumbUrl} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                         )}
                         {p.is_vybe && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[9px] font-bold text-fuchsia-300">VYBE</span>}
                       </div>
