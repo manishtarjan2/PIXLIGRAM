@@ -3822,7 +3822,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const isVybeView = !activeProfileKey && feedScope === 'clips';
 
   return (
-    <div className={`max-w-6xl mx-auto overflow-x-hidden ${isVybeView ? 'px-0 py-0 md:px-4 md:py-3' : 'px-2.5 sm:px-4 py-2.5 sm:py-6'}`}>
+    <div className={`max-w-6xl mx-auto ${isVybeView ? 'px-0 py-0 md:px-4 md:py-3' : 'px-2.5 sm:px-4 py-2.5 sm:py-6'}`}>
       <div className="flex flex-col md:flex-row md:items-start gap-3 sm:gap-4 md:gap-6">
         {/* Desktop Vertical Left Sidebar (Instagram Web Style) */}
         <aside className={`hidden md:flex md:flex-col md:w-56 lg:w-64 shrink-0 sticky ${isVybeView ? 'top-3' : 'top-20'} p-3.5 rounded-3xl bg-slate-900/95 border border-slate-800/90 shadow-xl space-y-1.5`}>
@@ -4015,7 +4015,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
           {/* 1. Moments Strip Only (All navigation moved to Desktop Sidebar + Mobile Header & Bottom Bar) */}
           {!activeProfileKey && feedScope !== 'people' && feedScope !== 'notifications' && feedScope !== 'messages' && feedScope !== 'clips' && (
-            <div className="w-full min-w-0 overflow-hidden p-2.5 sm:p-4 rounded-2xl sm:rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-fuchsia-950/35 border border-slate-800/90 shadow-xl space-y-2.5">
+            <div className="p-2.5 sm:p-4 rounded-2xl sm:rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-fuchsia-950/35 border border-slate-800/90 shadow-xl space-y-2.5">
               {/* Moments Bar (Real 24h Instagram-Style Stories — Separate from Posts) */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -6160,15 +6160,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       {/* PixLix Studio-Inspired Fullscreen Mobile / Split Desktop Upload Composer */}
       {composerOpen && (
         <div
-          className={`fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex justify-center overflow-y-auto ${composerFile ? 'p-0 items-stretch md:p-3 lg:p-5 md:items-center md:overflow-hidden' : 'p-2 sm:p-4 items-center'
+          className={`fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex justify-center ${composerFile ? 'p-0 items-stretch md:p-3 md:items-center overflow-hidden' : 'p-2 sm:p-4 items-center overflow-y-auto'
             }`}
         >
           <form
             onSubmit={handlePublishMoment}
             data-keep-dark={composerFile ? 'true' : undefined}
             className={`w-full shadow-2xl overflow-hidden transition-all flex flex-col ${composerFile
-              ? 'h-[100dvh] rounded-none border-0 bg-black md:h-[min(90dvh,780px)] md:max-h-[92dvh] md:max-w-4xl md:rounded-3xl md:border md:border-slate-800 md:bg-slate-900'
-              : 'max-w-lg max-h-[92dvh] rounded-3xl border border-slate-800 bg-slate-900 my-auto'
+              ? 'h-[100dvh] rounded-none border-0 bg-black md:h-[min(92dvh,800px)] md:max-h-[calc(100dvh-1.5rem)] md:max-w-5xl md:rounded-3xl md:border md:border-slate-800 md:bg-slate-900'
+              : 'max-w-lg rounded-3xl border border-slate-800 bg-slate-900 my-4'
               }`}
           >
             {/* Top Bar */}
@@ -6442,9 +6442,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               </div>
             ) : (
               /* Step 2: Instagram-Style Fullscreen Mobile Editor / Two-Pane Desktop Split Stage */
-              <div className="flex-1 min-h-0 min-w-0 flex flex-col md:grid md:grid-cols-12 overflow-hidden">
+              <div className="flex-1 min-h-0 flex flex-col md:grid md:grid-cols-12 md:overflow-hidden">
                 {/* Visual Canvas (Swipe Left/Right Anywhere on Screen to Switch Filters) */}
-                <div className="flex-1 min-h-0 min-w-0 md:col-span-7 bg-black flex flex-col justify-between md:border-r border-slate-800 relative overflow-hidden">
+                <div className="flex-1 min-h-0 md:h-full md:col-span-7 bg-black flex flex-col justify-between md:border-r border-slate-800 relative overflow-hidden">
                   <div
                     onTouchStart={e => {
                       composerSwipeStartX.current = e.touches[0]?.clientX ?? null;
@@ -6458,24 +6458,24 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                         cycleComposerLook(dx < 0 ? 1 : -1);
                       }
                     }}
-                    className="flex-1 min-h-0 flex items-center justify-center p-2 sm:p-3 md:min-h-[220px] relative overflow-hidden select-none touch-pan-y"
+                    className="flex-1 min-h-0 flex items-center justify-center p-2 sm:p-3 relative overflow-hidden select-none touch-pan-y"
                   >
                     {(() => {
                       const aspectCls =
                         composerAspect === '9:16'
                           ? 'aspect-[9/16] h-full max-h-full w-auto max-w-full'
                           : composerAspect === '1:1'
-                            ? 'aspect-square h-full max-h-full w-auto max-w-full md:max-w-[360px]'
+                            ? 'aspect-square h-full max-h-full max-w-full md:max-w-[360px]'
                             : composerAspect === '4:5'
                               ? 'aspect-[4/5] h-full max-h-full w-auto max-w-full'
                               : composerAspect === '16:9'
                                 ? 'aspect-video w-full max-h-full'
-                                : 'w-full h-full max-h-[65dvh] md:max-h-full';
+                                : 'w-full h-full max-h-full';
                       const lookFilterCss = getStoryLookCss(composerLook);
                       const isClip = isVideoFilename(composerFile.name, composerFile.type);
                       const isMultiComposer = composerFiles.length > 1 && (composerMode === 'post' || composerMode === 'fitcheck');
                       return (
-                        <div data-keep-dark="true" className={`relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800/80 flex items-center justify-center ${isMultiComposer ? 'w-full h-full max-h-[60dvh] md:max-h-full' : aspectCls}`}>
+                        <div data-keep-dark="true" className={`relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800/80 flex items-center justify-center ${isMultiComposer ? 'w-full h-full max-h-full' : aspectCls}`}>
                           {isMultiComposer && composerCollageLayout !== 'carousel' ? (
                             renderCollageGrid(
                               composerFiles.map((f, i) => ({
@@ -6487,7 +6487,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                               {
                                 activeIndex: composerActiveIndex,
                                 filterCss: lookFilterCss,
-                                heightClass: 'w-full h-[280px] sm:h-[360px] md:h-[390px]',
+                                heightClass: 'w-full h-full min-h-[240px]',
                                 onTileClick: idx => setComposerActiveIndex(idx)
                               }
                             )
@@ -7350,7 +7350,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                   )}
 
                   {/* Desktop Framing & Look Toolbar */}
-                  <div className="hidden md:flex px-3 py-2 bg-slate-950/90 border-t border-slate-800/80 flex-wrap items-center justify-between gap-1.5 text-[11px] shrink-0 max-h-[155px] overflow-y-auto dark-scroll">
+                  <div className="hidden md:flex shrink-0 px-3 py-2 bg-slate-950/90 border-t border-slate-800/80 flex-wrap items-center justify-between gap-1.5 text-[11px]">
                     <div className="flex flex-wrap items-center gap-1">
                       <span className="text-slate-500 font-semibold mr-1">Frame:</span>
                       {(['auto', '9:16', '4:5', '1:1', '16:9'] as const).map(ratio => (
@@ -7406,7 +7406,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                 </div>
 
                 {/* Desktop Right Sidebar Details (Hidden on Mobile in favor of Instagram-style Bottom Dock Sheets) */}
-                <div className="hidden md:flex md:col-span-5 min-w-0 min-h-0 p-4 lg:p-5 flex-col justify-between gap-4 h-full overflow-y-auto dark-scroll">
+                <div className="hidden md:flex md:col-span-5 md:h-full md:min-h-0 p-4 flex-col justify-between gap-4 overflow-y-auto dark-scroll">
                   <div className="space-y-4">
                     {/* Author Identity Pill */}
                     <div className="flex items-center gap-2.5">
