@@ -706,13 +706,19 @@ export class MediaService {
         collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
       ]);
       for (const b of collected) if (b) pendingBlobs.push(b);
-    } else if (isMongoConnected()) {
-      const collected = await Promise.all([
-        collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
-        collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
-        collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
-      ]);
-      await saveMediaBlobsBulk(collected.filter((b): b is PendingMongoBlob => Boolean(b)));
+    } else {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (isMongoConnected()) {
+        const [thumbBlob, prevBlob, origBlob] = await Promise.all([
+          collectMongoBlob(scope, 'thumbnails', thumbKey, destThumb, 'image/webp'),
+          collectMongoBlob(scope, 'previews', previewKey, destPreview, 'image/webp'),
+          collectMongoBlob(scope, 'originals', origKey, destOrig, this.getMimeType(destOrig))
+        ]);
+        await saveMediaBlobsBulk([thumbBlob, prevBlob, origBlob].filter((b): b is PendingMongoBlob => Boolean(b)));
+        if (!origBlob && origStat.size > 0) {
+          await this.syncVideoVariantToMongo(scope, 'originals', origKey, destOrig);
+        }
+      }
     }
 
     return {

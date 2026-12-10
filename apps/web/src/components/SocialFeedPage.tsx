@@ -1676,7 +1676,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         return { groupIndex: curr.groupIndex, itemIndex: curr.itemIndex + 1 };
       }
       if (curr.groupIndex + 1 < momentGroups.length) {
-        return { groupIndex: curr.groupIndex + 1, itemIndex: 0 };
+        const nextGrp = momentGroups[curr.groupIndex + 1];
+        const firstUnseen = (nextGrp?.items || []).findIndex((it: any) => !it.viewedByMe);
+        return { groupIndex: curr.groupIndex + 1, itemIndex: firstUnseen >= 0 ? firstUnseen : 0 };
       }
       return null;
     });
@@ -1699,34 +1701,74 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     });
   };
 
+  const goNextMomentGroup = () => {
+    setMomentViewer(curr => {
+      if (!curr) return null;
+      if (curr.groupIndex + 1 < momentGroups.length) {
+        const nextGrp = momentGroups[curr.groupIndex + 1];
+        const firstUnseen = (nextGrp?.items || []).findIndex((it: any) => !it.viewedByMe);
+        return { groupIndex: curr.groupIndex + 1, itemIndex: firstUnseen >= 0 ? firstUnseen : 0 };
+      }
+      return null;
+    });
+  };
+
+  const goPrevMomentGroup = () => {
+    setMomentViewer(curr => {
+      if (!curr) return null;
+      if (curr.groupIndex > 0) {
+        return { groupIndex: curr.groupIndex - 1, itemIndex: 0 };
+      }
+      return { groupIndex: 0, itemIndex: 0 };
+    });
+  };
+
   useEffect(() => {
     if (!activeMomentItem) return;
 
-    // Record view & mark unseen ring seen
+    // Immediately mark current story slide viewed in UI state so unseen tray ring updates smoothly
+    const viewedId = activeMomentItem.id;
+    const viewedGroupIdx = momentViewer?.groupIndex;
+    setMomentGroups(prev => {
+      const next = prev.map((g, gi) =>
+        gi !== viewedGroupIdx
+          ? g
+          : {
+            ...g,
+            items: (g.items || []).map((it: any) =>
+              it.id === viewedId ? { ...it, viewedByMe: true } : it
+            ),
+            hasUnseen: (g.items || []).some((it: any) => it.id !== viewedId && !it.viewedByMe)
+          }
+      );
+      writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, next.slice(0, 30));
+      return next;
+    });
+
+    // Record view on server & sync count
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
-    fetch(`/api/v1/social/moments/${activeMomentItem.id}/view`, {
+    fetch(`/api/v1/social/moments/${viewedId}/view`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ viewerKey: myProfileKey })
     })
       .then(r => r.json())
       .then(data => {
-        setMomentGroups(prev =>
-          prev.map((g, gi) =>
-            gi !== momentViewer?.groupIndex
-              ? g
-              : {
-                ...g,
-                items: (g.items || []).map((it: any) =>
-                  it.id === activeMomentItem.id
-                    ? { ...it, viewedByMe: true, viewsCount: data.viewsCount ?? it.viewsCount }
-                    : it
-                ),
-                hasUnseen: (g.items || []).some((it: any) => it.id !== activeMomentItem.id && !it.viewedByMe)
-              }
-          )
-        );
+        if (data?.viewsCount !== undefined) {
+          setMomentGroups(prev =>
+            prev.map((g, gi) =>
+              gi !== viewedGroupIdx
+                ? g
+                : {
+                  ...g,
+                  items: (g.items || []).map((it: any) =>
+                    it.id === viewedId ? { ...it, viewedByMe: true, viewsCount: data.viewsCount } : it
+                  )
+                }
+            )
+          );
+        }
       })
       .catch(() => { });
   }, [activeMomentItem?.id]);
@@ -2065,7 +2107,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const incomingRaw = input instanceof File ? [input] : Array.from(input || []);
     if (incomingRaw.length === 0) return;
 
-    const allowMultiple = targetMode === 'post' || targetMode === 'fitcheck';
+    const allowMultiple = targetMode === 'post' || targetMode === 'fitcheck' || targetMode === 'moment';
     if (targetMode === 'vybe') {
       const vid = incomingRaw.find(f => isVideoFilename(f.name, f.type));
       const img = incomingRaw.find(f => f.type.startsWith('image/'));
@@ -2093,11 +2135,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       return;
     }
 
-    const chosen = allowMultiple ? incomingRaw.slice(0, 10) : [incomingRaw[0]];
+    const maxItems = targetMode === 'moment' ? 8 : 10;
+    const chosen = allowMultiple ? incomingRaw.slice(0, maxItems) : [incomingRaw[0]];
     if (append && allowMultiple && composerFiles.length > 0) {
-      const remainingSlots = Math.max(0, 10 - composerFiles.length);
+      const remainingSlots = Math.max(0, maxItems - composerFiles.length);
       if (remainingSlots <= 0) {
-        showToast('Maximum 10 pictures/clips per collage post.', 'error');
+        showToast(`Maximum ${maxItems} items allowed here.`, 'error');
         return;
       }
       const extras = chosen.slice(0, remainingSlots);
@@ -2718,6 +2761,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const snapFcProducts = [...fcProducts];
     const snapStoryPayload: StoryMetaData = {
       look: composerLook,
+      effect: composerEffect,
+      stickers: [...composerStickers],
       storyText: storyText.trim(),
       fontStyle: storyFont,
       textColor: storyColor,
@@ -2779,7 +2824,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
     try {
       const formData = new FormData();
-      const rawUploadList = snapMode === 'moment' || snapMode === 'vybe' ? [snapFiles[0]] : snapFiles;
+      const rawUploadList = snapMode === 'vybe' ? [snapFiles[0]] : snapFiles;
       const isRemoteHost = isRemoteVercelHost();
       const perPhotoLimit = isRemoteHost ? 3.0 * 1024 * 1024 : 15 * 1024 * 1024;
       const preExtractedByFile = new Map<File, Awaited<ReturnType<typeof extractVideoMetadataAndPoster>>>();
@@ -2989,6 +3034,48 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       setUploadPercent(100);
       setUploadStatusText('Posted!');
       if (publishedMode === 'moment') {
+        const addedItems: any[] = Array.isArray(created?.items) && created.items.length > 0
+          ? created.items
+          : created?.id
+            ? [created]
+            : [];
+        if (addedItems.length > 0) {
+          setMomentGroups(prev => {
+            const targetKey = addedItems[0].profileKey || myProfileKey;
+            const existingIdx = prev.findIndex(g => g.isOwnGroup || g.profileKey === targetKey);
+            let nextGroups: any[];
+            if (existingIdx >= 0) {
+              nextGroups = prev.map((g, gi) =>
+                gi !== existingIdx
+                  ? g
+                  : {
+                    ...g,
+                    hasUnseen: true,
+                    latestAt: addedItems[addedItems.length - 1].created_at,
+                    items: [...(g.items || []), ...addedItems.filter(a => !(g.items || []).some((x: any) => x.id === a.id))]
+                  }
+              );
+            } else {
+              const first = addedItems[0];
+              nextGroups = [
+                {
+                  profileKey: targetKey,
+                  author_name: first.author_name,
+                  author_username: first.author_username,
+                  author_avatar: first.author_avatar || first.thumbnailUrl || first.previewUrl,
+                  author_role: first.author_role,
+                  isOwnGroup: true,
+                  hasUnseen: true,
+                  latestAt: addedItems[addedItems.length - 1].created_at,
+                  items: addedItems
+                },
+                ...prev
+              ];
+            }
+            writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, nextGroups.slice(0, 30));
+            return nextGroups;
+          });
+        }
         await loadMoments();
       } else {
         setPosts(prev => [created, ...prev]);
@@ -3974,23 +4061,26 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                   {(() => {
                     const myGroupIdx = momentGroups.findIndex(g => g.isOwnGroup || g.profileKey === myProfileKey);
                     const myGroup = myGroupIdx >= 0 ? momentGroups[myGroupIdx] : null;
+                    const myItems = myGroup?.items || [];
+                    const myHasItems = myItems.length > 0;
+                    const myRingClass = myHasItems
+                      ? (myGroup?.hasUnseen ? 'pixligram-ring' : 'bg-slate-600/85')
+                      : 'border-2 border-dashed border-cyan-400/70 bg-slate-950 flex items-center justify-center';
                     return (
                       <div className="flex flex-col items-center gap-1.5 shrink-0">
                         <div className="relative">
                           <button
                             type="button"
                             onClick={() => {
-                              if (myGroup && myGroup.items?.length > 0) {
-                                setMomentViewer({ groupIndex: myGroupIdx, itemIndex: 0 });
+                              if (myGroup && myItems.length > 0) {
+                                const firstUnseen = myItems.findIndex((it: any) => !it.viewedByMe);
+                                setMomentViewer({ groupIndex: myGroupIdx, itemIndex: firstUnseen >= 0 ? firstUnseen : 0 });
                               } else {
                                 setComposerMode('moment');
                                 setComposerOpen(true);
                               }
                             }}
-                            className={`w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] transition-transform hover:scale-105 ${myGroup && (myGroup.items?.length || 0) > 0
-                              ? 'pixligram-ring'
-                              : 'border-2 border-dashed border-cyan-400/70 bg-slate-950 flex items-center justify-center'
-                              }`}
+                            className={`w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] transition-transform hover:scale-105 ${myRingClass}`}
                           >
                             {myGroup ? (
                               <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border-2 border-slate-950 flex items-center justify-center text-xs font-black text-white uppercase">
@@ -4014,7 +4104,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                           </button>
                         </div>
                         <span className="text-[10px] sm:text-[11px] text-cyan-300 font-semibold max-w-[68px] truncate">
-                          {myGroup ? 'Your Moment' : 'Add Moment'}
+                          {myGroup ? `Your Story${myItems.length > 1 ? ` (${myItems.length})` : ''}` : 'Add Moment'}
                         </span>
                       </div>
                     );
@@ -4023,36 +4113,52 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                   {momentGroups
                     .map((grp, idx) => ({ grp, idx }))
                     .filter(({ grp }) => !(grp.isOwnGroup || grp.profileKey === myProfileKey))
-                    .map(({ grp, idx }) => (
-                      <button
-                        key={`moment_grp_${grp.profileKey}`}
-                        type="button"
-                        onClick={() => setMomentViewer({ groupIndex: idx, itemIndex: 0 })}
-                        className="flex flex-col items-center gap-1.5 shrink-0 group"
-                      >
-                        <div
-                          className={`w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] group-hover:scale-105 transition-transform ${(grp.items?.length || 0) > 0
-                            ? 'pixligram-ring'
-                            : 'bg-slate-700'
-                            }`}
+                    .map(({ grp, idx }) => {
+                      const items = grp.items || [];
+                      return (
+                        <button
+                          key={`moment_grp_${grp.profileKey}`}
+                          type="button"
+                          onClick={() => {
+                            const firstUnseen = items.findIndex((it: any) => !it.viewedByMe);
+                            setMomentViewer({ groupIndex: idx, itemIndex: firstUnseen >= 0 ? firstUnseen : 0 });
+                          }}
+                          className="flex flex-col items-center gap-1.5 shrink-0 group"
                         >
-                          <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border-2 border-slate-950 flex items-center justify-center text-xs font-black text-white uppercase">
-                            {grp.author_avatar ? (
-                              <img
-                                src={grp.author_avatar}
-                                alt={grp.author_name}
-                                className="w-full h-full object-cover object-[50%_20%]"
-                              />
-                            ) : (
-                              String(grp.author_name || 'PX').slice(0, 2)
+                          <div className="relative">
+                            <div
+                              className={`w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2.5px] group-hover:scale-105 transition-transform ${
+                                items.length === 0
+                                  ? 'bg-slate-700'
+                                  : grp.hasUnseen
+                                    ? 'pixligram-ring'
+                                    : 'bg-slate-600/85'
+                              }`}
+                            >
+                              <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border-2 border-slate-950 flex items-center justify-center text-xs font-black text-white uppercase">
+                                {grp.author_avatar ? (
+                                  <img
+                                    src={grp.author_avatar}
+                                    alt={grp.author_name}
+                                    className="w-full h-full object-cover object-[50%_20%]"
+                                  />
+                                ) : (
+                                  String(grp.author_name || 'PX').slice(0, 2)
+                                )}
+                              </div>
+                            </div>
+                            {items.length > 1 && (
+                              <span className="absolute -bottom-0.5 -right-0.5 px-1.5 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[9px] font-black text-white">
+                                {items.length}
+                              </span>
                             )}
                           </div>
-                        </div>
-                        <span className="text-[10px] sm:text-[11px] text-slate-300 max-w-[64px] truncate">
-                          {grp.author_name.split(' ')[0]}
-                        </span>
-                      </button>
-                    ))}
+                          <span className={`text-[10px] sm:text-[11px] max-w-[64px] truncate ${grp.hasUnseen ? 'text-white font-semibold' : 'text-slate-400'}`}>
+                            {grp.author_name.split(' ')[0]}
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
             </div>
@@ -7149,8 +7255,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                     </button>
                   </div>
 
-                  {/* Multi-Picture & Collage Builder Strip (Post & Fit Check modes) */}
-                  {(composerMode === 'post' || composerMode === 'fitcheck') && (
+                  {/* Multi-Picture & Collage Builder Strip (Post, Fit Check & Multi-Slide Moments) */}
+                  {(composerMode === 'post' || composerMode === 'fitcheck' || composerMode === 'moment') && (
                     <div className="px-3 py-2 bg-slate-950/95 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
                       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
                         {composerFiles.map((f, fIdx) => {
@@ -7186,7 +7292,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                           );
                         })}
 
-                        {composerFiles.length < 10 && (
+                        {composerFiles.length < (composerMode === 'moment' ? 8 : 10) && (
                           <>
                             <label className="w-10 h-10 rounded-lg border border-dashed border-cyan-500/50 bg-slate-900 hover:bg-slate-800 flex flex-col items-center justify-center text-[9px] font-bold text-cyan-300 shrink-0 cursor-pointer">
                               <PlusSquare className="w-3.5 h-3.5" />
@@ -7217,7 +7323,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                         )}
                       </div>
 
-                      {composerFiles.length > 1 && (
+                      {composerFiles.length > 1 && composerMode !== 'moment' && (
                         <div className="flex items-center gap-1 text-[10px]">
                           <span className="text-slate-400 font-bold mr-0.5">Collage:</span>
                           {([
@@ -7846,6 +7952,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onDeleteActiveMoment={handleDeleteActiveMoment}
         onPrevMoment={goPrevMoment}
         onNextMoment={goNextMoment}
+        onPrevGroup={goPrevMomentGroup}
+        onNextGroup={goNextMomentGroup}
         onAddMoment={() => {
           setMomentViewer(null);
           setComposerMode('moment');

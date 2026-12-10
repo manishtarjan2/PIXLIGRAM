@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ChevronLeft, ChevronRight, Heart, Loader2, RotateCcw,
-  Send, Trash2, Volume2, VolumeX, X
+  ChevronLeft, ChevronRight, Heart, Loader2, Pause, Play,
+  RotateCcw, Send, Trash2, Volume2, VolumeX, X
 } from 'lucide-react';
 import { formatTimeAgo, getStoryLookCss } from './socialConstants';
-import { StoryOverlayLayer } from './VisualOverlays';
+import { StoryOverlayLayer, VisualEffectsAndStickersLayer } from './VisualOverlays';
 
 interface MomentViewerModalProps {
   activeMomentGroup: any;
@@ -19,6 +19,8 @@ interface MomentViewerModalProps {
   onDeleteActiveMoment: (item: any) => void;
   onPrevMoment: () => void;
   onNextMoment: () => void;
+  onPrevGroup?: () => void;
+  onNextGroup?: () => void;
   onAddMoment: () => void;
   onChangeReplyText: (text: string) => void;
   onSendMomentReply: (e: React.FormEvent, quickEmoji?: string) => void;
@@ -39,6 +41,8 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
   onDeleteActiveMoment,
   onPrevMoment,
   onNextMoment,
+  onPrevGroup,
+  onNextGroup,
   onAddMoment,
   onChangeReplyText,
   onSendMomentReply
@@ -48,34 +52,64 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
   const onNextRef = useRef(onNextMoment);
   onNextRef.current = onNextMoment;
 
-  const holdStateRef = useRef<{ downAt: number; startX: number; startY: number; pausedByHold: boolean }>({
+  const holdStateRef = useRef<{
+    downAt: number;
+    startX: number;
+    startY: number;
+    wasPausedBeforeHold: boolean;
+    holdTimer: number | null;
+  }>({
     downAt: 0,
     startX: 0,
     startY: 0,
-    pausedByHold: false
+    wasPausedBeforeHold: false,
+    holdTimer: null
   });
   const photoTimerRef = useRef<{ elapsedMs: number; paused: boolean }>({ elapsedMs: 0, paused: false });
 
   const [muted, setMuted] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [isHoldingCleanView, setIsHoldingCleanView] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [imageError, setImageError] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
-  // Reset per-story playback state smoothly when story changes
+  const groupItems: any[] = activeMomentGroup?.items || [];
+  const nextMomentItem = groupItems[momentViewerItemIndex + 1] || null;
+
+  const applyVideoPauseState = useCallback((paused: boolean) => {
+    setIsPaused(paused);
+    photoTimerRef.current.paused = paused;
+    const vid = videoRef.current;
+    if (vid) {
+      if (paused && !vid.paused) vid.pause();
+      else if (!paused && vid.paused) vid.play().catch(() => { });
+    }
+  }, []);
+
+  // Reset per-story playback state smoothly when story item changes
   useEffect(() => {
     if (!activeMomentItem) return;
+    if (holdStateRef.current.holdTimer) {
+      window.clearTimeout(holdStateRef.current.holdTimer);
+      holdStateRef.current.holdTimer = null;
+    }
+    holdStateRef.current.downAt = 0;
     setIsPaused(false);
+    setIsHoldingCleanView(false);
     setVideoError(false);
+    setImageError(false);
+    setImageLoaded(activeMomentItem.type === 'video');
     setBuffering(activeMomentItem.type === 'video');
     photoTimerRef.current = { elapsedMs: 0, paused: false };
     if (activeBarRef.current) {
       activeBarRef.current.style.width = '0%';
     }
-  }, [activeMomentItem?.id]);
+  }, [activeMomentItem?.id, retryNonce]);
 
-  // Preload next photo or video story in the group/next group so tap-to-skip starts instantly
-  const groupItems: any[] = activeMomentGroup?.items || [];
-  const nextMomentItem = groupItems[momentViewerItemIndex + 1] || null;
+  // Preload next photo or video story in the group so tap-to-skip starts instantaneously
   useEffect(() => {
     if (!nextMomentItem) return;
     if (nextMomentItem.type !== 'video') {
@@ -87,14 +121,15 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
     }
   }, [nextMomentItem?.id]);
 
-  // 60fps DOM-only timer for photo stories (zero parent React re-renders)
+  // 60fps smooth progress bar for Photo stories (starts only after photo renders!)
   useEffect(() => {
     if (!activeMomentItem || activeMomentItem.type === 'video') return;
+    if (!imageLoaded || imageError) return;
     let rafId = 0;
     let lastTick = performance.now();
 
     const step = (now: number) => {
-      const dt = now - lastTick;
+      const dt = Math.min(100, Math.max(0, now - lastTick));
       lastTick = now;
       if (!photoTimerRef.current.paused) {
         photoTimerRef.current.elapsedMs += dt;
@@ -112,14 +147,33 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [activeMomentItem?.id, activeMomentItem?.type]);
+  }, [activeMomentItem?.id, activeMomentItem?.type, imageLoaded, imageError]);
 
-  // Reliable video autoplay with silent fallback to muted if browser blocks unmuted
+  // 60fps smooth progress bar sync for Video stories (no choppy 250ms onTimeUpdate jumps)
+  useEffect(() => {
+    if (!activeMomentItem || activeMomentItem.type !== 'video') return;
+    let rafId = 0;
+
+    const tickVideoProgress = () => {
+      const vid = videoRef.current;
+      if (vid && activeBarRef.current && Number.isFinite(vid.duration) && vid.duration > 0) {
+        const pct = Math.min(100, Math.max(0, (vid.currentTime / vid.duration) * 100));
+        activeBarRef.current.style.width = `${pct}%`;
+      }
+      rafId = requestAnimationFrame(tickVideoProgress);
+    };
+
+    rafId = requestAnimationFrame(tickVideoProgress);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeMomentItem?.id, activeMomentItem?.type, retryNonce]);
+
+  // Reliable video autoplay with silent fallback to muted if browser blocks unmuted autoplay
   useEffect(() => {
     if (!activeMomentItem || activeMomentItem.type !== 'video') return;
     const vid = videoRef.current;
     if (!vid) return;
     vid.muted = muted;
+    vid.currentTime = 0;
     const attempt = vid.play();
     if (attempt && typeof attempt.catch === 'function') {
       attempt.catch(() => {
@@ -130,7 +184,7 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
         }
       });
     }
-  }, [activeMomentItem?.id]);
+  }, [activeMomentItem?.id, retryNonce]);
 
   // Keyboard shortcuts (Left/Right skip, Space pause, Esc close, M mute)
   useEffect(() => {
@@ -155,62 +209,75 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
         });
       } else if (e.key === ' ') {
         e.preventDefault();
-        const nextPaused = !isPaused;
-        setIsPaused(nextPaused);
-        photoTimerRef.current.paused = nextPaused;
-        if (videoRef.current) {
-          if (nextPaused) videoRef.current.pause();
-          else videoRef.current.play().catch(() => { });
-        }
+        applyVideoPauseState(!isPaused);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeMomentItem, isPaused, onNextMoment, onPrevMoment, onClose]);
+  }, [activeMomentItem, isPaused, onNextMoment, onPrevMoment, onClose, applyVideoPauseState]);
 
   if (!activeMomentGroup || !activeMomentItem) return null;
 
-  const setStoryPaused = (paused: boolean) => {
-    setIsPaused(paused);
-    photoTimerRef.current.paused = paused;
-    const vid = videoRef.current;
-    if (vid) {
-      if (paused && !vid.paused) vid.pause();
-      else if (!paused && vid.paused) vid.play().catch(() => { });
-    }
-  };
-
-  // Instagram Stories gesture: press-and-hold pauses, quick tap left 35% -> Prev, right 65% -> Next/Skip
+  // Instagram Stories gestures:
+  // - Press & hold pauses story and fades HUD overlays cleanly
+  // - Quick tap (<260ms) Left 34% -> Prev Story, Right 66% -> Next Story
+  // - Swipe Left/Right (>55px) -> Jump between Creator Story Groups
+  // - Swipe Down (>90px) -> Close viewer
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, a, input')) return;
+    if ((e.target as HTMLElement).closest('button, a, input, form')) return;
+    if (holdStateRef.current.holdTimer) {
+      window.clearTimeout(holdStateRef.current.holdTimer);
+    }
+    const wasPaused = isPaused;
     holdStateRef.current = {
       downAt: Date.now(),
       startX: e.clientX,
       startY: e.clientY,
-      pausedByHold: true
+      wasPausedBeforeHold: wasPaused,
+      holdTimer: window.setTimeout(() => {
+        setIsHoldingCleanView(true);
+      }, 210)
     };
-    setStoryPaused(true);
+    applyVideoPauseState(true);
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const state = holdStateRef.current;
     if (!state.downAt) return;
+    if (state.holdTimer) {
+      window.clearTimeout(state.holdTimer);
+      holdStateRef.current.holdTimer = null;
+    }
     const elapsed = Date.now() - state.downAt;
     const dx = e.clientX - state.startX;
     const dy = e.clientY - state.startY;
+    const wasPausedBefore = state.wasPausedBeforeHold;
     holdStateRef.current.downAt = 0;
 
-    setStoryPaused(false);
+    setIsHoldingCleanView(false);
 
-    // Swipe left/right support on touch devices
-    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy)) {
-      if (dx < 0) onNextMoment();
-      else onPrevMoment();
+    // Swipe down to close (like Instagram Stories)
+    if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+      onClose();
       return;
     }
 
-    // Quick tap (<260ms without drag) skips prev/next story (works for BOTH photos & videos)
+    // Horizontal swipe switches Creator Story groups smoothly (or skips slide if no group handler)
+    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy)) {
+      applyVideoPauseState(false);
+      if (dx < 0) {
+        if (onNextGroup) onNextGroup();
+        else onNextMoment();
+      } else {
+        if (onPrevGroup) onPrevGroup();
+        else onPrevMoment();
+      }
+      return;
+    }
+
+    // Quick tap (<260ms without drag) skips Prev / Next Story (and resumes if previously paused)
     if (elapsed < 260 && Math.hypot(dx, dy) < 16) {
+      applyVideoPauseState(false);
       const rect = e.currentTarget.getBoundingClientRect();
       const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
       if (relX < 0.34) {
@@ -218,24 +285,42 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
       } else {
         onNextMoment();
       }
+      return;
     }
+
+    // Released after holding >260ms -> resume unless user explicitly toggled Pause button beforehand
+    applyVideoPauseState(wasPausedBefore);
   };
 
   const handleStagePointerCancel = () => {
+    if (holdStateRef.current.holdTimer) {
+      window.clearTimeout(holdStateRef.current.holdTimer);
+      holdStateRef.current.holdTimer = null;
+    }
     if (holdStateRef.current.downAt) {
+      const wasPausedBefore = holdStateRef.current.wasPausedBeforeHold;
       holdStateRef.current.downAt = 0;
-      setStoryPaused(false);
+      setIsHoldingCleanView(false);
+      applyVideoPauseState(wasPausedBefore);
     }
   };
+
+  const streamSrc = retryNonce > 0
+    ? `${activeMomentItem.streamUrl}${String(activeMomentItem.streamUrl).includes('?') ? '&' : '?'}r=${retryNonce}`
+    : activeMomentItem.streamUrl;
 
   return (
     <div data-keep-dark="true" className="fixed inset-0 z-50 bg-black/95 backdrop-blur-xl flex items-center justify-center sm:p-4">
       <div className="relative w-full h-full sm:h-[88vh] sm:max-w-md bg-slate-950 sm:rounded-3xl overflow-hidden flex flex-col border border-slate-800 shadow-2xl select-none">
-        {/* Top Segmented Progress Bars & Creator Header */}
-        <div className="absolute top-0 inset-x-0 z-30 p-3 space-y-2.5 bg-gradient-to-b from-black/85 via-black/45 to-transparent">
+        {/* Top Segmented Progress Bars & Creator Header (fades cleanly during press-and-hold like Instagram) */}
+        <div
+          className={`absolute top-0 inset-x-0 z-30 p-3 space-y-2.5 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-150 ${
+            isHoldingCleanView ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
           <div className="flex items-center gap-1">
-            {(activeMomentGroup.items || []).map((it: any, i: number) => (
-              <div key={it.id} className="h-1 flex-1 rounded-full bg-white/25 overflow-hidden">
+            {groupItems.map((it: any, i: number) => (
+              <div key={it.id} className="h-[3px] flex-1 rounded-full bg-white/25 overflow-hidden">
                 {i < momentViewerItemIndex ? (
                   <div className="h-full bg-white w-full" />
                 ) : i === momentViewerItemIndex ? (
@@ -270,17 +355,28 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
                   <span className="truncate">{activeMomentItem.author_name}</span>
-                  {(activeMomentGroup.items?.length || 0) > 1 && (
-                    <span className="text-[10px] font-mono text-white/70">
-                      {momentViewerItemIndex + 1}/{activeMomentGroup.items.length}
+                  {groupItems.length > 1 && (
+                    <span className="text-[10px] font-mono text-white/75">
+                      {momentViewerItemIndex + 1}/{groupItems.length}
                     </span>
                   )}
                 </div>
-                <div className="text-[10px] text-white/75">{formatTimeAgo(activeMomentItem.created_at)}</div>
+                <div className="text-[10px] text-white/75 flex items-center gap-1.5">
+                  <span>{formatTimeAgo(activeMomentItem.created_at)}</span>
+                  {isPaused && <span className="px-1.5 py-0.5 rounded bg-white/15 text-[9px] font-bold text-white">Paused</span>}
+                </div>
               </div>
             </button>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => applyVideoPauseState(!isPaused)}
+                className="p-2 rounded-full bg-black/50 text-white hover:bg-black/80"
+                title={isPaused ? 'Resume Story' : 'Pause Story'}
+              >
+                {isPaused ? <Play className="w-3.5 h-3.5 fill-white" /> : <Pause className="w-3.5 h-3.5" />}
+              </button>
               {activeMomentItem.type === 'video' && (
                 <button
                   type="button"
@@ -317,18 +413,18 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
           </div>
         </div>
 
-        {/* Media Stage with Instagram Tap-to-Skip (Works for BOTH Photos & Videos) & Press-Hold Pause */}
+        {/* Media Stage with Instagram Tap-to-Skip, Press-Hold Pause, Swipe-Between-Creators & Swipe-Down Close */}
         <div
           onPointerDown={handleStagePointerDown}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerCancel}
-          className="relative flex-1 bg-black flex items-center justify-center overflow-hidden cursor-pointer touch-pan-y"
+          className="relative flex-1 bg-black flex items-center justify-center overflow-hidden cursor-pointer touch-none"
         >
           {activeMomentItem.type === 'video' ? (
             <video
-              key={activeMomentItem.id}
+              key={`${activeMomentItem.id}_${retryNonce}`}
               ref={videoRef}
-              src={activeMomentItem.streamUrl}
+              src={streamSrc}
               poster={activeMomentItem.previewUrl || activeMomentItem.thumbnailUrl || undefined}
               autoPlay
               playsInline
@@ -345,37 +441,50 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
                 setBuffering(false);
                 setVideoError(true);
               }}
-              onTimeUpdate={e => {
-                const v = e.currentTarget;
-                if (activeBarRef.current && v.duration > 0) {
-                  activeBarRef.current.style.width = `${Math.min(100, (v.currentTime / v.duration) * 100)}%`;
-                }
-              }}
               onEnded={onNextMoment}
               style={{ filter: getStoryLookCss(activeMomentItem.storyMeta?.look) }}
               className="w-full h-full object-contain pointer-events-none"
             />
           ) : (
             <img
-              key={activeMomentItem.id}
-              src={activeMomentItem.previewUrl || activeMomentItem.thumbnailUrl}
+              key={`${activeMomentItem.id}_${retryNonce}`}
+              src={
+                retryNonce > 0
+                  ? `${activeMomentItem.previewUrl || activeMomentItem.thumbnailUrl}?r=${retryNonce}`
+                  : activeMomentItem.previewUrl || activeMomentItem.thumbnailUrl
+              }
               alt={activeMomentItem.caption || activeMomentItem.author_name}
+              onLoad={() => {
+                setImageLoaded(true);
+                setImageError(false);
+                setBuffering(false);
+              }}
+              onError={() => {
+                setImageLoaded(false);
+                setImageError(true);
+                setBuffering(false);
+              }}
               style={{ filter: getStoryLookCss(activeMomentItem.storyMeta?.look) }}
               className="w-full h-full object-contain pointer-events-none"
             />
           )}
 
-          {/* Silent pre-buffer for the next video story so tapping Next plays instantaneously */}
+          {/* Silent pre-buffer for the next story slide */}
           {nextMomentItem && nextMomentItem.type === 'video' && nextMomentItem.streamUrl && (
             <video
               key={`preload_${nextMomentItem.id}`}
               src={nextMomentItem.streamUrl}
-              preload="auto"
+              preload="metadata"
               muted
               playsInline
               className="hidden"
             />
           )}
+
+          <VisualEffectsAndStickersLayer
+            effect={activeMomentItem.storyMeta?.effect}
+            stickers={activeMomentItem.storyMeta?.stickers}
+          />
 
           <StoryOverlayLayer
             meta={activeMomentItem.storyMeta}
@@ -395,24 +504,55 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
             }}
           />
 
-          {/* Buffering Spinner / Video Error Retry */}
-          {videoError ? (
-            <div className="absolute inset-0 z-25 flex items-center justify-center bg-black/60">
-              <button
-                type="button"
-                onClick={() => {
-                  setVideoError(false);
-                  if (videoRef.current) {
-                    videoRef.current.load();
-                    videoRef.current.play().catch(() => { });
-                  }
-                }}
-                className="px-4 py-2 rounded-full bg-black/85 border border-white/20 text-white text-xs font-bold inline-flex items-center gap-2 hover:bg-black"
-              >
-                <RotateCcw className="w-4 h-4 text-amber-400" /> Tap to Retry Story
-              </button>
+          {/* Tap to Unmute hint when browser blocked unmuted autoplay */}
+          {activeMomentItem.type === 'video' && muted && !videoError && !isHoldingCleanView && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                setMuted(false);
+                if (videoRef.current) videoRef.current.muted = false;
+              }}
+              className="absolute top-16 right-3 z-25 px-2.5 py-1 rounded-full bg-black/70 border border-white/20 text-[10px] font-bold text-white inline-flex items-center gap-1 hover:bg-black"
+            >
+              <VolumeX className="w-3 h-3 text-rose-300" /> Tap for sound
+            </button>
+          )}
+
+          {/* Buffering Spinner / Media Retry */}
+          {(videoError || imageError) ? (
+            <div className="absolute inset-x-4 bottom-16 z-25 flex flex-col items-center gap-2 pointer-events-auto">
+              <div className="px-4 py-2.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/20 text-center space-y-2 shadow-xl">
+                <p className="text-[11px] text-slate-200 font-semibold">
+                  {activeMomentItem.type === 'video' ? 'Could not stream story video' : 'Could not load story photo'}
+                </p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      setVideoError(false);
+                      setImageError(false);
+                      setRetryNonce(n => n + 1);
+                    }}
+                    className="px-3.5 py-1.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 hover:brightness-110"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      onNextMoment();
+                    }}
+                    className="px-3.5 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-white text-[11px] font-bold hover:bg-slate-700"
+                  >
+                    Skip →
+                  </button>
+                </div>
+              </div>
             </div>
-          ) : buffering && !isPaused ? (
+          ) : ((activeMomentItem.type === 'video' && buffering && !isPaused) || (activeMomentItem.type !== 'video' && !imageLoaded)) ? (
             <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
               <div className="w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-white">
                 <Loader2 className="w-5 h-5 animate-spin text-amber-400" />
@@ -420,12 +560,14 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
             </div>
           ) : null}
 
-          {/* Subtle Desktop Prev / Next Navigation Buttons */}
+          {/* Subtle Prev / Next Navigation Buttons */}
           <button
             type="button"
             onClick={e => { e.stopPropagation(); onPrevMoment(); }}
             aria-label="Previous Story"
-            className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/45 hover:bg-black/75 text-white/80 hover:text-white items-center justify-center backdrop-blur-sm border border-white/10 transition-all"
+            className={`hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/45 hover:bg-black/75 text-white/80 hover:text-white items-center justify-center backdrop-blur-sm border border-white/10 transition-opacity ${
+              isHoldingCleanView ? 'opacity-0 pointer-events-none' : 'opacity-100'
+            }`}
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -433,12 +575,14 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
             type="button"
             onClick={e => { e.stopPropagation(); onNextMoment(); }}
             aria-label="Next Story"
-            className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/45 hover:bg-black/75 text-white/80 hover:text-white items-center justify-center backdrop-blur-sm border border-white/10 transition-all"
+            className={`hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/45 hover:bg-black/75 text-white/80 hover:text-white items-center justify-center backdrop-blur-sm border border-white/10 transition-opacity ${
+              isHoldingCleanView ? 'opacity-0 pointer-events-none' : 'opacity-100'
+            }`}
           >
             <ChevronRight className="w-4 h-4" />
           </button>
 
-          {activeMomentItem.caption && (
+          {activeMomentItem.caption && !isHoldingCleanView && (
             <div className="absolute bottom-3 inset-x-4 z-30 px-3.5 py-2 rounded-2xl bg-black/65 backdrop-blur-md text-xs text-white text-center pointer-events-none">
               {activeMomentItem.caption}
             </div>
@@ -446,7 +590,11 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
         </div>
 
         {/* Bottom Reply / Views Strip */}
-        <div className="p-3 bg-slate-950 border-t border-slate-800">
+        <div
+          className={`p-3 bg-slate-950 border-t border-slate-800 transition-opacity duration-150 ${
+            isHoldingCleanView ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
           {activeMomentItem.isOwn ? (
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-300 font-semibold">

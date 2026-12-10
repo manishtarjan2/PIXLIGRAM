@@ -11,6 +11,8 @@ export interface StoryMentionTag {
 
 export interface StoryMetaData {
   look?: StoryLookId;
+  effect?: ComposerEffectId;
+  stickers?: ComposerStickerItem[];
   storyText?: string;
   fontStyle?: StoryFontId;
   textColor?: string;

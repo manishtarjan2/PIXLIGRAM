@@ -23,6 +23,7 @@ import {
   isMongoConnected,
   saveMediaBlobsBulk,
   saveMediaChunkToMongo,
+  getMediaChunkMetaFromMongo,
   deleteMediaChunksFromMongo,
   saveEventCoverToMongo,
   fetchEventCoversFromMongo,
@@ -7584,6 +7585,8 @@ function getSocialMomentsCached(viewerKey: string, isAdmin = false) {
 
 // List active 24h Moments grouped by Creator (like Instagram Stories tray)
 app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await syncLatestFromMongoIfNewer(false);
   await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
@@ -7593,28 +7596,48 @@ app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
   res.send(result.json);
 });
 
-// Upload a new 24h Moment (Story) — strictly separate from Feed Posts
+// Upload a new 24h Moment (Story) — strictly separate from Feed Posts (supports single or multi-slide photos, staged photos & chunked/direct videos)
 app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Response) => {
   const allFiles = (req.files as Express.Multer.File[]) || [];
-  const mainFile = allFiles.find(f => f.fieldname === 'file' || f.fieldname === 'files');
-  const posterFile = allFiles.find(f => f.fieldname === 'poster' || f.fieldname === 'poster_0');
+  const mediaFiles = allFiles.filter(f => f.fieldname === 'file' || f.fieldname === 'files').slice(0, 8);
+  const posterFilesMap = new Map<number, Express.Multer.File>();
+  for (const pf of allFiles) {
+    if (pf.fieldname === 'poster') {
+      posterFilesMap.set(0, pf);
+    } else if (pf.fieldname.startsWith('poster_')) {
+      const idxNum = Number(pf.fieldname.replace('poster_', ''));
+      if (Number.isFinite(idxNum)) posterFilesMap.set(idxNum, pf);
+    }
+  }
 
-  let chunkedVideo: any = null;
-  if (req.body?.chunkedVideos) {
+  let stagedItems: any[] = [];
+  if (req.body?.stagedItems) {
     try {
-      const parsed = typeof req.body.chunkedVideos === 'string' ? JSON.parse(req.body.chunkedVideos) : req.body.chunkedVideos;
-      if (Array.isArray(parsed) && parsed[0]?.objectKey) chunkedVideo = parsed[0];
+      const parsed = typeof req.body.stagedItems === 'string' ? JSON.parse(req.body.stagedItems) : req.body.stagedItems;
+      if (Array.isArray(parsed)) stagedItems = parsed.slice(0, 8);
     } catch { }
   }
 
-  if (!mainFile && !chunkedVideo) {
+  let chunkedVideos: any[] = [];
+  if (req.body?.chunkedVideos) {
+    try {
+      const parsed = typeof req.body.chunkedVideos === 'string' ? JSON.parse(req.body.chunkedVideos) : req.body.chunkedVideos;
+      if (Array.isArray(parsed)) chunkedVideos = parsed.filter((cv: any) => cv?.objectKey).slice(0, 8);
+    } catch { }
+  }
+
+  if (mediaFiles.length === 0 && stagedItems.length === 0 && chunkedVideos.length === 0) {
     return res.status(400).json({ error: 'Please select a photo or short clip for your Moment' });
   }
 
+  const cleanupTempUploads = () => {
+    for (const mf of mediaFiles) fs.unlink(mf.path, () => { });
+    for (const pf of posterFilesMap.values()) fs.unlink(pf.path, () => { });
+  };
+
   const tokenUser = extractTokenUser(req);
   if (!tokenUser?.id) {
-    if (mainFile?.path) fs.unlink(mainFile.path, () => { });
-    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+    cleanupTempUploads();
     return res.status(401).json({ error: 'Please log in to add a Moment.' });
   }
   const authorName = (tokenUser?.name || req.body.authorName || 'PixLix Member').trim().slice(0, 60);
@@ -7622,77 +7645,18 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
   const ownerKey = '';
   const caption = (req.body.caption || '').trim().slice(0, 300);
 
-  let meta: { width?: number; height?: number; duration?: number } = {};
+  let metaList: Array<{ width?: number; height?: number; duration?: number }> = [];
   if (req.body.metadata) {
     try {
       const parsed = JSON.parse(req.body.metadata);
-      meta = Array.isArray(parsed) ? (parsed[0] || {}) : parsed;
+      metaList = Array.isArray(parsed) ? parsed : [parsed];
     } catch { }
   }
 
   try {
-    const momentId = `mom_${uuidv4().slice(0, 8)}`;
-    let inserted = false;
-    let readyStreamKey: string | null = null;
-    let isVideo = false;
-    let resolvedMime = 'image/jpeg';
-    let finalSize = 0;
-    let assetDetails: any;
-
-    if (chunkedVideo && !mainFile) {
-      isVideo = true;
-      const cleanObjectKey = path.basename(String(chunkedVideo.objectKey).trim());
-      const rawName = String(chunkedVideo.rawName || cleanObjectKey).trim();
-      resolvedMime = MediaService.getMimeType(rawName, String(chunkedVideo.mimeType || 'video/mp4'));
-      finalSize = Math.max(1, Number(chunkedVideo.totalSize) || 1);
-      const width = Math.max(1, Math.round(Number(chunkedVideo.width) || 1080));
-      const height = Math.max(1, Math.round(Number(chunkedVideo.height) || 1920));
-      const duration = Math.max(0, Number(Number(chunkedVideo.duration || 0).toFixed(1)));
-      const baseKey = cleanObjectKey.replace(/\.[^.]+$/, '');
-      const thumbKey = `${baseKey}_vthumb.webp`;
-      const previewKey = `${baseKey}_vprev.webp`;
-      const destThumb = path.join(MEDIA_SCOPE_DIRS.social.thumbnails, thumbKey);
-      const destPreview = path.join(MEDIA_SCOPE_DIRS.social.previews, previewKey);
-
-      let posterBuf: Buffer | null = null;
-      if (posterFile?.path && fs.existsSync(posterFile.path)) {
-        posterBuf = await fs.promises.readFile(posterFile.path).catch(() => null);
-        fs.unlink(posterFile.path, () => { });
-      }
-      await MediaService.writeVideoPosterPair(destThumb, destPreview, rawName, width, height, duration, posterBuf);
-      if (isMongoConnected()) {
-        await Promise.all([
-          syncFileToMongo('social', 'thumbnails', thumbKey, destThumb, 'image/webp'),
-          syncFileToMongo('social', 'previews', previewKey, destPreview, 'image/webp')
-        ]);
-      }
-      assetDetails = {
-        objectKey: cleanObjectKey,
-        thumbnailKey: thumbKey,
-        previewKey,
-        duration
-      };
-    } else {
-      const ext = path.extname(mainFile!.originalname).toLowerCase();
-      isVideo = mainFile!.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
-      assetDetails = isVideo
-        ? await MediaService.processVideo(mainFile!.path, mainFile!.originalname, posterFile?.path, meta, (compressedKey) => {
-          readyStreamKey = compressedKey;
-          if (inserted) {
-            try {
-              db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
-            } catch { }
-          }
-        }, 'social')
-        : await MediaService.processImage(mainFile!.path, mainFile!.originalname, { watermark: false, scope: 'social' });
-
-      fs.unlink(mainFile!.path, () => { });
-      if (posterFile?.path) fs.unlink(posterFile.path, () => { });
-
-      resolvedMime = MediaService.getMimeType(mainFile!.originalname, mainFile!.mimetype);
-      finalSize = assetDetails.originalSize || mainFile!.size;
-    }
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    await ensureAppReady();
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
 
     let cleanStoryMeta: string | null = null;
     if (req.body?.storyMeta) {
@@ -7701,8 +7665,22 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
           ? JSON.parse(req.body.storyMeta)
           : req.body.storyMeta;
         if (rawMeta && typeof rawMeta === 'object') {
+          const validEffects = new Set(['none', 'sparkle', 'bokeh', 'film-grain', 'vhs', 'polaroid', 'neon', 'vignette']);
+          const safeEffect = typeof rawMeta.effect === 'string' && validEffects.has(rawMeta.effect) ? rawMeta.effect : 'none';
+          const safeStickers = Array.isArray(rawMeta.stickers)
+            ? rawMeta.stickers
+              .slice(0, 12)
+              .map((s: any, idx: number) => ({
+                id: typeof s?.id === 'string' ? s.id.slice(0, 40) : `st_${Date.now()}_${idx}`,
+                label: typeof s?.label === 'string' ? s.label.trim().slice(0, 36) : '',
+                pos: s?.pos === 'top' || s?.pos === 'center' ? s.pos : 'bottom'
+              }))
+              .filter((s: any) => s.label)
+            : [];
           const serialized = JSON.stringify({
             look: typeof rawMeta.look === 'string' ? rawMeta.look.slice(0, 24) : 'natural',
+            effect: safeEffect,
+            stickers: safeStickers,
             storyText: typeof rawMeta.storyText === 'string' ? rawMeta.storyText.slice(0, 240) : '',
             fontStyle: typeof rawMeta.fontStyle === 'string' ? rawMeta.fontStyle.slice(0, 24) : 'classic',
             textColor: typeof rawMeta.textColor === 'string' ? rawMeta.textColor.slice(0, 24) : '#ffffff',
@@ -7721,25 +7699,141 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
             location: typeof rawMeta.location === 'string' ? rawMeta.location.slice(0, 80) : '',
             musicMood: typeof rawMeta.musicMood === 'string' ? rawMeta.musicMood.slice(0, 80) : ''
           });
-          if (serialized.length <= 2500) cleanStoryMeta = serialized;
+          if (serialized.length <= 4000) cleanStoryMeta = serialized;
         }
       } catch { }
     }
 
-    db.prepare(`
-      INSERT INTO social_moments (
-        id, author_id, owner_key, author_name, author_role, caption, story_meta,
-        media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
-        mime_type, size, duration, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      momentId, tokenUser?.id || null, tokenUser?.id ? null : (ownerKey || null),
-      authorName, authorRole, caption || null, cleanStoryMeta,
-      isVideo ? 'video' : 'photo', assetDetails.objectKey, assetDetails.thumbnailKey,
-      assetDetails.previewKey, readyStreamKey, resolvedMime, finalSize,
-      assetDetails.duration || 0, expiresAt
-    );
-    inserted = true;
+    const createdMomentIds: string[] = [];
+    const baseCreatedMs = Date.now();
+    const expiresAt = new Date(baseCreatedMs + 24 * 60 * 60 * 1000).toISOString();
+
+    const insertMomentRow = (
+      momentId: string,
+      mediaType: 'video' | 'photo',
+      objectKey: string,
+      thumbnailKey: string | null,
+      previewKey: string | null,
+      streamPreviewKey: string | null,
+      mimeType: string,
+      size: number,
+      duration: number
+    ) => {
+      db.prepare(`
+        INSERT INTO social_moments (
+          id, author_id, owner_key, author_name, author_role, caption, story_meta,
+          media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
+          mime_type, size, duration, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        momentId, tokenUser?.id || null, tokenUser?.id ? null : (ownerKey || null),
+        authorName, authorRole, caption || null, cleanStoryMeta,
+        mediaType, objectKey, thumbnailKey,
+        previewKey, streamPreviewKey, mimeType, size,
+        duration || 0, expiresAt
+      );
+      createdMomentIds.push(momentId);
+    };
+
+    for (let i = 0; i < mediaFiles.length; i++) {
+      const f = mediaFiles[i];
+      const pf = posterFilesMap.get(i) || (i === 0 ? posterFilesMap.get(0) : undefined);
+      const itemMeta = metaList[i] || metaList[0] || {};
+      const ext = path.extname(f.originalname).toLowerCase();
+      const isVideo = f.mimetype.startsWith('video') || VIDEO_EXTS.has(ext);
+      const momentId = `mom_${uuidv4().slice(0, 8)}`;
+      let readyStreamKey: string | null = null;
+      let insertedRow = false;
+      const assetDetails = isVideo
+        ? await MediaService.processVideo(f.path, f.originalname, pf?.path, itemMeta, (compressedKey) => {
+          readyStreamKey = compressedKey;
+          if (insertedRow) {
+            try {
+              db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
+            } catch { }
+          }
+        }, 'social')
+        : await MediaService.processImage(f.path, f.originalname, { watermark: false, scope: 'social' });
+
+      fs.unlink(f.path, () => { });
+      if (pf?.path) fs.unlink(pf.path, () => { });
+
+      const resolvedMime = MediaService.getMimeType(f.originalname, f.mimetype);
+      const finalSize = assetDetails.originalSize || f.size;
+      insertMomentRow(
+        momentId,
+        isVideo ? 'video' : 'photo',
+        assetDetails.objectKey,
+        assetDetails.thumbnailKey,
+        assetDetails.previewKey,
+        readyStreamKey,
+        resolvedMime,
+        finalSize,
+        assetDetails.duration || 0
+      );
+      insertedRow = true;
+    }
+
+    for (const st of stagedItems) {
+      if (!st || !st.object_key) continue;
+      const momentId = `mom_${uuidv4().slice(0, 8)}`;
+      insertMomentRow(
+        momentId,
+        'photo',
+        path.basename(String(st.object_key)),
+        st.thumbnail_key ? path.basename(String(st.thumbnail_key)) : null,
+        st.preview_key ? path.basename(String(st.preview_key)) : null,
+        null,
+        String(st.mime_type || 'image/jpeg'),
+        Number(st.size) || 0,
+        0
+      );
+    }
+
+    for (let cIdx = 0; cIdx < chunkedVideos.length; cIdx++) {
+      const cv = chunkedVideos[cIdx];
+      const cleanObjectKey = path.basename(String(cv?.objectKey || '').trim());
+      if (!cleanObjectKey) continue;
+      const localOrig = resolveStorageFile('originals', cleanObjectKey, 'social');
+      if (!localOrig) {
+        const chunkMeta = await getMediaChunkMetaFromMongo(cleanObjectKey, 'social');
+        if (!chunkMeta) {
+          throw new Error('Video upload did not finish syncing to cloud storage. Please retry posting your Moment.');
+        }
+      }
+      const pf = posterFilesMap.get(cIdx) || posterFilesMap.get(0);
+      const rawName = String(cv.rawName || cleanObjectKey).trim();
+      const resolvedMime = MediaService.getMimeType(rawName, String(cv.mimeType || 'video/mp4'));
+      const finalSize = Math.max(1, Number(cv.totalSize) || 1);
+      const width = Math.max(1, Math.round(Number(cv.width) || 1080));
+      const height = Math.max(1, Math.round(Number(cv.height) || 1920));
+      const duration = Math.max(0, Number(Number(cv.duration || 0).toFixed(1)));
+      const baseKey = cleanObjectKey.replace(/\.[^.]+$/, '');
+      const thumbKey = `${baseKey}_vthumb.webp`;
+      const previewKey = `${baseKey}_vprev.webp`;
+      const destThumb = path.join(MEDIA_SCOPE_DIRS.social.thumbnails, thumbKey);
+      const destPreview = path.join(MEDIA_SCOPE_DIRS.social.previews, previewKey);
+
+      let posterBuf: Buffer | null = null;
+      if (pf?.path && fs.existsSync(pf.path)) {
+        posterBuf = await fs.promises.readFile(pf.path).catch(() => null);
+        fs.unlink(pf.path, () => { });
+      }
+      await MediaService.writeVideoPosterPair(destThumb, destPreview, rawName, width, height, duration, posterBuf);
+      if (isMongoConnected()) {
+        await Promise.all([
+          syncFileToMongo('social', 'thumbnails', thumbKey, destThumb, 'image/webp'),
+          syncFileToMongo('social', 'previews', previewKey, destPreview, 'image/webp')
+        ]);
+      }
+      const momentId = `mom_${uuidv4().slice(0, 8)}`;
+      insertMomentRow(momentId, 'video', cleanObjectKey, thumbKey, previewKey, null, resolvedMime, finalSize, duration);
+    }
+
+    if (createdMomentIds.length === 0) {
+      cleanupTempUploads();
+      return res.status(400).json({ error: 'Could not read uploaded Moment media. Please try again.' });
+    }
 
     const authorProfileKey = tokenUser?.id || ownerKey || resolvePostProfileKey({ author_id: tokenUser?.id, owner_key: ownerKey, author_name: authorName });
     db.prepare(`
@@ -7750,23 +7844,57 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
     momentsCache.clear();
     await bumpNamespaceVersion('social');
     await flushDbSync();
-    const created = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
-    res.status(201).json(formatMomentItem(created, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
+
+    const formattedItems = createdMomentIds
+      .map(id => db.prepare('SELECT * FROM social_moments WHERE id = ?').get(id))
+      .filter(Boolean)
+      .map(row => formatMomentItem(row, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
+
+    if (formattedItems.length === 1) {
+      res.status(201).json(formattedItems[0]);
+    } else {
+      res.status(201).json({ ...formattedItems[0], items: formattedItems, createdCount: formattedItems.length });
+    }
   } catch (err: any) {
-    if (mainFile?.path) fs.unlink(mainFile.path, () => { });
-    if (posterFile?.path) fs.unlink(posterFile.path, () => { });
+    cleanupTempUploads();
     res.status(500).json({ error: err.message || 'Failed to upload moment' });
   }
 });
 
 // Stream Moment Media
 app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response) => {
-  const m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  await ensureAppReady();
+  let m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  }
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
+  if (m.media_type === 'video') {
+    if (m.stream_preview_key) {
+      const prevLocal = await ensureStorageFile('previews', m.stream_preview_key, 'social');
+      if (prevLocal && fs.existsSync(prevLocal)) {
+        return MediaService.streamFileWithRange(req, res, prevLocal, 'video/mp4');
+      }
+      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, m.stream_preview_key, 'video/mp4', undefined, 'social');
+      if (streamedPreview) return;
+    }
+    if (m.object_key) {
+      const origLocal = await ensureStorageFile('originals', m.object_key, 'social');
+      if (origLocal && fs.existsSync(origLocal)) {
+        return MediaService.streamFileWithRange(req, res, origLocal, m.mime_type || 'video/mp4');
+      }
+      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type || 'video/mp4', undefined, 'social');
+      if (streamedOrig) return;
+    }
+    return res.status(404).json({ error: 'Media file missing from storage' });
+  }
+
   await ensureStorageFile('originals', m.object_key, 'social');
-  if (m.stream_preview_key) {
-    await ensureStorageFile('previews', m.stream_preview_key, 'social');
+  if (m.preview_key) {
+    await ensureStorageFile('previews', m.preview_key, 'social');
   }
   const { filePath, mimeType } = resolveStreamFile({
     type: m.media_type,
@@ -7774,22 +7902,25 @@ app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response)
     mime_type: m.mime_type,
     stream_preview_key: m.stream_preview_key
   }, 'social');
-  if (!fs.existsSync(filePath) && m.media_type === 'video') {
-    if (m.stream_preview_key) {
-      const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, m.stream_preview_key, 'video/mp4', undefined, 'social');
-      if (streamedPreview) return;
-    }
-    if (m.object_key) {
-      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type, undefined, 'social');
-      if (streamedOrig) return;
-    }
+  if (fs.existsSync(filePath)) {
+    return MediaService.streamFileWithRange(req, res, filePath, mimeType);
   }
-  return MediaService.streamFileWithRange(req, res, filePath, mimeType);
+  const fallbackPreview = m.preview_key ? resolveStorageFile('previews', m.preview_key, 'social') : null;
+  if (fallbackPreview && fs.existsSync(fallbackPreview)) {
+    return MediaService.streamFileWithRange(req, res, fallbackPreview, 'image/webp');
+  }
+  return res.status(404).json({ error: 'Media file missing from storage' });
 });
 
 // Mark Moment Viewed
-app.post('/api/v1/social/moments/:id/view', (req: Request, res: Response) => {
-  const m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+app.post('/api/v1/social/moments/:id/view', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  let m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  if (!m) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  }
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
@@ -7797,6 +7928,7 @@ app.post('/api/v1/social/moments/:id/view', (req: Request, res: Response) => {
   const viewerKey = resolved.key || '';
   if (viewerKey) {
     db.prepare('INSERT OR IGNORE INTO social_moment_views (moment_id, viewer_key) VALUES (?, ?)').run(m.id, viewerKey);
+    momentsCache.clear();
   }
   const cnt = (db.prepare('SELECT COUNT(*) as cnt FROM social_moment_views WHERE moment_id = ?').get(m.id) as { cnt: number })?.cnt || 0;
   res.json({ viewsCount: cnt });
