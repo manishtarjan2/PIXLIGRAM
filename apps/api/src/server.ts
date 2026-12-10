@@ -43,6 +43,13 @@ import {
   fetchActiveSocialMomentsFromMongo,
   fetchSocialMomentByIdFromMongo,
   markSocialMomentDeletedInMongo,
+  upsertSocialMessageToMongo,
+  fetchSocialMessagesForUserFromMongo,
+  fetchSocialMessageByIdFromMongo,
+  markSocialMessagesReadInMongo,
+  markSocialMessagesDeletedInMongo,
+  upsertSocialChatThreadToMongo,
+  fetchSocialChatThreadFromMongo,
   MediaBlobModel,
   MediaChunkModel,
   SqliteSnapshotModel,
@@ -6965,21 +6972,23 @@ function cleanupDirectMessageFiles(msg: any) {
   } catch { }
 }
 
-function purgeExpiredDirectMessages() {
+async function purgeExpiredDirectMessages() {
   try {
     const expired = db.prepare(`
       SELECT id, attachment_meta FROM social_messages
       WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')
     `).all() as any[];
+    if (!expired.length) return;
     for (const row of expired) cleanupDirectMessageFiles(row);
     db.prepare(`
       DELETE FROM social_messages
       WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')
     `).run();
+    await markSocialMessagesDeletedInMongo(expired.map(r => String(r.id)));
   } catch { }
 }
 
-function purgeSeenVanishMessages(k1: string, k2: string): number {
+async function purgeSeenVanishMessages(k1: string, k2: string): Promise<number> {
   try {
     const rows = db.prepare(`
       SELECT id, attachment_meta FROM social_messages
@@ -6990,6 +6999,7 @@ function purgeSeenVanishMessages(k1: string, k2: string): number {
           OR (sender_key = ? AND recipient_key = ?)
         )
     `).all(k1, k2, k2, k1) as any[];
+    if (!rows.length) return 0;
     for (const row of rows) cleanupDirectMessageFiles(row);
     const info = db.prepare(`
       DELETE FROM social_messages
@@ -7000,19 +7010,106 @@ function purgeSeenVanishMessages(k1: string, k2: string): number {
           OR (sender_key = ? AND recipient_key = ?)
         )
     `).run(k1, k2, k2, k1);
+    await markSocialMessagesDeletedInMongo(rows.map(r => String(r.id)));
     return Number(info?.changes || 0);
   } catch {
     return 0;
   }
 }
 
-app.get('/api/v1/social/messages/inbox', (req: Request, res: Response) => {
+async function reconcileSocialMessagesFromMongo(viewerKey: string, partnerKey?: string): Promise<void> {
+  if (!viewerKey) return;
+  try {
+    if (!isMongoConnected()) await connectMongoDB();
+    if (!isMongoConnected()) return;
+    const docs = await fetchSocialMessagesForUserFromMongo(viewerKey, partnerKey);
+    if (docs.length > 0) {
+      const existingRows = (partnerKey
+        ? db.prepare(`SELECT id, body, edited_at, read_at, liked_by_recipient, hidden_by_sender, hidden_by_recipient FROM social_messages WHERE (sender_key = ? AND recipient_key = ?) OR (sender_key = ? AND recipient_key = ?)`).all(viewerKey, partnerKey, partnerKey, viewerKey)
+        : db.prepare(`SELECT id, body, edited_at, read_at, liked_by_recipient, hidden_by_sender, hidden_by_recipient FROM social_messages WHERE sender_key = ? OR recipient_key = ?`).all(viewerKey, viewerKey)
+      ) as any[];
+      const localMap = new Map<string, any>(existingRows.map(r => [String(r.id), r]));
+      const needsSync = docs.some(d => {
+        const cur = localMap.get(String(d.id));
+        if (d.deleted) return Boolean(cur);
+        if (!cur) return true;
+        return (
+          cur.body !== (d.body ?? '') ||
+          (cur.edited_at || null) !== (d.edited_at || null) ||
+          (cur.read_at || null) !== (d.read_at || null) ||
+          Number(cur.liked_by_recipient || 0) !== Number(d.liked_by_recipient || 0) ||
+          Number(cur.hidden_by_sender || 0) !== Number(d.hidden_by_sender || 0) ||
+          Number(cur.hidden_by_recipient || 0) !== Number(d.hidden_by_recipient || 0)
+        );
+      });
+      if (needsSync) {
+        const upsertStmt = db.prepare(`
+          INSERT OR REPLACE INTO social_messages (
+            id, sender_key, recipient_key, sender_name, recipient_name, body,
+            shared_post_id, liked_by_recipient, chat_mode, expires_at, edited_at,
+            hidden_by_sender, hidden_by_recipient, attachment_meta, location_meta,
+            read_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const delStmt = db.prepare('DELETE FROM social_messages WHERE id = ?');
+        db.transaction(() => {
+          for (const d of docs) {
+            if (!d?.id) continue;
+            if (d.deleted) {
+              delStmt.run(d.id);
+            } else {
+              upsertStmt.run(
+                d.id,
+                d.sender_key,
+                d.recipient_key,
+                d.sender_name || 'PixLix Member',
+                d.recipient_name || 'PixLix Member',
+                d.body ?? '',
+                d.shared_post_id || null,
+                Number(d.liked_by_recipient || 0),
+                d.chat_mode || 'normal',
+                d.expires_at || null,
+                d.edited_at || null,
+                Number(d.hidden_by_sender || 0),
+                Number(d.hidden_by_recipient || 0),
+                d.attachment_meta || null,
+                d.location_meta || null,
+                d.read_at || null,
+                d.created_at || new Date().toISOString()
+              );
+            }
+          }
+        })();
+      }
+    }
+    if (partnerKey) {
+      const threadKey = canonicalChatThreadKey(viewerKey, partnerKey);
+      const cloudThread = await fetchSocialChatThreadFromMongo(threadKey);
+      if (cloudThread?.chat_mode) {
+        const localMode = getChatThreadMode(viewerKey, partnerKey);
+        if (localMode !== cloudThread.chat_mode) {
+          db.prepare(`
+            INSERT INTO social_chat_threads (thread_key, chat_mode, updated_by, updated_at)
+            VALUES (?, ?, 'sync', CURRENT_TIMESTAMP)
+            ON CONFLICT(thread_key) DO UPDATE SET chat_mode = excluded.chat_mode, updated_at = CURRENT_TIMESTAMP
+          `).run(threadKey, normalizeChatMode(cloudThread.chat_mode));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('reconcileSocialMessagesFromMongo warning:', err);
+  }
+}
+
+app.get('/api/v1/social/messages/inbox', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.query.viewerKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required to view inbox' });
   const viewerKey = resolved.key || '';
   if (!viewerKey) return res.status(400).json({ error: 'viewerKey is required' });
 
-  purgeExpiredDirectMessages();
+  await reconcileSocialMessagesFromMongo(viewerKey);
+  await purgeExpiredDirectMessages();
 
   const allMsgs = db.prepare(`
     SELECT * FROM social_messages
@@ -7058,10 +7155,12 @@ app.get('/api/v1/social/messages/inbox', (req: Request, res: Response) => {
     };
   });
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ totalUnread, threads });
 });
 
-app.get('/api/v1/social/messages/thread/:partnerKey', (req: Request, res: Response) => {
+app.get('/api/v1/social/messages/thread/:partnerKey', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.query.viewerKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required to read messages' });
   const viewerKey = resolved.key || '';
@@ -7070,13 +7169,23 @@ app.get('/api/v1/social/messages/thread/:partnerKey', (req: Request, res: Respon
     return res.status(400).json({ error: 'viewerKey and partnerKey are required' });
   }
 
-  purgeExpiredDirectMessages();
+  await reconcileSocialMessagesFromMongo(viewerKey, partnerKey);
+  await purgeExpiredDirectMessages();
 
-  db.prepare(`
-    UPDATE social_messages
-    SET read_at = CURRENT_TIMESTAMP
+  const hasUnread = db.prepare(`
+    SELECT 1 as ok FROM social_messages
     WHERE sender_key = ? AND recipient_key = ? AND read_at IS NULL
-  `).run(partnerKey, viewerKey);
+    LIMIT 1
+  `).get(partnerKey, viewerKey);
+  if (hasUnread) {
+    const readNowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    db.prepare(`
+      UPDATE social_messages
+      SET read_at = ?
+      WHERE sender_key = ? AND recipient_key = ? AND read_at IS NULL
+    `).run(readNowIso, partnerKey, viewerKey);
+    await markSocialMessagesReadInMongo(partnerKey, viewerKey, readNowIso);
+  }
 
   const messages = db.prepare(`
     SELECT * FROM social_messages
@@ -7088,6 +7197,7 @@ app.get('/api/v1/social/messages/thread/:partnerKey', (req: Request, res: Respon
 
   const partner = resolveSocialProfileSummary(partnerKey, viewerKey);
   const chatMode = getChatThreadMode(viewerKey, partnerKey);
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     partner: {
       profileKey: partner.profileKey,
@@ -7103,7 +7213,9 @@ app.get('/api/v1/social/messages/thread/:partnerKey', (req: Request, res: Respon
 });
 
 // Switch Chat Thread Mode: normal | 24h | vanish
-app.put('/api/v1/social/messages/thread/:partnerKey/mode', (req: Request, res: Response) => {
+app.put('/api/v1/social/messages/thread/:partnerKey/mode', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
   if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
   const viewerKey = resolved.key;
@@ -7114,7 +7226,7 @@ app.put('/api/v1/social/messages/thread/:partnerKey/mode', (req: Request, res: R
   const prevMode = getChatThreadMode(viewerKey, partnerKey);
   let vanishedCleared = 0;
   if (prevMode === 'vanish' && nextMode !== 'vanish') {
-    vanishedCleared = purgeSeenVanishMessages(viewerKey, partnerKey);
+    vanishedCleared = await purgeSeenVanishMessages(viewerKey, partnerKey);
   }
 
   const threadKey = canonicalChatThreadKey(viewerKey, partnerKey);
@@ -7126,20 +7238,25 @@ app.put('/api/v1/social/messages/thread/:partnerKey/mode', (req: Request, res: R
       updated_by = excluded.updated_by,
       updated_at = CURRENT_TIMESTAMP
   `).run(threadKey, nextMode, viewerKey);
+  await upsertSocialChatThreadToMongo(threadKey, nextMode, viewerKey);
+  await flushDbSync();
 
   res.json({ success: true, chatMode: nextMode, vanishedCleared });
 });
 
 // Auto-clear Seen Vanish Messages when leaving or clearing a Vanish chat
-app.post('/api/v1/social/messages/thread/:partnerKey/vanish-cleanup', (req: Request, res: Response) => {
+app.post('/api/v1/social/messages/thread/:partnerKey/vanish-cleanup', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body?.viewerKey || req.query.viewerKey);
   if (resolved.unauthorized || !resolved.key) return res.status(401).json({ error: 'Authentication required' });
   const viewerKey = resolved.key;
   const partnerKey = decodeURIComponent(String(req.params.partnerKey || '')).trim();
   if (!partnerKey) return res.status(400).json({ error: 'partnerKey is required' });
 
-  purgeExpiredDirectMessages();
-  const cleared = purgeSeenVanishMessages(viewerKey, partnerKey);
+  await purgeExpiredDirectMessages();
+  const cleared = await purgeSeenVanishMessages(viewerKey, partnerKey);
+  await flushDbSync();
   res.json({ success: true, cleared });
 });
 
@@ -7195,6 +7312,8 @@ app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, 
   let attachmentMetaStr: string | null = null;
 
   try {
+    await ensureAppReady();
+    if (!isMongoConnected()) await connectMongoDB();
     if (uploadedFile) {
       const ext = path.extname(uploadedFile.originalname).toLowerCase();
       const mime = String(uploadedFile.mimetype || '').toLowerCase();
@@ -7283,6 +7402,8 @@ app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, 
     `).run(msgId, senderKey, recipientKey, senderName, recipientName, body, sharedPostId, chatMode, chatMode, attachmentMetaStr, locationMetaStr);
 
     const created = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgId);
+    await upsertSocialMessageToMongo(created);
+    await flushDbSync();
     res.status(201).json(formatDirectMessage(created));
   } catch (err: any) {
     if (uploadedFile?.path && fs.existsSync(uploadedFile.path)) fs.unlink(uploadedFile.path, () => { });
@@ -7292,7 +7413,13 @@ app.post('/api/v1/social/messages', upload.single('file'), async (req: Request, 
 
 // Stream or Download Chat Message Attachment
 app.get('/api/v1/social/messages/:msgId/attachment', async (req: Request, res: Response) => {
-  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+  await ensureAppReady();
+  const msgIdParam = String(req.params.msgId || '').trim();
+  let msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+  if (!msg) {
+    if (!isMongoConnected()) await connectMongoDB();
+    msg = await fetchSocialMessageByIdFromMongo(msgIdParam);
+  }
   if (!msg || !msg.attachment_meta) {
     return res.status(404).json({ error: 'Attachment not found' });
   }
@@ -7340,8 +7467,18 @@ app.get('/api/v1/social/messages/:msgId/attachment', async (req: Request, res: R
 });
 
 // Edit Own Direct Message
-app.put('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
-  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+app.put('/api/v1/social/messages/:msgId', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  const msgIdParam = String(req.params.msgId || '').trim();
+  let msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+  if (!msg) {
+    const cloudMsg = await fetchSocialMessageByIdFromMongo(msgIdParam);
+    if (cloudMsg) {
+      await reconcileSocialMessagesFromMongo(cloudMsg.sender_key, cloudMsg.recipient_key);
+      msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+    }
+  }
   if (!msg) return res.status(404).json({ error: 'Message not found' });
 
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.actorKey);
@@ -7362,12 +7499,24 @@ app.put('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
   `).run(nextBody, msg.id);
 
   const updated = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msg.id);
+  await upsertSocialMessageToMongo(updated);
+  await flushDbSync();
   res.json(formatDirectMessage(updated));
 });
 
 // Toggle Heart Reaction on a Direct Message
-app.post('/api/v1/social/messages/:msgId/like', (req: Request, res: Response) => {
-  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+app.post('/api/v1/social/messages/:msgId/like', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  const msgIdParam = String(req.params.msgId || '').trim();
+  let msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+  if (!msg) {
+    const cloudMsg = await fetchSocialMessageByIdFromMongo(msgIdParam);
+    if (cloudMsg) {
+      await reconcileSocialMessagesFromMongo(cloudMsg.sender_key, cloudMsg.recipient_key);
+      msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+    }
+  }
   if (!msg) return res.status(404).json({ error: 'Message not found' });
 
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.actorKey);
@@ -7378,12 +7527,25 @@ app.post('/api/v1/social/messages/:msgId/like', (req: Request, res: Response) =>
 
   const nextLiked = msg.liked_by_recipient ? 0 : 1;
   db.prepare('UPDATE social_messages SET liked_by_recipient = ? WHERE id = ?').run(nextLiked, msg.id);
+  const updated = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msg.id);
+  await upsertSocialMessageToMongo(updated);
+  await flushDbSync();
   res.json({ liked: Boolean(nextLiked), id: msg.id });
 });
 
 // Delete Message (?scope=me for Delete for Me | ?scope=forever for Permanent Delete for Everyone)
-app.delete('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
-  const msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(req.params.msgId) as any;
+app.delete('/api/v1/social/messages/:msgId', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  const msgIdParam = String(req.params.msgId || '').trim();
+  let msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+  if (!msg) {
+    const cloudMsg = await fetchSocialMessageByIdFromMongo(msgIdParam);
+    if (cloudMsg) {
+      await reconcileSocialMessagesFromMongo(cloudMsg.sender_key, cloudMsg.recipient_key);
+      msg = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msgIdParam) as any;
+    }
+  }
   if (!msg) return res.status(404).json({ error: 'Message not found' });
 
   const resolved = resolveAuthenticatedOrGuestKey(req, req.query.actorKey || req.body?.actorKey);
@@ -7401,11 +7563,15 @@ app.delete('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
     } else {
       db.prepare('UPDATE social_messages SET hidden_by_recipient = 1 WHERE id = ?').run(msg.id);
     }
-    const refreshed = db.prepare('SELECT hidden_by_sender, hidden_by_recipient FROM social_messages WHERE id = ?').get(msg.id) as any;
+    const refreshed = db.prepare('SELECT * FROM social_messages WHERE id = ?').get(msg.id) as any;
     if (refreshed && refreshed.hidden_by_sender && refreshed.hidden_by_recipient) {
       cleanupDirectMessageFiles(msg);
       db.prepare('DELETE FROM social_messages WHERE id = ?').run(msg.id);
+      await markSocialMessagesDeletedInMongo([msg.id]);
+    } else if (refreshed) {
+      await upsertSocialMessageToMongo(refreshed);
     }
+    await flushDbSync();
     return res.json({ success: true, id: msg.id, scope: 'me' });
   }
 
@@ -7415,6 +7581,8 @@ app.delete('/api/v1/social/messages/:msgId', (req: Request, res: Response) => {
 
   cleanupDirectMessageFiles(msg);
   db.prepare('DELETE FROM social_messages WHERE id = ?').run(msg.id);
+  await markSocialMessagesDeletedInMongo([msg.id]);
+  await flushDbSync();
   res.json({ success: true, id: msg.id, scope: 'forever' });
 });
 

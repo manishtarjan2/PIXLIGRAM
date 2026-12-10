@@ -194,6 +194,34 @@ const SocialMomentSchema = new Schema({
   deleted: { type: Boolean, default: false, index: true }
 });
 
+const SocialMessageSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  sender_key: { type: String, required: true, index: true },
+  recipient_key: { type: String, required: true, index: true },
+  sender_name: { type: String, required: true },
+  recipient_name: { type: String, required: true },
+  body: { type: String, default: '' },
+  shared_post_id: { type: String, default: null },
+  liked_by_recipient: { type: Number, default: 0 },
+  chat_mode: { type: String, default: 'normal' },
+  expires_at: { type: String, default: null },
+  edited_at: { type: String, default: null },
+  hidden_by_sender: { type: Number, default: 0 },
+  hidden_by_recipient: { type: Number, default: 0 },
+  attachment_meta: { type: String, default: null },
+  location_meta: { type: String, default: null },
+  read_at: { type: String, default: null },
+  created_at: { type: String, required: true },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
+const SocialChatThreadSchema = new Schema({
+  _id: { type: String, required: true },
+  chat_mode: { type: String, default: 'normal' },
+  updated_by: { type: String, default: '' },
+  updated_at: { type: String, default: '' }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -209,6 +237,8 @@ export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('Med
 export const SocialTombstoneModel = mongoose.models.SocialTombstone || mongoose.model('SocialTombstone', SocialTombstoneSchema, 'app_social_tombstones');
 export const AppSettingModel = mongoose.models.AppSetting || mongoose.model('AppSetting', AppSettingSchema, 'app_settings');
 export const SocialMomentModel = mongoose.models.SocialMoment || mongoose.model('SocialMoment', SocialMomentSchema, 'app_social_moments');
+export const SocialMessageModel = mongoose.models.SocialMessage || mongoose.model('SocialMessage', SocialMessageSchema, 'app_social_messages');
+export const SocialChatThreadModel = mongoose.models.SocialChatThread || mongoose.model('SocialChatThread', SocialChatThreadSchema, 'app_social_chat_threads');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -829,5 +859,110 @@ export async function markSocialMomentDeletedInMongo(id: string): Promise<void> 
     await SocialMomentModel.updateOne({ id }, { $set: { deleted: true } });
   } catch (err: any) {
     console.warn('MongoDB SocialMoment delete warning:', err?.message || err);
+  }
+}
+
+export async function upsertSocialMessageToMongo(m: any): Promise<void> {
+  if (!isMongoConnected() || !m?.id) return;
+  try {
+    await SocialMessageModel.findOneAndUpdate(
+      { id: m.id },
+      {
+        $set: {
+          id: m.id,
+          sender_key: m.sender_key,
+          recipient_key: m.recipient_key,
+          sender_name: m.sender_name || 'PixLix Member',
+          recipient_name: m.recipient_name || 'PixLix Member',
+          body: m.body ?? '',
+          shared_post_id: m.shared_post_id || null,
+          liked_by_recipient: Number(m.liked_by_recipient || 0),
+          chat_mode: m.chat_mode || 'normal',
+          expires_at: m.expires_at || null,
+          edited_at: m.edited_at || null,
+          hidden_by_sender: Number(m.hidden_by_sender || 0),
+          hidden_by_recipient: Number(m.hidden_by_recipient || 0),
+          attachment_meta: m.attachment_meta || null,
+          location_meta: m.location_meta || null,
+          read_at: m.read_at || null,
+          created_at: m.created_at || new Date().toISOString(),
+          deleted: false
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialMessage upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialMessagesForUserFromMongo(viewerKey: string, partnerKey?: string): Promise<any[]> {
+  if (!isMongoConnected() || !viewerKey) return [];
+  try {
+    const query = partnerKey
+      ? {
+          $or: [
+            { sender_key: viewerKey, recipient_key: partnerKey },
+            { sender_key: partnerKey, recipient_key: viewerKey }
+          ]
+        }
+      : { $or: [{ sender_key: viewerKey }, { recipient_key: viewerKey }] };
+    return await SocialMessageModel.find(query).sort({ created_at: -1 }).limit(300).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialMessage fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function fetchSocialMessageByIdFromMongo(msgId: string): Promise<any | null> {
+  if (!isMongoConnected() || !msgId) return null;
+  try {
+    return await SocialMessageModel.findOne({ id: msgId, deleted: { $ne: true } }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialMessage single fetch warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function markSocialMessagesReadInMongo(senderKey: string, recipientKey: string, readAtIso: string): Promise<void> {
+  if (!isMongoConnected() || !senderKey || !recipientKey) return;
+  try {
+    await SocialMessageModel.updateMany(
+      { sender_key: senderKey, recipient_key: recipientKey, read_at: null, deleted: { $ne: true } },
+      { $set: { read_at: readAtIso } }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialMessage read warning:', err?.message || err);
+  }
+}
+
+export async function markSocialMessagesDeletedInMongo(ids: string[]): Promise<void> {
+  if (!isMongoConnected() || !ids.length) return;
+  try {
+    await SocialMessageModel.updateMany({ id: { $in: ids } }, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB SocialMessage delete warning:', err?.message || err);
+  }
+}
+
+export async function upsertSocialChatThreadToMongo(threadKey: string, chatMode: string, updatedBy: string): Promise<void> {
+  if (!isMongoConnected() || !threadKey) return;
+  try {
+    await SocialChatThreadModel.findByIdAndUpdate(
+      threadKey,
+      { $set: { chat_mode: chatMode, updated_by: updatedBy, updated_at: new Date().toISOString() } },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialChatThread upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialChatThreadFromMongo(threadKey: string): Promise<{ chat_mode?: string } | null> {
+  if (!isMongoConnected() || !threadKey) return null;
+  try {
+    return await SocialChatThreadModel.findById(threadKey).lean<{ chat_mode?: string } | null>();
+  } catch {
+    return null;
   }
 }

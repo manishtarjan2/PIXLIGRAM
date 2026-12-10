@@ -994,7 +994,8 @@ export default function App() {
         </footer>
       )}
 
-      {/* Native Mobile Bottom Navigation Bar (iOS & Android) */}
+      {/* Native Mobile Bottom Navigation Bar (iOS & Android — hidden inside full-screen Ping chat) */}
+      {!(activeTab === 'feed' && isSocialChatOpen) && (
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[58px] bg-slate-950/95 backdrop-blur-xl border-t border-slate-800/90 px-2 py-1.5 pb-safe flex items-center justify-around shadow-2xl">
         <button
           onClick={() => setActiveTab('home')}
@@ -1050,6 +1051,7 @@ export default function App() {
           <span className="text-[10px] font-medium mt-0.5">Profile</span>
         </button>
       </nav>
+      )}
 
       {/* Global Authentication Modal (Pure Customer & Crew, Studio is on separate page) */}
       {showAuthModal && (

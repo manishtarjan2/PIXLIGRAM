@@ -440,7 +440,7 @@ export const PingChatView: React.FC<PingChatViewProps> = ({
   const seenVanishCount = chatMessages.filter(m => m.chatMode === 'vanish' && m.read_at).length;
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-12 gap-4 h-[78vh] min-h-[540px] max-h-[760px]">
+    <div className="grid grid-cols-1 md:grid-cols-12 gap-4 h-[calc(100dvh-140px)] min-h-[420px] md:h-[78vh] md:min-h-[540px] md:max-h-[760px]">
       {/* Ping Inbox Pane (Hidden on mobile when chat is active) */}
       <div className={`md:col-span-5 bg-slate-900/95 border border-slate-800 rounded-3xl overflow-hidden flex-col h-full ${activeChatPartnerKey ? 'hidden md:flex' : 'flex'}`}>
         <div className="px-4 py-3.5 border-b border-slate-800/90 bg-slate-950/60 flex items-center justify-between gap-2 shrink-0">
@@ -638,7 +638,7 @@ export const PingChatView: React.FC<PingChatViewProps> = ({
       <div
         data-keep-dark={isVanish ? 'true' : undefined}
         className={`md:col-span-7 flex-col overflow-hidden transition-colors ${activeChatPartnerKey
-          ? 'fixed inset-x-0 top-0 bottom-[58px] z-30 rounded-none border-0 md:static md:inset-auto md:z-auto md:h-full md:rounded-3xl md:border flex'
+          ? 'fixed inset-0 z-50 h-[100dvh] w-full rounded-none border-0 md:static md:inset-auto md:z-auto md:h-full md:rounded-3xl md:border flex'
           : 'hidden md:flex md:h-full md:rounded-3xl md:border'
           } ${isVanish
             ? 'bg-gradient-to-b from-violet-950 via-slate-950 to-black border-violet-500/45 shadow-2xl shadow-violet-950/40'
@@ -799,7 +799,7 @@ export const PingChatView: React.FC<PingChatViewProps> = ({
             </div>
 
             {/* Message Bubbles */}
-            <div className={`flex-1 px-4 py-4 space-y-3 overflow-y-auto dark-scroll ${isVanish ? 'bg-black/40' : 'bg-slate-950/30'}`}>
+            <div className={`flex-1 min-h-0 px-3 sm:px-4 py-3 space-y-2.5 overflow-y-auto dark-scroll ${isVanish ? 'bg-black/40' : 'bg-slate-950/30'}`}>
               {loadingChat && chatMessages.length === 0 ? (
                 <div className="h-full flex items-center justify-center gap-2 text-xs text-slate-400">
                   <RefreshCw className="w-4 h-4 animate-spin text-emerald-400" /> Loading Pings...
@@ -1052,7 +1052,7 @@ export const PingChatView: React.FC<PingChatViewProps> = ({
 
                           {(msg.body || msg.isEdited || msg.edited_at || msgMode !== 'normal') && (
                             <div className="px-3.5 py-2 break-words leading-relaxed">
-                              {msg.body && <span>{msg.body}</span>}
+                              {msg.body && <span className="whitespace-pre-wrap">{msg.body}</span>}
                               {(msg.isEdited || msg.edited_at || msgMode !== 'normal') && (
                                 <div className={`flex items-center gap-1.5 ${msg.body ? 'mt-1' : ''} text-[9px] opacity-80 font-semibold`}>
                                   {(msg.isEdited || msg.edited_at) && <span>(edited)</span>}
@@ -1186,7 +1186,7 @@ export const PingChatView: React.FC<PingChatViewProps> = ({
             </div>
 
             {/* Smart Ping Emoji Generator + Composer */}
-            <div className={`border-t px-3 pt-2.5 pb-3 space-y-2 shrink-0 ${isVanish ? 'bg-violet-950/75 border-violet-500/35' : 'border-slate-800/90 bg-slate-950/90'}`}>
+            <div className={`border-t px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:pb-3 space-y-2 shrink-0 ${isVanish ? 'bg-violet-950/75 border-violet-500/35' : 'border-slate-800/90 bg-slate-950/90'}`}>
               {chatError && (
                 <div className="px-3 py-1.5 rounded-xl bg-rose-500/20 border border-rose-500/45 flex items-center justify-between gap-2 text-[11px] text-rose-200 font-semibold">
                   <span className="truncate">{chatError}</span>

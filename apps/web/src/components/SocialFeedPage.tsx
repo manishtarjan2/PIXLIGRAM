@@ -279,6 +279,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [totalUnread, setTotalUnread] = useState(0);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [activeChatPartnerKey, setActiveChatPartnerKey] = useState<string | null>(null);
+  const activeChatPartnerRef = useRef<string | null>(null);
+  activeChatPartnerRef.current = activeChatPartnerKey;
   const [chatPartner, setChatPartner] = useState<any>(null);
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [chatMode, setChatMode] = useState<ChatThreadMode>('normal');
@@ -929,15 +931,30 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(
         `/api/v1/social/messages/thread/${encodeURIComponent(partnerKey)}?viewerKey=${encodeURIComponent(myProfileKey)}`,
-        { headers }
+        { headers, cache: 'no-store' }
       );
       const data = await res.json();
+      if (activeChatPartnerRef.current && activeChatPartnerRef.current !== partnerKey) {
+        return;
+      }
       if (res.ok) {
         setChatError('');
         setChatPartner(data.partner || null);
-        setChatMessages(Array.isArray(data.messages) ? data.messages : []);
+        const incoming: any[] = Array.isArray(data.messages) ? data.messages : [];
+        let shouldScroll = !silent;
+        setChatMessages(prev => {
+          const prevLast = prev[prev.length - 1]?.id;
+          const nextLast = incoming[incoming.length - 1]?.id;
+          if (incoming.length > prev.length || (nextLast && nextLast !== prevLast)) {
+            shouldScroll = true;
+          }
+          return incoming;
+        });
         setChatMode(data.chatMode === '24h' || data.chatMode === 'vanish' ? data.chatMode : 'normal');
         loadInbox(true);
+        if (shouldScroll) {
+          setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: silent ? 'smooth' : 'auto' }), 70);
+        }
       } else {
         const errMsg = data?.error || 'Could not load chat';
         setChatError(errMsg);
@@ -993,6 +1010,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setChatError('');
     setEditingDm(null);
     setChatInput('');
+    if (activeChatPartnerRef.current !== partnerKey) {
+      setChatMessages([]);
+    }
+    activeChatPartnerRef.current = partnerKey;
     setActiveProfileKey(null);
     setFeedScope('messages');
     setActiveChatPartnerKey(partnerKey);
@@ -2239,6 +2260,144 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setCameraRecordSec(0);
     setCameraOpen(false);
   };
+
+  // Mobile hardware / browser Back button stack so swiping/tapping Back closes overlays, forms, and Ping chat step-by-step instead of exiting the page
+  const hasSecondarySheet = Boolean(
+    commentSheetPostId ||
+    shareToDmPost ||
+    followModalMode ||
+    settingsOpen ||
+    profileQrModalOpen ||
+    likedPostsModalOpen ||
+    fcWalletOpen ||
+    fcTipTargetPost
+  );
+  const backLayerDepth =
+    (feedScope !== 'all' ? 1 : 0) +
+    (activeProfileKey ? 1 : 0) +
+    (activeChatPartnerKey ? 1 : 0) +
+    (composerOpen ? 1 : 0) +
+    (composerOpen && composerFile ? 1 : 0) +
+    (cameraOpen ? 1 : 0) +
+    (momentViewer ? 1 : 0) +
+    (lightboxPost ? 1 : 0) +
+    (hasSecondarySheet ? 1 : 0);
+
+  const backSyncRef = useRef<{ syncedDepth: number; handlingPop: boolean; ignorePopCount: number }>({
+    syncedDepth: 0,
+    handlingPop: false,
+    ignorePopCount: 0
+  });
+  const backHandlersRef = useRef<() => boolean>(() => false);
+  backHandlersRef.current = () => {
+    if (cameraOpen) {
+      stopInAppCamera();
+      return true;
+    }
+    if (momentViewer) {
+      setMomentViewer(null);
+      return true;
+    }
+    if (lightboxPost) {
+      setLightboxPost(null);
+      return true;
+    }
+    if (composerOpen) {
+      if (uploading) return false;
+      if (composerFile) {
+        handlePickComposerFile(null);
+        setComposerAspect('auto');
+        setComposerLook('natural');
+        return true;
+      }
+      setComposerOpen(false);
+      return true;
+    }
+    if (shareToDmPost) {
+      setShareToDmPost(null);
+      setSentShareKeys([]);
+      return true;
+    }
+    if (commentSheetPostId) {
+      setCommentSheetPostId(null);
+      return true;
+    }
+    if (followModalMode) {
+      setFollowModalMode(null);
+      return true;
+    }
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return true;
+    }
+    if (profileQrModalOpen) {
+      setProfileQrModalOpen(false);
+      return true;
+    }
+    if (likedPostsModalOpen) {
+      setLikedPostsModalOpen(false);
+      return true;
+    }
+    if (fcWalletOpen) {
+      setFcWalletOpen(false);
+      return true;
+    }
+    if (fcTipTargetPost) {
+      setFcTipTargetPost(null);
+      return true;
+    }
+    if (activeChatPartnerKey) {
+      void handleCloseActiveChat();
+      return true;
+    }
+    if (activeProfileKey) {
+      setActiveProfileKey(null);
+      return true;
+    }
+    if (feedScope !== 'all') {
+      setFeedScope('all');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      const state = backSyncRef.current;
+      if (state.ignorePopCount > 0) {
+        state.ignorePopCount -= 1;
+        return;
+      }
+      if (state.syncedDepth <= 0) return;
+      state.handlingPop = true;
+      const handled = backHandlersRef.current();
+      if (handled) {
+        state.syncedDepth = Math.max(0, state.syncedDepth - 1);
+      }
+      window.setTimeout(() => {
+        state.handlingPop = false;
+      }, 0);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const state = backSyncRef.current;
+    if (state.handlingPop) return;
+    const diff = backLayerDepth - state.syncedDepth;
+    if (diff > 0) {
+      for (let i = 1; i <= diff; i++) {
+        window.history.pushState({ pixFeedLayer: state.syncedDepth + i }, '');
+      }
+      state.syncedDepth = backLayerDepth;
+    } else if (diff < 0) {
+      const stepsBack = Math.abs(diff);
+      state.ignorePopCount += stepsBack;
+      state.syncedDepth = backLayerDepth;
+      window.history.go(-stepsBack);
+    }
+  }, [backLayerDepth]);
 
   const startCameraPreviewStream = async (mode: 'photo' | 'video', facing: 'user' | 'environment'): Promise<boolean> => {
     if (cameraStreamRef.current) {
