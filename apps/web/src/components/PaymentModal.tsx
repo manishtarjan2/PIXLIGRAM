@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { QrCode, Smartphone, CheckCircle2, ShieldCheck, ArrowRight, Lock, Loader2, Film, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { QrCode, Smartphone, CheckCircle2, ShieldCheck, ArrowRight, Lock, Loader2, Film, AlertCircle, Building2, Copy } from 'lucide-react';
 
 interface PaymentModalItem {
   id: string;
@@ -26,11 +26,38 @@ interface PaymentModalProps {
 }
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventTitle, onClose, onSuccess }) => {
-  const [paymentMethod, setPaymentMethod] = useState<'upi' | 'card' | 'qr'>('upi');
+  const [paymentMethod, setPaymentMethod] = useState<'upi' | 'qr' | 'bank' | 'card'>('upi');
   const [upiId, setUpiId] = useState('guest@okhdfcbank');
   const [isProcessing, setIsProcessing] = useState(false);
   const [step, setStep] = useState<'details' | 'authenticating' | 'complete'>('details');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [receiverConfig, setReceiverConfig] = useState<{
+    paymentUpiId?: string;
+    paymentUpiName?: string;
+    paymentQrImageUrl?: string;
+    bankAccountHolder?: string;
+    bankAccountNumber?: string;
+    bankIfsc?: string;
+    bankName?: string;
+    bankBranch?: string;
+  }>({});
+
+  useEffect(() => {
+    fetch('/api/v1/system/public-config')
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data) setReceiverConfig(data);
+      })
+      .catch(() => {});
+  }, []);
+
+  const copyValue = (key: string, val: string) => {
+    if (!val) return;
+    navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedField(key);
+    setTimeout(() => setCopiedField(null), 1500);
+  };
 
   const targetItems: PaymentModalItem[] = items && items.length > 0 ? items : [photo];
   const isBatch = targetItems.length > 1;
@@ -167,24 +194,24 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
               {/* Payment Method Selector */}
               <div>
                 <label className="text-xs font-semibold text-slate-300 block mb-2">Select Payment Method</label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-4 gap-2">
                   <button
                     type="button"
                     onClick={() => setPaymentMethod('upi')}
-                    className={`p-3 rounded-xl border text-center transition-all ${
+                    className={`p-2.5 rounded-xl border text-center transition-all ${
                       paymentMethod === 'upi'
                         ? 'bg-cyan-500/10 border-cyan-500 text-cyan-300 font-bold'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                     }`}
                   >
                     <Smartphone className="w-4 h-4 mx-auto mb-1" />
-                    <span className="text-[11px] block">UPI / GPay</span>
+                    <span className="text-[11px] block">UPI</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setPaymentMethod('qr')}
-                    className={`p-3 rounded-xl border text-center transition-all ${
+                    className={`p-2.5 rounded-xl border text-center transition-all ${
                       paymentMethod === 'qr'
                         ? 'bg-cyan-500/10 border-cyan-500 text-cyan-300 font-bold'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
@@ -196,8 +223,21 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
 
                   <button
                     type="button"
+                    onClick={() => setPaymentMethod('bank')}
+                    className={`p-2.5 rounded-xl border text-center transition-all ${
+                      paymentMethod === 'bank'
+                        ? 'bg-cyan-500/10 border-cyan-500 text-cyan-300 font-bold'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Building2 className="w-4 h-4 mx-auto mb-1" />
+                    <span className="text-[11px] block">Bank</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setPaymentMethod('card')}
-                    className={`p-3 rounded-xl border text-center transition-all ${
+                    className={`p-2.5 rounded-xl border text-center transition-all ${
                       paymentMethod === 'card'
                         ? 'bg-cyan-500/10 border-cyan-500 text-cyan-300 font-bold'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
@@ -209,11 +249,26 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
                 </div>
               </div>
 
-              {/* UPI ID input */}
+              {/* UPI ID input + Merchant Receiver */}
               {paymentMethod === 'upi' && (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2 text-[11px]">
+                    <div className="min-w-0">
+                      <span className="text-slate-500 block text-[10px]">Pay To ({receiverConfig.paymentUpiName || 'Pixligram Platform'})</span>
+                      <span className="font-mono font-bold text-emerald-400 truncate block">
+                        {receiverConfig.paymentUpiId || 'pixligram@upi'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyValue('upi', receiverConfig.paymentUpiId || 'pixligram@upi')}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 hover:text-white font-semibold shrink-0 inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" /> {copiedField === 'upi' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
                   <div className="flex items-center justify-between">
-                    <label className="text-[11px] text-slate-400">Virtual Payment Address (VPA)</label>
+                    <label className="text-[11px] text-slate-400">Your UPI ID (VPA)</label>
                     <div className="flex gap-1">
                       <button type="button" onClick={() => setUpiId('guest@okaxis')} className="px-2 py-0.5 bg-slate-900 border border-slate-800 rounded-md text-[10px] text-cyan-400 hover:bg-slate-800">GPay</button>
                       <button type="button" onClick={() => setUpiId('guest@ybl')} className="px-2 py-0.5 bg-slate-900 border border-slate-800 rounded-md text-[10px] text-purple-400 hover:bg-slate-800">PhonePe</button>
@@ -233,14 +288,68 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
 
               {paymentMethod === 'qr' && (
                 <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center space-y-2">
-                  <div className="w-32 h-32 mx-auto bg-white p-2 rounded-xl">
-                    <img 
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=upi://pay?pa=pixlix@icici&pn=PixLix&am=${totalAmount}&cu=INR`} 
-                      alt="UPI QR Code" 
-                      className="w-full h-full"
+                  <div className="w-36 h-36 mx-auto bg-white p-2 rounded-xl overflow-hidden flex items-center justify-center">
+                    <img
+                      src={
+                        receiverConfig.paymentQrImageUrl
+                          ? receiverConfig.paymentQrImageUrl
+                          : `/api/v1/social/qr?text=${encodeURIComponent(`upi://pay?pa=${receiverConfig.paymentUpiId || 'pixligram@upi'}&pn=${receiverConfig.paymentUpiName || 'Pixligram'}&am=${totalAmount}&cu=INR`)}`
+                      }
+                      alt="Official Payment QR Code"
+                      className="w-full h-full object-contain"
                     />
                   </div>
-                  <span className="text-[11px] text-slate-400 block">Scan using any UPI App to pay ₹{totalAmount}</span>
+                  <span className="text-[11px] text-slate-300 font-semibold block">
+                    Scan via GPay / PhonePe / Paytm to pay ₹{totalAmount}
+                  </span>
+                  <span className="text-[10px] font-mono text-cyan-400 block">
+                    UPI: {receiverConfig.paymentUpiId || 'pixligram@upi'}
+                  </span>
+                </div>
+              )}
+
+              {paymentMethod === 'bank' && (
+                <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
+                  {receiverConfig.bankAccountNumber ? (
+                    <>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-400">Account Holder:</span>
+                        <span className="text-white font-semibold text-right">{receiverConfig.bankAccountHolder || receiverConfig.paymentUpiName}</span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-400">Bank Name:</span>
+                        <span className="text-white font-semibold text-right">
+                          {receiverConfig.bankName || 'Partner Bank'}{receiverConfig.bankBranch ? ` (${receiverConfig.bankBranch})` : ''}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Account No:</span>
+                        <button
+                          type="button"
+                          onClick={() => copyValue('acct', receiverConfig.bankAccountNumber || '')}
+                          className="font-mono font-bold text-emerald-400 inline-flex items-center gap-1 hover:underline"
+                        >
+                          {receiverConfig.bankAccountNumber} <Copy className="w-3 h-3" />
+                          {copiedField === 'acct' && <span className="text-[10px] text-cyan-300 ml-1">Copied</span>}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">IFSC Code:</span>
+                        <button
+                          type="button"
+                          onClick={() => copyValue('ifsc', receiverConfig.bankIfsc || '')}
+                          className="font-mono font-bold text-cyan-300 inline-flex items-center gap-1 hover:underline"
+                        >
+                          {receiverConfig.bankIfsc} <Copy className="w-3 h-3" />
+                          {copiedField === 'ifsc' && <span className="text-[10px] text-emerald-300 ml-1">Copied</span>}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <span className="text-slate-400 block text-center py-2">
+                      Bank account transfer not configured yet. Please pay via UPI or Scan QR.
+                    </span>
+                  )}
                 </div>
               )}
 

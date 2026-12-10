@@ -25,6 +25,7 @@ type AdminSection =
   | 'pay-payouts'
   | 'pay-packages'
   | 'pay-download-price'
+  | 'pay-receiving'
   | 'sys-storage'
   | 'sys-audit'
   | 'sys-settings';
@@ -92,9 +93,18 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
     allowStudioSignup: true,
     allowGuestSocial: true,
     announcementBanner: '',
-    applyDownloadPriceToExisting: false
+    applyDownloadPriceToExisting: false,
+    paymentUpiId: 'pixligram@upi',
+    paymentUpiName: 'Pixligram Platform',
+    paymentQrImageUrl: '',
+    bankAccountHolder: '',
+    bankAccountNumber: '',
+    bankIfsc: '',
+    bankName: '',
+    bankBranch: ''
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [uploadingQr, setUploadingQr] = useState(false);
   const [cleaningCloud, setCleaningCloud] = useState(false);
 
   const isAdmin = user?.role === 'admin';
@@ -132,7 +142,15 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
             maintenanceMessage: data.settings.maintenanceMessage || prev.maintenanceMessage,
             allowStudioSignup: Boolean(data.settings.allowStudioSignup),
             allowGuestSocial: Boolean(data.settings.allowGuestSocial),
-            announcementBanner: data.settings.announcementBanner || ''
+            announcementBanner: data.settings.announcementBanner || '',
+            paymentUpiId: data.settings.paymentUpiId || 'pixligram@upi',
+            paymentUpiName: data.settings.paymentUpiName || 'Pixligram Platform',
+            paymentQrImageUrl: data.settings.paymentQrImageUrl || '',
+            bankAccountHolder: data.settings.bankAccountHolder || '',
+            bankAccountNumber: data.settings.bankAccountNumber || '',
+            bankIfsc: data.settings.bankIfsc || '',
+            bankName: data.settings.bankName || '',
+            bankBranch: data.settings.bankBranch || ''
           }));
         }
       } else {
@@ -514,6 +532,30 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
     }
   };
 
+  // --- UPLOAD CUSTOM PAYMENT QR ---
+  const handleUploadPaymentQr = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingQr(true);
+    try {
+      const fd = new FormData();
+      fd.append('qr', file);
+      const res = await fetch('/api/v1/admin/payment-qr', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: fd
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to upload QR image');
+      setSettingsForm(f => ({ ...f, paymentQrImageUrl: data.qrUrl || '' }));
+      showToast('Payment QR uploaded and saved!');
+      fetchDashboard();
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    } finally {
+      setUploadingQr(false);
+    }
+  };
+
   // --- CSV EXPORT ---
   const handleExportTransactionsCsv = () => {
     const rows = filteredTransactions;
@@ -766,7 +808,8 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
       { id: 'pay-orders', label: 'Orders & Revenue', badge: dashboard?.transactions?.length ?? 0, icon: CreditCard },
       { id: 'pay-payouts', label: 'Creator Payouts', badge: dashboard?.socialStats?.pendingPayoutsCount ?? 0, icon: Wallet },
       { id: 'pay-packages', label: 'Hosting Packages', badge: dashboard?.packages?.length ?? 0, icon: Layers },
-      { id: 'pay-download-price', label: 'Download Pricing', badge: `₹${settingsForm.defaultDownloadPrice}`, icon: Download }
+      { id: 'pay-download-price', label: 'Download Pricing', badge: `₹${settingsForm.defaultDownloadPrice}`, icon: Download },
+      { id: 'pay-receiving', label: 'QR, UPI & Bank', icon: QrCode }
     ],
     system: [
       { id: 'sys-storage', label: 'Cloud Storage & DB', badge: `${mongoUsedPct}%`, icon: HardDrive },
@@ -1810,6 +1853,165 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                     {savingSettings ? 'Saving...' : 'Save Download Pricing'}
                   </button>
                 </div>
+              </div>
+            </form>
+          )}
+
+          {/* PAYMENTS: RECEIVING QR, UPI & BANK ACCOUNT */}
+          {activeSection === 'pay-receiving' && (
+            <form onSubmit={handleSaveSettings} className="p-5 sm:p-6 rounded-3xl bg-slate-900 border border-slate-800 space-y-6">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <QrCode className="w-5 h-5 text-cyan-400" /> Payment QR Code, UPI ID & Bank Account
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Configure the official platform receiving UPI ID, custom Payment QR image, and Bank Account details shown to payers during checkout.
+                </p>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-6">
+                {/* UPI & QR Card */}
+                <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                  <h4 className="text-sm font-bold text-white">UPI ID & Payment QR</h4>
+                  <div className="space-y-3 text-xs">
+                    <div>
+                      <label className="text-slate-300 font-semibold block">Payee / Business Name</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Pixligram Studios Pvt Ltd"
+                        value={settingsForm.paymentUpiName}
+                        onChange={e => setSettingsForm(f => ({ ...f, paymentUpiName: e.target.value }))}
+                        className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-300 font-semibold block">Official UPI ID (VPA)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. pixligram@icici or yourname@okaxis"
+                        value={settingsForm.paymentUpiId}
+                        onChange={e => setSettingsForm(f => ({ ...f, paymentUpiId: e.target.value }))}
+                        className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-cyan-300 font-mono font-bold"
+                      />
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-800 space-y-3">
+                      <span className="text-slate-300 font-semibold block">Live Checkout QR Preview</span>
+                      <div className="flex flex-col sm:flex-row items-center gap-4">
+                        <div className="w-36 h-36 rounded-2xl bg-white p-2 border border-slate-700 shrink-0 flex items-center justify-center overflow-hidden">
+                          <img
+                            src={
+                              settingsForm.paymentQrImageUrl
+                                ? settingsForm.paymentQrImageUrl
+                                : `/api/v1/social/qr?text=${encodeURIComponent(`upi://pay?pa=${settingsForm.paymentUpiId || 'pixligram@upi'}&pn=${settingsForm.paymentUpiName || 'Pixligram'}&cu=INR`)}`
+                            }
+                            alt="Admin Payment QR"
+                            className="w-full h-full object-contain"
+                          />
+                        </div>
+                        <div className="space-y-2 text-[11px] text-slate-400">
+                          <p>
+                            {settingsForm.paymentQrImageUrl
+                              ? 'Using your uploaded custom QR image.'
+                              : 'Auto-generating crisp UPI QR from your UPI ID above.'}
+                          </p>
+                          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500 text-slate-950 font-bold cursor-pointer hover:brightness-110">
+                            <span>{uploadingQr ? 'Uploading QR...' : 'Upload Custom QR Image'}</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              className="hidden"
+                              disabled={uploadingQr}
+                              onChange={e => {
+                                const file = e.target.files?.[0];
+                                if (file) handleUploadPaymentQr(file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          {settingsForm.paymentQrImageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setSettingsForm(f => ({ ...f, paymentQrImageUrl: '' }))}
+                              className="block text-rose-400 hover:text-rose-300 font-semibold"
+                            >
+                              Remove Custom QR (Use Auto UPI QR)
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Bank Account Details Card */}
+                <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                  <h4 className="text-sm font-bold text-white">Bank Account Details (IMPS / NEFT / RTGS)</h4>
+                  <div className="space-y-3 text-xs">
+                    <div>
+                      <label className="text-slate-300 font-semibold block">Account Holder Name</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Manish Tarjan"
+                        value={settingsForm.bankAccountHolder}
+                        onChange={e => setSettingsForm(f => ({ ...f, bankAccountHolder: e.target.value }))}
+                        className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-300 font-semibold block">Bank Name</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. HDFC Bank / State Bank of India"
+                        value={settingsForm.bankName}
+                        onChange={e => setSettingsForm(f => ({ ...f, bankName: e.target.value }))}
+                        className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-slate-300 font-semibold block">Account Number</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. 50100012345678"
+                          value={settingsForm.bankAccountNumber}
+                          onChange={e => setSettingsForm(f => ({ ...f, bankAccountNumber: e.target.value }))}
+                          className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-emerald-400 font-mono font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-slate-300 font-semibold block">IFSC Code</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. HDFC0001234"
+                          value={settingsForm.bankIfsc}
+                          onChange={e => setSettingsForm(f => ({ ...f, bankIfsc: e.target.value.toUpperCase() }))}
+                          className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-cyan-300 font-mono font-bold uppercase"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-slate-300 font-semibold block">Branch Name (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Main Branch, Jaipur"
+                        value={settingsForm.bankBranch}
+                        onChange={e => setSettingsForm(f => ({ ...f, bankBranch: e.target.value }))}
+                        className="w-full mt-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg shadow-emerald-600/20 disabled:opacity-50"
+                >
+                  {savingSettings ? 'Saving...' : 'Save Payment QR, UPI & Bank Details'}
+                </button>
               </div>
             </form>
           )}

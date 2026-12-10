@@ -649,6 +649,14 @@ export async function initDatabase() {
     insertSetting.run('allow_studio_signup', 'true');
     insertSetting.run('allow_guest_social', 'true');
     insertSetting.run('announcement_banner', '');
+    insertSetting.run('payment_upi_id', 'pixligram@upi');
+    insertSetting.run('payment_upi_name', 'Pixligram Platform');
+    insertSetting.run('payment_qr_image_url', '');
+    insertSetting.run('bank_account_holder', '');
+    insertSetting.run('bank_account_number', '');
+    insertSetting.run('bank_ifsc', '');
+    insertSetting.run('bank_name', '');
+    insertSetting.run('bank_branch', '');
   } catch { }
 
   // Safe schema migrations

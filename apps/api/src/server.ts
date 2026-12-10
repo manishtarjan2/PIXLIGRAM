@@ -345,7 +345,15 @@ function getPlatformSettings() {
     maintenanceMessage: map.get('maintenance_message') || 'Platform is undergoing scheduled maintenance. Please check back shortly.',
     allowStudioSignup: map.get('allow_studio_signup') !== 'false',
     allowGuestSocial: map.get('allow_guest_social') !== 'false',
-    announcementBanner: map.get('announcement_banner') || ''
+    announcementBanner: map.get('announcement_banner') || '',
+    paymentUpiId: map.get('payment_upi_id') || 'pixligram@upi',
+    paymentUpiName: map.get('payment_upi_name') || 'Pixligram Platform',
+    paymentQrImageUrl: map.get('payment_qr_image_url') || '',
+    bankAccountHolder: map.get('bank_account_holder') || '',
+    bankAccountNumber: map.get('bank_account_number') || '',
+    bankIfsc: map.get('bank_ifsc') || '',
+    bankName: map.get('bank_name') || '',
+    bankBranch: map.get('bank_branch') || ''
   };
 }
 
@@ -3882,7 +3890,15 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
     allowStudioSignup,
     allowGuestSocial,
     announcementBanner,
-    applyDownloadPriceToExisting
+    applyDownloadPriceToExisting,
+    paymentUpiId,
+    paymentUpiName,
+    paymentQrImageUrl,
+    bankAccountHolder,
+    bankAccountNumber,
+    bankIfsc,
+    bankName,
+    bankBranch
   } = req.body || {};
 
   const upsert = db.prepare(`
@@ -3920,11 +3936,67 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
     upsert.run('announcement_banner', String(announcementBanner || '').trim().slice(0, 300));
     changed.push('updated announcement banner');
   }
+  if (paymentUpiId !== undefined) {
+    upsert.run('payment_upi_id', String(paymentUpiId || '').trim().slice(0, 120));
+    changed.push(`upi=${String(paymentUpiId || '').trim()}`);
+  }
+  if (paymentUpiName !== undefined) {
+    upsert.run('payment_upi_name', String(paymentUpiName || '').trim().slice(0, 120));
+  }
+  if (paymentQrImageUrl !== undefined) {
+    upsert.run('payment_qr_image_url', String(paymentQrImageUrl || '').trim().slice(0, 500));
+    changed.push('updated payment QR');
+  }
+  if (bankAccountHolder !== undefined) {
+    upsert.run('bank_account_holder', String(bankAccountHolder || '').trim().slice(0, 120));
+  }
+  if (bankAccountNumber !== undefined) {
+    upsert.run('bank_account_number', String(bankAccountNumber || '').trim().slice(0, 40));
+    changed.push('updated bank account');
+  }
+  if (bankIfsc !== undefined) {
+    upsert.run('bank_ifsc', String(bankIfsc || '').trim().toUpperCase().slice(0, 20));
+  }
+  if (bankName !== undefined) {
+    upsert.run('bank_name', String(bankName || '').trim().slice(0, 120));
+  }
+  if (bankBranch !== undefined) {
+    upsert.run('bank_branch', String(bankBranch || '').trim().slice(0, 120));
+  }
 
   logAdminAudit(req.user!.id, 'PLATFORM_SETTINGS_UPDATED', 'SETTINGS', 'global', changed.join(', ') || 'Settings saved');
   await bumpNamespaceVersion('settings');
   await flushDbSync();
   res.json({ success: true, settings: getPlatformSettings() });
+});
+
+// Admin Upload Custom Payment QR Code Image (PhonePe / GPay / Bank QR)
+app.post('/api/v1/admin/payment-qr', authMiddleware, requireRole('admin'), upload.single('qr'), async (req: Request, res: Response) => {
+  const file = req.file;
+  if (!file) {
+    return res.status(400).json({ error: 'Please select a Payment QR image file (PNG, JPG, WEBP)' });
+  }
+  try {
+    ensureAppSettingsTable();
+    if (!isMongoConnected()) await connectMongoDB();
+    const processed = await MediaService.processImage(file.path, file.originalname, { watermark: false, scope: 'social' });
+    fs.unlink(file.path, () => { });
+    const qrKey = processed.previewKey || processed.thumbnailKey;
+    const qrBucket = processed.previewKey ? 'previews' : 'thumbnails';
+    const qrUrl = `/api/v1/storage/${qrBucket}/${qrKey}`;
+    db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ('payment_qr_image_url', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+    `).run(qrUrl);
+    logAdminAudit(req.user!.id, 'PAYMENT_QR_UPLOADED', 'SETTINGS', 'payment_qr', `Uploaded custom Payment QR image (${qrKey})`);
+    await bumpNamespaceVersion('settings');
+    await flushDbSync();
+    res.json({ success: true, qrUrl, settings: getPlatformSettings() });
+  } catch (err: any) {
+    fs.unlink(file.path, () => { });
+    res.status(500).json({ error: err?.message || 'Failed to save payment QR image' });
+  }
 });
 
 // Admin Cache Flush, Expired Cleanup & Cloud DB Sync
