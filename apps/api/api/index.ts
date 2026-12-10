@@ -4,17 +4,29 @@ import { connectMongoDB, isMongoConnected } from '../src/mongooseDb';
 
 export default async function handler(req: any, res: any) {
   try {
-    await ensureAppReady();
+    const url = String(req?.url || '');
     const method = String(req?.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
-    if (!isReadOnly) {
-      if (!isMongoConnected()) {
-        await connectMongoDB();
+    const isFastMediaAsset =
+      isReadOnly &&
+      (url.startsWith('/storage/thumbnails/') ||
+        url.startsWith('/storage/previews/') ||
+        url.startsWith('/api/v1/storage/thumbnails/') ||
+        url.startsWith('/api/v1/storage/previews/') ||
+        url.startsWith('/api/v1/social/qr'));
+
+    if (!isFastMediaAsset) {
+      await ensureAppReady();
+      if (!isReadOnly) {
+        if (!isMongoConnected()) {
+          await connectMongoDB();
+        }
+        await syncLatestFromMongoIfNewer(false);
+      } else {
+        await syncLatestFromMongoIfNewer(false);
       }
-      await syncLatestFromMongoIfNewer(false);
-    } else {
-      await syncLatestFromMongoIfNewer(false);
     }
+
     await new Promise<void>((resolve) => {
       res.once('finish', resolve);
       res.once('close', resolve);

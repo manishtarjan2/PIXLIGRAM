@@ -1862,6 +1862,58 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                   </div>
                 </div>
               </div>
+
+              {/* CDN & Redis Cache Acceleration Card */}
+              <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-emerald-400" /> Global Edge CDN & Redis Cache Engine
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      1-year immutable Edge CDN caching (`Vercel-CDN-Cache-Control`) + low-latency L1/Redis API & thumbnail cache.
+                    </p>
+                  </div>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold self-start sm:self-auto ${
+                    dashboard?.cacheHealth?.redisConnected
+                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                      : 'bg-cyan-950 text-cyan-300 border border-cyan-800'
+                  }`}>
+                    {dashboard?.cacheHealth?.mode === 'upstash-rest'
+                      ? 'Upstash Redis Connected'
+                      : dashboard?.cacheHealth?.mode === 'redis-tcp'
+                        ? (dashboard?.cacheHealth?.redisConnected ? 'Redis TCP Connected' : 'Redis Connecting (L1 Active)')
+                        : 'Edge CDN + L1 RAM Active'}
+                  </span>
+                </div>
+
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-500 block">Cache Hit Rate</span>
+                    <span className="text-emerald-400 font-bold text-base">{dashboard?.cacheHealth?.hitRatePct ?? 0}%</span>
+                    <span className="block text-[11px] text-slate-400">
+                      {(dashboard?.cacheHealth?.l1Hits || 0) + (dashboard?.cacheHealth?.redisHits || 0)} hits / {dashboard?.cacheHealth?.misses || 0} misses
+                    </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-500 block">L1 Container Memory</span>
+                    <span className="text-cyan-300 font-bold text-base">{dashboard?.cacheHealth?.l1MemoryMB ?? 0} MB</span>
+                    <span className="block text-[11px] text-slate-400">{dashboard?.cacheHealth?.l1Entries ?? 0} hot keys & buffers</span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-500 block">Distributed Redis Hits</span>
+                    <span className="text-fuchsia-300 font-bold text-base">{dashboard?.cacheHealth?.redisHits ?? 0}</span>
+                    <span className="block text-[11px] text-slate-400">
+                      {dashboard?.cacheHealth?.redisConfigured ? 'Cross-instance sync ON' : 'Add UPSTASH_REDIS_REST_URL / REDIS_URL'}
+                    </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                    <span className="text-slate-500 block">Edge CDN Policy</span>
+                    <span className="text-white font-bold text-base">365d Immutable</span>
+                    <span className="block text-[11px] text-slate-400">Thumbnails, Previews, QR & Assets</span>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

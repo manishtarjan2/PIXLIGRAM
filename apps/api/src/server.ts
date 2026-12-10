@@ -41,6 +41,18 @@ import {
   SqliteSnapshotModel,
   SocialTombstoneModel
 } from './mongooseDb';
+import {
+  cacheGetJson,
+  cacheSetJson,
+  cacheGetString,
+  cacheSetString,
+  cacheGetMediaBuffer,
+  cacheSetMediaBuffer,
+  getNamespaceVersion,
+  bumpNamespaceVersion,
+  flushAllCaches,
+  getCacheHealth
+} from './cacheService';
 import { MailService } from './mailService';
 
 const app = express();
@@ -50,9 +62,21 @@ app.use(cors());
 app.use(compression());
 app.use(express.json());
 
-// Ultra-fast HTTP static serving with 7-day client-side caching for previews and thumbnails
-// Searches separated social & events storage folders (+ legacy flat fallback) seamlessly
-const staticOpts = { maxAge: '7d', immutable: true };
+// Ultra-fast Edge CDN + Redis/L1 media serving (1-year immutable edge cache for thumbnails & previews)
+function setEdgeAssetCacheHeaders(res: Response, cacheSource?: string) {
+  res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, stale-while-revalidate=86400, immutable');
+  res.setHeader('CDN-Cache-Control', 'public, s-maxage=31536000, immutable');
+  res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=31536000, immutable');
+  if (cacheSource) res.setHeader('X-Pixlix-Cache', cacheSource);
+}
+
+const staticOpts = {
+  maxAge: '365d',
+  immutable: true,
+  setHeaders: (res: Response) => {
+    setEdgeAssetCacheHeaders(res, 'DISK-HIT');
+  }
+};
 for (const dir of [MEDIA_SCOPE_DIRS.social.thumbnails, MEDIA_SCOPE_DIRS.events.thumbnails, STORAGE_DIRS.thumbnails]) {
   app.use('/storage/thumbnails', cors(), express.static(dir, staticOpts));
   app.use('/api/v1/storage/thumbnails', cors(), express.static(dir, staticOpts));
@@ -62,15 +86,32 @@ for (const dir of [MEDIA_SCOPE_DIRS.social.previews, MEDIA_SCOPE_DIRS.events.pre
   app.use('/api/v1/storage/previews', cors(), express.static(dir, staticOpts));
 }
 
-// Cloud fallback for serverless storage when container disk cache misses
+// Redis/L1 + MongoDB Cloud fallback for serverless storage when container disk cache misses
 for (const bucket of ['thumbnails', 'previews'] as const) {
   const fallbackHandler = async (req: Request, res: Response, next: any) => {
     const rawFile = req.params.file;
     const file = Array.isArray(rawFile) ? rawFile[0] : rawFile;
     if (!file) return next();
-    const restored = await ensureStorageFile(bucket, file, 'social');
+    const cleanFile = path.basename(file);
+    const cacheKey = `pix:media:${bucket}:${cleanFile}`;
+
+    // 1. Sub-millisecond L1 / Redis Buffer hit (bypasses disk & MongoDB entirely)
+    const cached = await cacheGetMediaBuffer(cacheKey);
+    if (cached) {
+      res.setHeader('Content-Type', cached.mime);
+      setEdgeAssetCacheHeaders(res, cached.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(cached.buffer);
+    }
+
+    // 2. Restore from MongoDB Blob to container disk & hydrate L1/Redis cache
+    const restored = await ensureStorageFile(bucket, cleanFile, 'social');
     if (restored && fs.existsSync(restored)) {
-      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      const ext = path.extname(cleanFile).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.mp4' ? 'video/mp4' : 'image/jpeg';
+      fs.promises.readFile(restored)
+        .then(buf => cacheSetMediaBuffer(cacheKey, buf, mime, 3600))
+        .catch(() => {});
+      setEdgeAssetCacheHeaders(res, 'CLOUD-FILL');
       return res.sendFile(restored);
     }
     return next();
@@ -270,6 +311,7 @@ app.get('/api/v1/health', async (_req: Request, res: Response) => {
     brand: 'PixLix',
     database: getDb() ? 'connected' : 'disconnected',
     mongodb: isMongoConnected() ? 'connected' : 'disconnected',
+    cache: getCacheHealth(),
     timestamp: new Date().toISOString()
   });
 });
@@ -320,8 +362,19 @@ function logAdminAudit(actorId: string, action: string, targetType: string, targ
 
 app.get('/api/v1/system/public-config', async (_req: Request, res: Response) => {
   await ensureAppReady();
-  res.setHeader('Cache-Control', 'no-store');
-  res.json(getPlatformSettings());
+  const ver = await getNamespaceVersion('settings');
+  const cacheKey = `pix:config:v${ver}`;
+  const hit = await cacheGetJson(cacheKey);
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=15, stale-while-revalidate=60');
+  res.setHeader('CDN-Cache-Control', 'public, s-maxage=15, stale-while-revalidate=60');
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.json(hit.data);
+  }
+  const settings = getPlatformSettings();
+  await cacheSetJson(cacheKey, settings, 60);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.json(settings);
 });
 
 // 1. AUTHENTICATION & IDENTITY (SRS 5.1)
@@ -670,11 +723,21 @@ app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => 
 
 app.get('/api/v1/packages', async (_req: Request, res: Response) => {
   await ensureAppReady();
+  const ver = await getNamespaceVersion('packages');
+  const cacheKey = `pix:packages:v${ver}`;
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=15, stale-while-revalidate=60');
+  res.setHeader('CDN-Cache-Control', 'public, s-maxage=15, stale-while-revalidate=60');
+  const hit = await cacheGetJson(cacheKey);
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.json(hit.data);
+  }
   try {
     await syncLatestFromMongoIfNewer(false);
   } catch { }
-  res.setHeader('Cache-Control', 'no-store');
   const packages = db.prepare('SELECT * FROM packages WHERE active = 1 ORDER BY price ASC').all();
+  await cacheSetJson(cacheKey, packages, 60);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
   res.json(packages);
 });
 
@@ -1498,6 +1561,8 @@ app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware,
   params.push(mediaId, eventId);
   db.prepare(`UPDATE media_assets SET ${updates.join(', ')} WHERE id = ? AND event_id = ?`).run(...params);
   await updateMediaAssetsInMongo({ id: mediaId, event_id: eventId }, mongoSet);
+  await bumpNamespaceVersion('events');
+  await bumpNamespaceVersion('guest');
   res.json({ success: true });
 });
 
@@ -1525,6 +1590,8 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
     { scope: 'events', bucket: 'previews', key: media.preview_key },
     { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
   ]);
+  await bumpNamespaceVersion('events');
+  await bumpNamespaceVersion('guest');
 
   res.json({ success: true, message: 'Media item deleted successfully' });
 });
@@ -2119,6 +2186,8 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
       mongoAssetRows.length > 0 ? upsertMediaAssetsToMongo(mongoAssetRows) : Promise.resolve()
     ]);
   }
+  await bumpNamespaceVersion('events');
+  await bumpNamespaceVersion('guest');
 
   res.json({
     uploadedCount: results.filter(r => r.status === 'ready').length,
@@ -2416,9 +2485,18 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
   return streamEventMediaAsset(req, res, media, { downloadOriginal: true });
 });
 
-// List media for an event (with scoped visibility)
+// List media for an event (with Redis + L1 fast cache & scoped visibility)
 app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   const eventId = String(req.params.id || '');
+  const evVer = await getNamespaceVersion('events');
+  const cacheKey = `pix:evtmedia:${eventId}:v${evVer}`;
+  const hit = await cacheGetJson(cacheKey);
+  if (hit) {
+    res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=20');
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.json(hit.data);
+  }
+
   await reconcileEventMediaFromMongo(eventId);
   const media = db.prepare(`
     SELECT id, event_id, original_filename, type, mime_type, size, width, height,
@@ -2448,7 +2526,9 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
     };
   });
 
-  res.setHeader('Cache-Control', 'no-store');
+  await cacheSetJson(cacheKey, items, 30);
+  res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=20');
+  res.setHeader('X-Pixlix-Cache', 'MISS');
   res.json(items);
 });
 
@@ -2857,6 +2937,7 @@ app.patch('/api/v1/guest-shares/:id/revoke', authMiddleware, async (req: Request
   db.prepare(`UPDATE guest_shares SET revoked_at = ? WHERE id = ?`).run(revokedAt, share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await updateGuestShareInMongo(share.id, { revoked_at: revokedAt });
+  await bumpNamespaceVersion('guest');
   await flushDbSync();
   res.json({ success: true, status: 'revoked', revokedAt, message: 'Guest access revoked successfully.' });
 });
@@ -2869,6 +2950,7 @@ app.patch('/api/v1/guest-shares/:id/activate', authMiddleware, async (req: Reque
   db.prepare(`UPDATE guest_shares SET revoked_at = NULL WHERE id = ?`).run(share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await updateGuestShareInMongo(share.id, { revoked_at: null });
+  await bumpNamespaceVersion('guest');
   await flushDbSync();
   res.json({ success: true, status: 'active', message: 'Guest access re-activated successfully.' });
 });
@@ -2881,6 +2963,7 @@ app.delete('/api/v1/guest-shares/:id', authMiddleware, async (req: Request, res:
   db.prepare(`DELETE FROM guest_shares WHERE id = ?`).run(share.id);
   if (!isMongoConnected()) await connectMongoDB();
   await markGuestSharesDeletedInMongo({ id: share.id });
+  await bumpNamespaceVersion('guest');
   await flushDbSync();
   res.json({ success: true, deleted: true, message: 'Guest link deleted permanently.' });
 });
@@ -2889,9 +2972,18 @@ app.delete('/api/v1/guest-shares/:id', authMiddleware, async (req: Request, res:
 // 7. GUEST GALLERY & PHOTO CHECKOUT (SRS 4.6, 5.5, 6.3)
 // ==========================================
 
-// Validate Guest Token and Load Permitted Gallery
+// Validate Guest Token and Load Permitted Gallery (Redis + L1 accelerated)
 app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
   const tokenParam = String(req.params.token || '').trim();
+  const gVer = await getNamespaceVersion('guest');
+  const cacheKey = `pix:guest:${tokenParam}:v${gVer}`;
+  const cached = await cacheGetJson(cacheKey);
+  if (cached) {
+    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+    res.setHeader('X-Pixlix-Cache', cached.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.json(cached.data);
+  }
+
   await reconcileGuestSharesFromMongo({ token: tokenParam });
   const share = db.prepare(`
     SELECT gs.*, e.title as event_title, e.event_date, e.venue, e.status as event_status,
@@ -2952,8 +3044,7 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     : galleryExpiresMs;
   const effectiveRemainingDays = Math.max(0, Math.ceil((effectiveExpiresMs - Date.now()) / 86400_000));
 
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({
+  const guestPayload = {
     event: {
       title: share.event_title,
       eventDate: share.event_date,
@@ -2985,7 +3076,11 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}?wm=5` : null,
       downloadPrice: m.download_price || 3.0
     }))
-  });
+  };
+  await cacheSetJson(cacheKey, guestPayload, 20);
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.json(guestPayload);
 });
 
 // Stream video/media preview for an authorized Guest Share token (with Range support)
@@ -3330,6 +3425,7 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
       paidPayoutsINR: payoutsAgg?.paidInr || 0
     },
     mongoStats,
+    cacheHealth: getCacheHealth(),
     settings: getPlatformSettings(),
     users: usersList,
     events: eventsList,
@@ -3519,6 +3615,7 @@ app.post('/api/v1/admin/packages', authMiddleware, requireRole('admin'), async (
   `).run(pkgId, String(name).trim(), numPrice, numQuota, numFiles, numDays, isActive);
 
   logAdminAudit(req.user!.id, 'PACKAGE_CREATED', 'PACKAGE', pkgId, `Created package "${String(name).trim()}" at ₹${numPrice} (${numQuota} GB)`);
+  await bumpNamespaceVersion('packages');
   await flushDbSync();
   res.status(201).json({ success: true, id: pkgId });
 });
@@ -3544,6 +3641,7 @@ app.patch('/api/v1/admin/packages/:id', authMiddleware, requireRole('admin'), as
   `).run(nextName, nextPrice, nextQuota, nextFiles, nextDays, nextActive, pkgId);
 
   logAdminAudit(req.user!.id, 'PACKAGE_UPDATED', 'PACKAGE', pkgId, `Updated "${nextName}": ₹${nextPrice}, ${nextQuota} GB, ${nextFiles} files, ${nextDays}d, active=${nextActive}`);
+  await bumpNamespaceVersion('packages');
   await flushDbSync();
   res.json({ success: true });
 });
@@ -3703,6 +3801,7 @@ app.delete('/api/v1/admin/social/posts/:id', authMiddleware, requireRole('admin'
   if (!isMongoConnected()) await connectMongoDB();
   feedPostsCache.clear();
   momentsCache.clear();
+  await bumpNamespaceVersion('social');
   await recordSocialDeletionInMongo('post', post.id);
   const socialRemovals = collectSocialBlobRemovals(post);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -3728,6 +3827,7 @@ app.delete('/api/v1/admin/social/moments/:id', authMiddleware, requireRole('admi
   if (!isMongoConnected()) await connectMongoDB();
   momentsCache.clear();
   feedPostsCache.clear();
+  await bumpNamespaceVersion('social');
   await recordSocialDeletionInMongo('moment', m.id);
   const socialRemovals = collectSocialBlobRemovals(m);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -3822,6 +3922,7 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
   }
 
   logAdminAudit(req.user!.id, 'PLATFORM_SETTINGS_UPDATED', 'SETTINGS', 'global', changed.join(', ') || 'Settings saved');
+  await bumpNamespaceVersion('settings');
   await flushDbSync();
   res.json({ success: true, settings: getPlatformSettings() });
 });
@@ -3843,6 +3944,7 @@ app.post('/api/v1/admin/maintenance/cleanup', authMiddleware, requireRole('admin
   feedPostsCache.clear();
   momentsCache.clear();
   lastMediaReconcileAt.clear();
+  await flushAllCaches();
 
   if (!isMongoConnected()) await connectMongoDB();
   if (blobRemovals.length > 0) {
@@ -4870,7 +4972,7 @@ let tombstoneSyncPromise: Promise<void> | null = null;
 
 async function reconcileSocialTombstonesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastTombstoneSyncAt < 400) return;
+  if (!force && now - lastTombstoneSyncAt < 3000) return;
   if (tombstoneSyncPromise) return tombstoneSyncPromise;
 
   tombstoneSyncPromise = (async () => {
@@ -4904,6 +5006,7 @@ async function reconcileSocialTombstonesFromMongo(force = false): Promise<void> 
       if (removedAny) {
         feedPostsCache.clear();
         momentsCache.clear();
+        void bumpNamespaceVersion('social');
       }
     } catch (err) {
       console.warn('reconcileSocialTombstonesFromMongo warning:', err);
@@ -4950,9 +5053,8 @@ function getSocialFeedPostsCached(feedTab: string, voterKey: string, viewerKey: 
   return entry;
 }
 
-// List Social Moments Feed
+// List Social Moments Feed (Redis + L1 + Edge CDN accelerated)
 app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
-  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -4960,15 +5062,26 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
   const limit = Number(req.query.limit || 100) || 100;
   const offset = Number(req.query.offset || 0) || 0;
 
-  const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
+  const socVer = await getNamespaceVersion('social');
+  const redisKey = `pix:feed:v${socVer}:${feedTab}:${viewerKey || 'anon'}:${voterKey || 'anon'}:${limit}:${offset}`;
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', tokenUser ? 'private, no-cache' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+
+  const hit = await cacheGetString(redisKey);
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(hit.value);
+  }
+
+  await reconcileSocialTombstonesFromMongo();
+  const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
+  await cacheSetString(redisKey, result.json, 20);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
   res.send(result.json);
 });
 
-// Single-roundtrip Feed + Moments bootstrap for fast initial paint
+// Single-roundtrip Feed + Moments bootstrap for fast initial paint (Redis + L1 + Edge CDN accelerated)
 app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
-  await reconcileSocialTombstonesFromMongo();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -4976,11 +5089,24 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
   const limit = Number(req.query.limit || 100) || 100;
   const offset = Number(req.query.offset || 0) || 0;
 
+  const socVer = await getNamespaceVersion('social');
+  const redisKey = `pix:boot:v${socVer}:${feedTab}:${viewerKey || 'anon'}:${voterKey || 'anon'}:${limit}:${offset}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', tokenUser ? 'private, no-cache' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+
+  const hit = await cacheGetString(redisKey);
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(hit.value);
+  }
+
+  await reconcileSocialTombstonesFromMongo();
   const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
-  res.send(`{"posts":${postsResult.json},"moments":${momentsResult.json}}`);
+  const payload = `{"posts":${postsResult.json},"moments":${momentsResult.json}}`;
+  await cacheSetString(redisKey, payload, 20);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.send(payload);
 });
 
 // Chunked cloud upload for Social Media & Vybe Reels (>3.2MB) without over-compressing
@@ -5308,6 +5434,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
                 db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(updatedMediaItems, postId);
               }
               feedPostsCache.clear();
+              void bumpNamespaceVersion('social');
             } catch { }
           }
         }, 'social', {
@@ -5339,6 +5466,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
                 }
                 db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(JSON.stringify(parsedMedia), postId);
                 feedPostsCache.clear();
+                void bumpNamespaceVersion('social');
               } catch { }
             }
           }
@@ -5503,6 +5631,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
             }
             db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(JSON.stringify(parsedMedia), postId);
             feedPostsCache.clear();
+            void bumpNamespaceVersion('social');
           } catch { }
         }, 'social', req.body?.videoCodec === 'h265' ? 'h265' : 'h264');
       }
@@ -5581,6 +5710,7 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
     }
 
     feedPostsCache.clear();
+    await bumpNamespaceVersion('social');
     await flushDbSync();
     const created = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
     res.status(201).json(formatSocialPost(created, tokenUser?.id || ownerKey, tokenUser?.id || ownerKey));
@@ -6015,6 +6145,7 @@ app.delete('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
   if (!isMongoConnected()) await connectMongoDB();
   feedPostsCache.clear();
   momentsCache.clear();
+  await bumpNamespaceVersion('social');
   await recordSocialDeletionInMongo('post', post.id);
   const socialRemovals = collectSocialBlobRemovals(post);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -7499,6 +7630,7 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
     `).run(authorProfileKey, authorName, buildUniqueHandleFromName(authorName, authorProfileKey), authorRole);
 
     momentsCache.clear();
+    await bumpNamespaceVersion('social');
     await flushDbSync();
     const created = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
     res.status(201).json(formatMomentItem(created, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
@@ -7581,6 +7713,7 @@ app.delete('/api/v1/social/moments/:id', async (req: Request, res: Response) => 
   if (!isMongoConnected()) await connectMongoDB();
   momentsCache.clear();
   feedPostsCache.clear();
+  await bumpNamespaceVersion('social');
   await recordSocialDeletionInMongo('moment', m.id);
   const socialRemovals = collectSocialBlobRemovals(m);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -8054,7 +8187,9 @@ app.get('/api/v1/social/qr', async (req: Request, res: Response) => {
       color: { dark: '#0f172a', light: '#ffffff' }
     });
     res.setHeader('Content-Type', 'image/svg+xml');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+    res.setHeader('CDN-Cache-Control', 'public, s-maxage=31536000, immutable');
+    res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=31536000, immutable');
     res.send(svg);
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Could not generate QR code' });

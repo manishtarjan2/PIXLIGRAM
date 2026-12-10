@@ -4,6 +4,30 @@
   "installCommand": "pnpm install --no-frozen-lockfile",
   "buildCommand": "pnpm run build",
   "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/storage/(thumbnails|previews)/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, s-maxage=31536000, stale-while-revalidate=86400, immutable" },
+        { "key": "CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/api/v1/storage/(thumbnails|previews)/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, s-maxage=31536000, stale-while-revalidate=86400, immutable" },
+        { "key": "CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/:path*",
