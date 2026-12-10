@@ -331,7 +331,7 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
 
   return (
     <div data-keep-dark="true" className="fixed inset-0 z-50 bg-black/95 backdrop-blur-xl flex items-center justify-center sm:p-4">
-      <div className="relative w-full h-full sm:h-[88vh] sm:max-w-md bg-slate-950 sm:rounded-3xl overflow-hidden flex flex-col border border-slate-800 shadow-2xl select-none">
+      <div className="relative w-full h-full sm:h-[min(88dvh,760px)] sm:max-h-[92dvh] sm:max-w-md bg-slate-950 sm:rounded-3xl overflow-hidden flex flex-col border border-slate-800 shadow-2xl select-none">
         {/* Top Segmented Progress Bars & Creator Header (fades cleanly during press-and-hold like Instagram) */}
         <div
           className={`absolute top-0 inset-x-0 z-30 p-3 space-y-2.5 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-150 ${
@@ -438,7 +438,7 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
           onPointerDown={handleStagePointerDown}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerCancel}
-          className="relative flex-1 bg-black flex items-center justify-center overflow-hidden cursor-pointer touch-none"
+          className="relative flex-1 min-h-0 bg-black flex items-center justify-center overflow-hidden cursor-pointer touch-none"
         >
           {activeMomentItem.type === 'video' ? (
             <video
