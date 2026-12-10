@@ -36,6 +36,8 @@ import {
   markMediaAssetsDeletedInMongo,
   recordSocialDeletionInMongo,
   fetchSocialTombstonesFromMongo,
+  upsertAppSettingsToMongo,
+  fetchAppSettingsFromMongo,
   MediaBlobModel,
   MediaChunkModel,
   SqliteSnapshotModel,
@@ -328,16 +330,7 @@ function ensureAppSettingsTable() {
   } catch { }
 }
 
-function getPlatformSettings() {
-  ensureAppSettingsTable();
-  const rows = (() => {
-    try {
-      return db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
-    } catch {
-      return [];
-    }
-  })();
-  const map = new Map<string, string>(rows.map(r => [r.key, r.value]));
+function mapToPlatformSettings(map: Map<string, string>) {
   const parsedPrice = Number(map.get('default_download_price') ?? '3');
   return {
     defaultDownloadPrice: Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 3,
@@ -357,6 +350,36 @@ function getPlatformSettings() {
   };
 }
 
+function getPlatformSettingsMap(): Map<string, string> {
+  ensureAppSettingsTable();
+  const rows = (() => {
+    try {
+      return db.prepare('SELECT key, value FROM app_settings').all() as Array<{ key: string; value: string }>;
+    } catch {
+      return [];
+    }
+  })();
+  return new Map<string, string>(rows.map(r => [r.key, r.value]));
+}
+
+function getPlatformSettings() {
+  return mapToPlatformSettings(getPlatformSettingsMap());
+}
+
+async function getPlatformSettingsAsync() {
+  const map = getPlatformSettingsMap();
+  try {
+    if (!isMongoConnected()) await connectMongoDB();
+    if (isMongoConnected()) {
+      const cloudSettings = await fetchAppSettingsFromMongo();
+      for (const [k, v] of Object.entries(cloudSettings)) {
+        map.set(k, v);
+      }
+    }
+  } catch { }
+  return mapToPlatformSettings(map);
+}
+
 function logAdminAudit(actorId: string, action: string, targetType: string, targetId: string, reason: string) {
   try {
     db.prepare(`
@@ -370,18 +393,27 @@ function logAdminAudit(actorId: string, action: string, targetType: string, targ
 
 app.get('/api/v1/system/public-config', async (_req: Request, res: Response) => {
   await ensureAppReady();
-  const ver = await getNamespaceVersion('settings');
-  const cacheKey = `pix:config:v${ver}`;
-  const hit = await cacheGetJson(cacheKey);
-  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=15, stale-while-revalidate=60');
-  res.setHeader('CDN-Cache-Control', 'public, s-maxage=15, stale-while-revalidate=60');
-  if (hit) {
-    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
-    return res.json(hit.data);
+  const cacheHealth = getCacheHealth();
+  if (cacheHealth.redisConfigured) {
+    const ver = await getNamespaceVersion('settings');
+    const cacheKey = `pix:config:v${ver}`;
+    const hit = await cacheGetJson(cacheKey);
+    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+    res.setHeader('CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=30');
+    if (hit) {
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.json(hit.data);
+    }
+    const settings = await getPlatformSettingsAsync();
+    await cacheSetJson(cacheKey, settings, 60);
+    res.setHeader('X-Pixlix-Cache', 'MISS');
+    return res.json(settings);
   }
-  const settings = getPlatformSettings();
-  await cacheSetJson(cacheKey, settings, 60);
-  res.setHeader('X-Pixlix-Cache', 'MISS');
+  // Without shared Redis, read directly from durable Mongo app_settings to stay consistent across Lambdas
+  const settings = await getPlatformSettingsAsync();
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=2, stale-while-revalidate=5');
+  res.setHeader('CDN-Cache-Control', 'public, s-maxage=2, stale-while-revalidate=5');
+  res.setHeader('X-Pixlix-Cache', 'BYPASS-MONGO');
   res.json(settings);
 });
 
@@ -3434,7 +3466,7 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
     },
     mongoStats,
     cacheHealth: getCacheHealth(),
-    settings: getPlatformSettings(),
+    settings: await getPlatformSettingsAsync(),
     users: usersList,
     events: eventsList,
     packages: packagesList,
@@ -3876,12 +3908,16 @@ app.patch('/api/v1/admin/payouts/:id', authMiddleware, requireRole('admin'), asy
 });
 
 // Admin Global Platform Settings
-app.get('/api/v1/admin/settings', authMiddleware, requireRole('admin'), (_req: Request, res: Response) => {
+app.get('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json(getPlatformSettings());
+  await ensureAppReady();
+  res.json(await getPlatformSettingsAsync());
 });
 
 app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  await syncLatestFromMongoIfNewer(true);
   ensureAppSettingsTable();
   const {
     defaultDownloadPrice,
@@ -3906,11 +3942,16 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
     VALUES (?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
   `);
+  const mongoPatch: Record<string, string> = {};
+  const setKey = (k: string, v: string) => {
+    upsert.run(k, v);
+    mongoPatch[k] = v;
+  };
 
   const changed: string[] = [];
   if (defaultDownloadPrice !== undefined && Number.isFinite(Number(defaultDownloadPrice))) {
     const cleanPrice = Math.max(0, Math.round(Number(defaultDownloadPrice) * 100) / 100);
-    upsert.run('default_download_price', String(cleanPrice));
+    setKey('default_download_price', String(cleanPrice));
     changed.push(`downloadPrice=₹${cleanPrice}`);
     if (applyDownloadPriceToExisting) {
       db.prepare('UPDATE media_assets SET download_price = ?').run(cleanPrice);
@@ -3918,56 +3959,58 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
     }
   }
   if (maintenanceMode !== undefined) {
-    upsert.run('maintenance_mode', maintenanceMode ? 'true' : 'false');
+    setKey('maintenance_mode', maintenanceMode ? 'true' : 'false');
     changed.push(`maintenanceMode=${Boolean(maintenanceMode)}`);
   }
   if (maintenanceMessage !== undefined) {
-    upsert.run('maintenance_message', String(maintenanceMessage || '').trim());
+    setKey('maintenance_message', String(maintenanceMessage || '').trim());
   }
   if (allowStudioSignup !== undefined) {
-    upsert.run('allow_studio_signup', allowStudioSignup ? 'true' : 'false');
+    setKey('allow_studio_signup', allowStudioSignup ? 'true' : 'false');
     changed.push(`allowStudioSignup=${Boolean(allowStudioSignup)}`);
   }
   if (allowGuestSocial !== undefined) {
-    upsert.run('allow_guest_social', allowGuestSocial ? 'true' : 'false');
+    setKey('allow_guest_social', allowGuestSocial ? 'true' : 'false');
     changed.push(`allowGuestSocial=${Boolean(allowGuestSocial)}`);
   }
   if (announcementBanner !== undefined) {
-    upsert.run('announcement_banner', String(announcementBanner || '').trim().slice(0, 300));
+    setKey('announcement_banner', String(announcementBanner || '').trim().slice(0, 300));
     changed.push('updated announcement banner');
   }
   if (paymentUpiId !== undefined) {
-    upsert.run('payment_upi_id', String(paymentUpiId || '').trim().slice(0, 120));
-    changed.push(`upi=${String(paymentUpiId || '').trim()}`);
+    const v = String(paymentUpiId || '').trim().slice(0, 120);
+    setKey('payment_upi_id', v);
+    changed.push(`upi=${v}`);
   }
   if (paymentUpiName !== undefined) {
-    upsert.run('payment_upi_name', String(paymentUpiName || '').trim().slice(0, 120));
+    setKey('payment_upi_name', String(paymentUpiName || '').trim().slice(0, 120));
   }
   if (paymentQrImageUrl !== undefined) {
-    upsert.run('payment_qr_image_url', String(paymentQrImageUrl || '').trim().slice(0, 500));
+    setKey('payment_qr_image_url', String(paymentQrImageUrl || '').trim().slice(0, 500));
     changed.push('updated payment QR');
   }
   if (bankAccountHolder !== undefined) {
-    upsert.run('bank_account_holder', String(bankAccountHolder || '').trim().slice(0, 120));
+    setKey('bank_account_holder', String(bankAccountHolder || '').trim().slice(0, 120));
   }
   if (bankAccountNumber !== undefined) {
-    upsert.run('bank_account_number', String(bankAccountNumber || '').trim().slice(0, 40));
+    setKey('bank_account_number', String(bankAccountNumber || '').trim().slice(0, 40));
     changed.push('updated bank account');
   }
   if (bankIfsc !== undefined) {
-    upsert.run('bank_ifsc', String(bankIfsc || '').trim().toUpperCase().slice(0, 20));
+    setKey('bank_ifsc', String(bankIfsc || '').trim().toUpperCase().slice(0, 20));
   }
   if (bankName !== undefined) {
-    upsert.run('bank_name', String(bankName || '').trim().slice(0, 120));
+    setKey('bank_name', String(bankName || '').trim().slice(0, 120));
   }
   if (bankBranch !== undefined) {
-    upsert.run('bank_branch', String(bankBranch || '').trim().slice(0, 120));
+    setKey('bank_branch', String(bankBranch || '').trim().slice(0, 120));
   }
 
   logAdminAudit(req.user!.id, 'PLATFORM_SETTINGS_UPDATED', 'SETTINGS', 'global', changed.join(', ') || 'Settings saved');
+  await upsertAppSettingsToMongo(mongoPatch);
   await bumpNamespaceVersion('settings');
   await flushDbSync();
-  res.json({ success: true, settings: getPlatformSettings() });
+  res.json({ success: true, settings: await getPlatformSettingsAsync() });
 });
 
 // Admin Upload Custom Payment QR Code Image (PhonePe / GPay / Bank QR)
@@ -3977,8 +4020,10 @@ app.post('/api/v1/admin/payment-qr', authMiddleware, requireRole('admin'), uploa
     return res.status(400).json({ error: 'Please select a Payment QR image file (PNG, JPG, WEBP)' });
   }
   try {
-    ensureAppSettingsTable();
+    await ensureAppReady();
     if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    ensureAppSettingsTable();
     const processed = await MediaService.processImage(file.path, file.originalname, { watermark: false, scope: 'social' });
     fs.unlink(file.path, () => { });
     const qrKey = processed.previewKey || processed.thumbnailKey;
@@ -3989,10 +4034,11 @@ app.post('/api/v1/admin/payment-qr', authMiddleware, requireRole('admin'), uploa
       VALUES ('payment_qr_image_url', ?, CURRENT_TIMESTAMP)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
     `).run(qrUrl);
+    await upsertAppSettingsToMongo({ payment_qr_image_url: qrUrl });
     logAdminAudit(req.user!.id, 'PAYMENT_QR_UPLOADED', 'SETTINGS', 'payment_qr', `Uploaded custom Payment QR image (${qrKey})`);
     await bumpNamespaceVersion('settings');
     await flushDbSync();
-    res.json({ success: true, qrUrl, settings: getPlatformSettings() });
+    res.json({ success: true, qrUrl, settings: await getPlatformSettingsAsync() });
   } catch (err: any) {
     fs.unlink(file.path, () => { });
     res.status(500).json({ error: err?.message || 'Failed to save payment QR image' });

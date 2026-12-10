@@ -166,6 +166,13 @@ const MediaChunkSchema = new Schema({
   updatedAt: { type: Date, default: Date.now }
 });
 
+const AppSettingSchema = new Schema({
+  _id: { type: String, required: true },
+  key: { type: String, required: true },
+  value: { type: String, default: '' },
+  updatedAt: { type: Date, default: Date.now }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -179,6 +186,7 @@ export const SqliteSnapshotModel = mongoose.models.SqliteSnapshot || mongoose.mo
 export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('MediaBlob', MediaBlobSchema, 'app_media_blobs');
 export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('MediaChunk', MediaChunkSchema, 'app_media_chunks');
 export const SocialTombstoneModel = mongoose.models.SocialTombstone || mongoose.model('SocialTombstone', SocialTombstoneSchema, 'app_social_tombstones');
+export const AppSettingModel = mongoose.models.AppSetting || mongoose.model('AppSetting', AppSettingSchema, 'app_settings');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -348,6 +356,48 @@ export async function saveMediaBlobsBulk(
     await MediaBlobModel.bulkWrite(ops, { ordered: false });
   } catch (err: any) {
     console.warn('MongoDB media bulk save warning:', err?.message || err);
+  }
+}
+
+export async function upsertAppSettingsToMongo(entries: Record<string, string>): Promise<void> {
+  if (!isMongoConnected()) return;
+  const now = new Date();
+  const ops = Object.entries(entries).map(([key, value]) => ({
+    updateOne: {
+      filter: { _id: key },
+      update: {
+        $set: {
+          key,
+          value: String(value ?? ''),
+          updatedAt: now
+        }
+      },
+      upsert: true
+    }
+  }));
+  if (!ops.length) return;
+  try {
+    await AppSettingModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB app settings save warning:', err?.message || err);
+  }
+}
+
+export async function fetchAppSettingsFromMongo(): Promise<Record<string, string>> {
+  if (!isMongoConnected()) return {};
+  try {
+    const docs = await AppSettingModel.find({}).select('key value').lean<Array<{ _id?: string; key?: string; value?: string }>>();
+    const out: Record<string, string> = {};
+    for (const doc of docs) {
+      const k = doc.key || doc._id;
+      if (k !== undefined && k !== null) {
+        out[String(k)] = String(doc.value ?? '');
+      }
+    }
+    return out;
+  } catch (err: any) {
+    console.warn('MongoDB app settings fetch warning:', err?.message || err);
+    return {};
   }
 }
 
