@@ -75,6 +75,11 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
   const [imageError, setImageError] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+  const autoRetryRef = useRef<{ itemId: string; count: number; timer: number | null }>({
+    itemId: '',
+    count: 0,
+    timer: null
+  });
 
   const groupItems: any[] = activeMomentGroup?.items || [];
   const nextMomentItem = groupItems[momentViewerItemIndex + 1] || null;
@@ -88,6 +93,21 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
       else if (!paused && vid.paused) vid.play().catch(() => { });
     }
   }, []);
+
+  // Reset auto-retry counter ONLY when switching to a different story item
+  useEffect(() => {
+    if (autoRetryRef.current.timer) {
+      window.clearTimeout(autoRetryRef.current.timer);
+      autoRetryRef.current.timer = null;
+    }
+    autoRetryRef.current = { itemId: String(activeMomentItem?.id || ''), count: 0, timer: null };
+    return () => {
+      if (autoRetryRef.current.timer) {
+        window.clearTimeout(autoRetryRef.current.timer);
+        autoRetryRef.current.timer = null;
+      }
+    };
+  }, [activeMomentItem?.id]);
 
   // Reset per-story playback state smoothly when story item changes
   useEffect(() => {
@@ -436,8 +456,19 @@ export const MomentViewerModal: React.FC<MomentViewerModalProps> = ({
               onPlaying={() => {
                 setBuffering(false);
                 setVideoError(false);
+                autoRetryRef.current.count = 0;
               }}
               onError={() => {
+                const currId = String(activeMomentItem.id || '');
+                if (autoRetryRef.current.itemId === currId && autoRetryRef.current.count < 2) {
+                  autoRetryRef.current.count += 1;
+                  setBuffering(true);
+                  if (autoRetryRef.current.timer) window.clearTimeout(autoRetryRef.current.timer);
+                  autoRetryRef.current.timer = window.setTimeout(() => {
+                    setRetryNonce(n => n + 1);
+                  }, 380);
+                  return;
+                }
                 setBuffering(false);
                 setVideoError(true);
               }}

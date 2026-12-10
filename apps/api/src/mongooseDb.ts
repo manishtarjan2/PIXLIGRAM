@@ -173,6 +173,27 @@ const AppSettingSchema = new Schema({
   updatedAt: { type: Date, default: Date.now }
 });
 
+const SocialMomentSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  author_id: { type: String, default: null },
+  owner_key: { type: String, default: null },
+  author_name: { type: String, required: true },
+  author_role: { type: String, default: 'member' },
+  caption: { type: String, default: null },
+  story_meta: { type: String, default: null },
+  media_type: { type: String, required: true },
+  object_key: { type: String, required: true },
+  thumbnail_key: { type: String, default: null },
+  preview_key: { type: String, default: null },
+  stream_preview_key: { type: String, default: null },
+  mime_type: { type: String, default: 'image/jpeg' },
+  size: { type: Number, default: 0 },
+  duration: { type: Number, default: 0 },
+  expires_at: { type: String, required: true, index: true },
+  created_at: { type: String, required: true },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -187,6 +208,7 @@ export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('Media
 export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('MediaChunk', MediaChunkSchema, 'app_media_chunks');
 export const SocialTombstoneModel = mongoose.models.SocialTombstone || mongoose.model('SocialTombstone', SocialTombstoneSchema, 'app_social_tombstones');
 export const AppSettingModel = mongoose.models.AppSetting || mongoose.model('AppSetting', AppSettingSchema, 'app_settings');
+export const SocialMomentModel = mongoose.models.SocialMoment || mongoose.model('SocialMoment', SocialMomentSchema, 'app_social_moments');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -734,5 +756,78 @@ export async function loadMediaBlobFromMongo(
   } catch (err: any) {
     console.warn('MongoDB media blob load warning:', err?.message || err);
     return null;
+  }
+}
+
+export async function upsertSocialMomentsToMongo(rows: any[]): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id))
+    .map(r => ({
+      updateOne: {
+        filter: { id: r.id },
+        update: {
+          $set: {
+            id: r.id,
+            author_id: r.author_id || null,
+            owner_key: r.owner_key || null,
+            author_name: r.author_name || 'PixLix Member',
+            author_role: r.author_role || 'member',
+            caption: r.caption || null,
+            story_meta: r.story_meta || null,
+            media_type: r.media_type,
+            object_key: r.object_key,
+            thumbnail_key: r.thumbnail_key || null,
+            preview_key: r.preview_key || null,
+            stream_preview_key: r.stream_preview_key || null,
+            mime_type: r.mime_type || 'image/jpeg',
+            size: Number(r.size) || 0,
+            duration: Number(r.duration) || 0,
+            expires_at: r.expires_at,
+            created_at: r.created_at || new Date().toISOString(),
+            deleted: false
+          }
+        },
+        upsert: true
+      }
+    }));
+  if (!ops.length) return;
+  try {
+    await SocialMomentModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB SocialMoment upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchActiveSocialMomentsFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    const nowIso = new Date().toISOString();
+    return await SocialMomentModel.find({
+      deleted: { $ne: true },
+      expires_at: { $gt: nowIso }
+    }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialMoment fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function fetchSocialMomentByIdFromMongo(id: string): Promise<any | null> {
+  if (!isMongoConnected() || !id) return null;
+  try {
+    return await SocialMomentModel.findOne({ id, deleted: { $ne: true } }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialMoment single fetch warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function markSocialMomentDeletedInMongo(id: string): Promise<void> {
+  if (!isMongoConnected() || !id) return;
+  try {
+    await SocialMomentModel.updateOne({ id }, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB SocialMoment delete warning:', err?.message || err);
   }
 }

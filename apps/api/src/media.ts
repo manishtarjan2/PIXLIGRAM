@@ -833,6 +833,49 @@ export class MediaService {
   }
 
   /**
+   * Parse HTTP Range header cleanly (including suffix ranges like bytes=-65536 for MP4 moov atoms)
+   * and bound single-response windows on Vercel serverless (~2.4MB) to stay well below the 4.5MB payload limit.
+   */
+  private static computeRangeWindow(
+    rangeHeader: string | undefined,
+    totalSize: number,
+    maxWindowBytes: number | null
+  ): { start: number; end: number; isPartial: boolean; invalid: boolean } {
+    if (totalSize <= 0) {
+      return { start: 0, end: -1, isPartial: false, invalid: false };
+    }
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (m) {
+        let start = 0;
+        let end = totalSize - 1;
+        if (m[1] === '' && m[2] !== '') {
+          const suffixLen = parseInt(m[2], 10);
+          if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+            return { start: 0, end: 0, isPartial: true, invalid: true };
+          }
+          start = Math.max(0, totalSize - suffixLen);
+          end = totalSize - 1;
+        } else {
+          start = m[1] ? parseInt(m[1], 10) : 0;
+          end = m[2] ? Math.min(parseInt(m[2], 10), totalSize - 1) : totalSize - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+          return { start: 0, end: 0, isPartial: true, invalid: true };
+        }
+        if (maxWindowBytes && end - start + 1 > maxWindowBytes) {
+          end = start + maxWindowBytes - 1;
+        }
+        return { start, end, isPartial: true, invalid: false };
+      }
+    }
+    if (maxWindowBytes && totalSize > maxWindowBytes) {
+      return { start: 0, end: maxWindowBytes - 1, isPartial: true, invalid: false };
+    }
+    return { start: 0, end: totalSize - 1, isPartial: false, invalid: false };
+  }
+
+  /**
    * HTTP 206 Partial Content range streaming directly from MongoDB chunk documents (never buffers entire video in RAM).
    */
   static async streamMongoChunksWithRange(
@@ -852,6 +895,7 @@ export class MediaService {
     const totalSize = meta.totalSize;
     const chunkSize = meta.chunkSize;
     const resolvedMime = mimeType || meta.contentType || this.getMimeType(key);
+    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
 
     if (downloadFilename) {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
@@ -861,22 +905,17 @@ export class MediaService {
       res.setHeader('Cache-Control', preferredScope === 'social' ? 'public, max-age=86400' : 'private, max-age=3600');
     }
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Vary', 'Range');
 
-    const range = req.headers.range;
-    let start = 0;
-    let end = totalSize - 1;
-    let isPartial = false;
-
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      start = parseInt(parts[0], 10);
-      end = parts[1] ? Math.min(parseInt(parts[1], 10), totalSize - 1) : totalSize - 1;
-      if (isNaN(start) || start >= totalSize || end < start) {
-        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
-        res.end();
-        return true;
-      }
-      isPartial = true;
+    const { start, end, isPartial, invalid } = this.computeRangeWindow(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      totalSize,
+      maxVercelStreamBytes
+    );
+    if (invalid) {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      res.end();
+      return true;
     }
 
     const contentLength = end - start + 1;
@@ -934,6 +973,7 @@ export class MediaService {
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
     const resolvedMime = this.getMimeType(filePath, mimeType);
+    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
 
     if (downloadFilename) {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
@@ -943,18 +983,19 @@ export class MediaService {
       res.setHeader('Cache-Control', 'private, max-age=3600');
     }
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Vary', 'Range');
 
-    const range = req.headers.range;
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+    const { start, end, isPartial, invalid } = this.computeRangeWindow(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      fileSize,
+      maxVercelStreamBytes
+    );
+    if (invalid) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.end();
+    }
 
-      if (isNaN(start) || start >= fileSize || end < start) {
-        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
-        return res.end();
-      }
-
+    if (isPartial) {
       const chunkSize = end - start + 1;
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);

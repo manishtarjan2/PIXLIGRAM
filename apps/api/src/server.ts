@@ -39,6 +39,10 @@ import {
   fetchSocialTombstonesFromMongo,
   upsertAppSettingsToMongo,
   fetchAppSettingsFromMongo,
+  upsertSocialMomentsToMongo,
+  fetchActiveSocialMomentsFromMongo,
+  fetchSocialMomentByIdFromMongo,
+  markSocialMomentDeletedInMongo,
   MediaBlobModel,
   MediaChunkModel,
   SqliteSnapshotModel,
@@ -3869,6 +3873,7 @@ app.delete('/api/v1/admin/social/moments/:id', authMiddleware, requireRole('admi
   momentsCache.clear();
   feedPostsCache.clear();
   await bumpNamespaceVersion('social');
+  await markSocialMomentDeletedInMongo(m.id);
   await recordSocialDeletionInMongo('moment', m.id);
   const socialRemovals = collectSocialBlobRemovals(m);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -7583,11 +7588,64 @@ function getSocialMomentsCached(viewerKey: string, isAdmin = false) {
   return entry;
 }
 
+async function reconcileSocialMomentsFromMongo(): Promise<void> {
+  try {
+    if (!isMongoConnected()) await connectMongoDB();
+    if (!isMongoConnected()) return;
+    const [cloudMoments, tombstones] = await Promise.all([
+      fetchActiveSocialMomentsFromMongo(),
+      fetchSocialTombstonesFromMongo()
+    ]);
+    if (!cloudMoments.length) return;
+    const deletedSet = new Set<string>(tombstones?.momentIds || []);
+    const upsertStmt = db.prepare(`
+      INSERT OR IGNORE INTO social_moments (
+        id, author_id, owner_key, author_name, author_role, caption, story_meta,
+        media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
+        mime_type, size, duration, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    let added = false;
+    db.transaction(() => {
+      for (const m of cloudMoments) {
+        if (!m?.id || deletedSet.has(m.id)) continue;
+        const exists = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(m.id);
+        if (!exists) {
+          upsertStmt.run(
+            m.id,
+            m.author_id || null,
+            m.owner_key || null,
+            m.author_name || 'PixLix Member',
+            m.author_role || 'member',
+            m.caption || null,
+            m.story_meta || null,
+            m.media_type,
+            m.object_key,
+            m.thumbnail_key || null,
+            m.preview_key || null,
+            m.stream_preview_key || null,
+            m.mime_type || 'image/jpeg',
+            Number(m.size) || 0,
+            Number(m.duration) || 0,
+            m.expires_at,
+            m.created_at || new Date().toISOString()
+          );
+          added = true;
+        }
+      }
+    })();
+    if (added) momentsCache.clear();
+  } catch (err) {
+    console.warn('reconcileSocialMomentsFromMongo warning:', err);
+  }
+}
+
 // List active 24h Moments grouped by Creator (like Instagram Stories tray)
 app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
   await ensureAppReady();
   await syncLatestFromMongoIfNewer(false);
   await reconcileSocialTombstonesFromMongo();
+  await reconcileSocialMomentsFromMongo();
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   const result = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
@@ -7842,12 +7900,14 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
     `).run(authorProfileKey, authorName, buildUniqueHandleFromName(authorName, authorProfileKey), authorRole);
 
     momentsCache.clear();
+    const rawCreatedRows = createdMomentIds
+      .map(id => db.prepare('SELECT * FROM social_moments WHERE id = ?').get(id))
+      .filter(Boolean) as any[];
+    await upsertSocialMomentsToMongo(rawCreatedRows);
     await bumpNamespaceVersion('social');
     await flushDbSync();
 
-    const formattedItems = createdMomentIds
-      .map(id => db.prepare('SELECT * FROM social_moments WHERE id = ?').get(id))
-      .filter(Boolean)
+    const formattedItems = rawCreatedRows
       .map(row => formatMomentItem(row, tokenUser?.id || ownerKey, tokenUser?.role === 'admin'));
 
     if (formattedItems.length === 1) {
@@ -7864,11 +7924,15 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
 // Stream Moment Media
 app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response) => {
   await ensureAppReady();
-  let m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  const momentIdParam = String(req.params.id || '').trim();
+  let m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
   if (!m) {
     if (!isMongoConnected()) await connectMongoDB();
     await syncLatestFromMongoIfNewer(true);
-    m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(req.params.id) as any;
+    m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
+  }
+  if (!m) {
+    m = await fetchSocialMomentByIdFromMongo(momentIdParam);
   }
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
@@ -7915,11 +7979,19 @@ app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response)
 // Mark Moment Viewed
 app.post('/api/v1/social/moments/:id/view', async (req: Request, res: Response) => {
   await ensureAppReady();
-  let m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+  const momentIdParam = String(req.params.id || '').trim();
+  let m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(momentIdParam) as any;
   if (!m) {
     if (!isMongoConnected()) await connectMongoDB();
     await syncLatestFromMongoIfNewer(true);
-    m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(req.params.id) as any;
+    m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(momentIdParam) as any;
+  }
+  if (!m) {
+    const cloudDoc = await fetchSocialMomentByIdFromMongo(momentIdParam);
+    if (cloudDoc) {
+      await reconcileSocialMomentsFromMongo();
+      m = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(momentIdParam) as any;
+    }
   }
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
@@ -7964,6 +8036,7 @@ app.delete('/api/v1/social/moments/:id', async (req: Request, res: Response) => 
   momentsCache.clear();
   feedPostsCache.clear();
   await bumpNamespaceVersion('social');
+  await markSocialMomentDeletedInMongo(m.id);
   await recordSocialDeletionInMongo('moment', m.id);
   const socialRemovals = collectSocialBlobRemovals(m);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
