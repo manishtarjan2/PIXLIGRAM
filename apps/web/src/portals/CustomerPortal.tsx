@@ -48,8 +48,8 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     setLoadingLinkedEvents(true);
     try {
       const [evRes, invRes] = await Promise.all([
-        fetch('/api/v1/customer/my-events', { headers: { Authorization: `Bearer ${tok}` } }),
-        fetch('/api/v1/customer/event-invites', { headers: { Authorization: `Bearer ${tok}` } })
+        fetch('/api/v1/customer/my-events', { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' }),
+        fetch('/api/v1/customer/event-invites', { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' })
       ]);
       if (evRes.ok) {
         const rows = await evRes.json();
@@ -106,6 +106,16 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     if (currentUser?.role === 'customer' && activeAuthToken) {
       if (currentUser?.email) {
         loadLinkedEvents(activeAuthToken);
+        const refreshCustomerData = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          loadLinkedEvents(activeAuthToken);
+        };
+        const interval = setInterval(refreshCustomerData, 18000);
+        window.addEventListener('focus', refreshCustomerData);
+        return () => {
+          clearInterval(interval);
+          window.removeEventListener('focus', refreshCustomerData);
+        };
       } else if (currentUser?.event) {
         setSession({ token: activeAuthToken, event: currentUser.event });
       }

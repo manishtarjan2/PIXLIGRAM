@@ -17,12 +17,12 @@ if (process.platform === 'win32') {
 const UserSchema = new Schema({
   id: { type: String, required: true, unique: true },
   name: { type: String, required: true },
-  email: { type: String, required: true, unique: true },
+  email: { type: String, required: true, index: true },
   mobile: { type: String },
   password_hash: { type: String, required: true },
   role: { type: String, required: true, enum: ['admin', 'photographer', 'uploader', 'customer'] },
   status: { type: String, default: 'active' },
-  created_at: { type: Date, default: Date.now }
+  created_at: { type: Schema.Types.Mixed, default: () => new Date().toISOString() }
 });
 
 const PhotographerProfileSchema = new Schema({
@@ -45,8 +45,8 @@ const PackageSchema = new Schema({
 const EventSchema = new Schema({
   id: { type: String, required: true, unique: true },
   public_event_code: { type: String, required: true, unique: true },
-  photographer_id: { type: String, required: true },
-  customer_user_id: { type: String },
+  photographer_id: { type: String, required: true, index: true },
+  customer_user_id: { type: String, index: true },
   title: { type: String, required: true },
   event_date: { type: String, required: true },
   type: { type: String, required: true },
@@ -54,9 +54,11 @@ const EventSchema = new Schema({
   status: { type: String, default: 'draft' },
   package_id: { type: String },
   customer_password_hash: { type: String },
+  custom_password_set: { type: Number, default: 0 },
   cover_thumbnail_key: { type: String },
-  retention_until: { type: Date },
-  created_at: { type: Date, default: Date.now }
+  retention_until: { type: Schema.Types.Mixed },
+  deleted: { type: Boolean, default: false, index: true },
+  created_at: { type: Schema.Types.Mixed, default: () => new Date().toISOString() }
 });
 
 const MediaAssetSchema = new Schema({
@@ -222,6 +224,49 @@ const SocialChatThreadSchema = new Schema({
   updated_at: { type: String, default: '' }
 });
 
+const SocialProfileSchema = new Schema({
+  _id: { type: String, required: true },
+  profile_key: { type: String, required: true, unique: true, index: true },
+  display_name: { type: String, required: true },
+  username: { type: String, required: true, index: true },
+  role: { type: String, default: 'member' },
+  bio: { type: String, default: null },
+  location: { type: String, default: null },
+  avatar_key: { type: String, default: null },
+  post_order: { type: String, default: null },
+  updated_at: { type: String, default: '' }
+});
+
+const SocialFollowSchema = new Schema({
+  _id: { type: String, required: true },
+  follower_key: { type: String, required: true, index: true },
+  following_key: { type: String, required: true, index: true },
+  follower_name: { type: String, default: 'PixLix Member' },
+  following_name: { type: String, default: 'PixLix Member' },
+  created_at: { type: String, default: '' },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
+const CustomerEventInviteSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  event_id: { type: String, required: true, index: true },
+  studio_user_id: { type: String, required: true },
+  customer_user_id: { type: String, required: true, index: true },
+  customer_username: { type: String, required: true },
+  status: { type: String, default: 'pending' },
+  created_at: { type: String, default: '' },
+  updated_at: { type: String, default: '' },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
+const CustomerEventLinkSchema = new Schema({
+  _id: { type: String, required: true },
+  customer_user_id: { type: String, required: true, index: true },
+  event_id: { type: String, required: true, index: true },
+  linked_at: { type: String, default: '' },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -239,6 +284,10 @@ export const AppSettingModel = mongoose.models.AppSetting || mongoose.model('App
 export const SocialMomentModel = mongoose.models.SocialMoment || mongoose.model('SocialMoment', SocialMomentSchema, 'app_social_moments');
 export const SocialMessageModel = mongoose.models.SocialMessage || mongoose.model('SocialMessage', SocialMessageSchema, 'app_social_messages');
 export const SocialChatThreadModel = mongoose.models.SocialChatThread || mongoose.model('SocialChatThread', SocialChatThreadSchema, 'app_social_chat_threads');
+export const SocialProfileModel = mongoose.models.SocialProfile || mongoose.model('SocialProfile', SocialProfileSchema, 'app_social_profiles');
+export const SocialFollowModel = mongoose.models.SocialFollow || mongoose.model('SocialFollow', SocialFollowSchema, 'app_social_follows');
+export const CustomerEventInviteModel = mongoose.models.CustomerEventInvite || mongoose.model('CustomerEventInvite', CustomerEventInviteSchema, 'app_customer_event_invites');
+export const CustomerEventLinkModel = mongoose.models.CustomerEventLink || mongoose.model('CustomerEventLink', CustomerEventLinkSchema, 'app_customer_event_links');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -492,7 +541,7 @@ export async function saveEventCoverToMongo(
 export async function fetchEventCoversFromMongo(): Promise<Array<{ id: string; cover_thumbnail_key?: string }>> {
   if (!isMongoConnected()) return [];
   try {
-    const docs = await EventModel.find({ cover_thumbnail_key: { $exists: true } })
+    const docs = await EventModel.find({ cover_thumbnail_key: { $exists: true }, deleted: { $ne: true } })
       .select('id cover_thumbnail_key')
       .lean<Array<{ id: string; cover_thumbnail_key?: string }>>();
     return docs || [];
@@ -964,5 +1013,332 @@ export async function fetchSocialChatThreadFromMongo(threadKey: string): Promise
     return await SocialChatThreadModel.findById(threadKey).lean<{ chat_mode?: string } | null>();
   } catch {
     return null;
+  }
+}
+
+let droppedLegacyUserEmailIndex = false;
+
+async function ensureUserEmailIndexNotUnique(): Promise<void> {
+  if (droppedLegacyUserEmailIndex || !isMongoConnected()) return;
+  droppedLegacyUserEmailIndex = true;
+  try {
+    await UserModel.collection.dropIndex('email_1');
+  } catch {
+    // Index may not exist or already dropped
+  }
+}
+
+export async function upsertUsersToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  await ensureUserEmailIndexNotUnique();
+  const ops = rows
+    .filter(r => Boolean(r?.id && r?.email && r?.password_hash && r?.role))
+    .map(r => {
+      const fields = {
+        id: r.id,
+        name: r.name || 'PixLix User',
+        email: String(r.email).trim().toLowerCase(),
+        mobile: r.mobile || null,
+        password_hash: r.password_hash,
+        role: r.role,
+        status: r.status || 'active',
+        created_at: r.created_at || new Date().toISOString()
+      };
+      return {
+        updateOne: {
+          filter: { id: r.id },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await UserModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB Users upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchUsersFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await UserModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB Users fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function upsertSocialProfilesToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.profile_key && r?.username))
+    .map(r => {
+      const fields = {
+        _id: r.profile_key,
+        profile_key: r.profile_key,
+        display_name: r.display_name || 'PixLix Member',
+        username: r.username,
+        role: r.role || 'member',
+        bio: r.bio ?? null,
+        location: r.location ?? null,
+        avatar_key: r.avatar_key ?? null,
+        post_order: r.post_order ?? null,
+        updated_at: r.updated_at || new Date().toISOString()
+      };
+      return {
+        updateOne: {
+          filter: { _id: r.profile_key },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await SocialProfileModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB SocialProfiles upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialProfilesFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await SocialProfileModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialProfiles fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function upsertSocialFollowToMongo(row: {
+  follower_key: string;
+  following_key: string;
+  follower_name?: string;
+  following_name?: string;
+  created_at?: string;
+}): Promise<void> {
+  if (!isMongoConnected() || !row?.follower_key || !row?.following_key) return;
+  const id = `${row.follower_key}::${row.following_key}`;
+  try {
+    await SocialFollowModel.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          follower_key: row.follower_key,
+          following_key: row.following_key,
+          follower_name: row.follower_name || 'PixLix Member',
+          following_name: row.following_name || 'PixLix Member',
+          created_at: row.created_at || new Date().toISOString(),
+          deleted: false
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialFollow upsert warning:', err?.message || err);
+  }
+}
+
+export async function markSocialFollowDeletedInMongo(followerKey: string, followingKey: string): Promise<void> {
+  if (!isMongoConnected() || !followerKey || !followingKey) return;
+  const id = `${followerKey}::${followingKey}`;
+  try {
+    await SocialFollowModel.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          follower_key: followerKey,
+          following_key: followingKey,
+          deleted: true
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB SocialFollow delete warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialFollowsFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await SocialFollowModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialFollow fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function upsertEventsToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id && r?.public_event_code && r?.photographer_id))
+    .map(r => {
+      const fields = {
+        id: r.id,
+        public_event_code: r.public_event_code,
+        photographer_id: r.photographer_id,
+        customer_user_id: r.customer_user_id || null,
+        title: r.title || 'Event Gallery',
+        event_date: r.event_date || '',
+        type: r.type || 'Wedding',
+        venue: r.venue || '',
+        status: r.status || 'published',
+        package_id: r.package_id || null,
+        customer_password_hash: r.customer_password_hash || null,
+        custom_password_set: Number(r.custom_password_set || 0),
+        cover_thumbnail_key: r.cover_thumbnail_key || null,
+        retention_until: r.retention_until || null,
+        created_at: r.created_at || new Date().toISOString(),
+        deleted: false
+      };
+      return {
+        updateOne: {
+          filter: { id: r.id },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await EventModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB Events upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchEventsFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await EventModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB Events fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function markEventDeletedInMongo(eventId: string): Promise<void> {
+  if (!isMongoConnected() || !eventId) return;
+  try {
+    await EventModel.findOneAndUpdate(
+      { id: eventId },
+      {
+        $set: { deleted: true },
+        $setOnInsert: {
+          id: eventId,
+          public_event_code: `DEL-${eventId}`,
+          photographer_id: '__deleted__',
+          title: 'Deleted Event',
+          event_date: '1970-01-01',
+          type: 'Wedding'
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB Event delete warning:', err?.message || err);
+  }
+}
+
+export async function upsertCustomerEventInvitesToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id && r?.event_id && r?.customer_user_id))
+    .map(r => {
+      const fields = {
+        id: r.id,
+        event_id: r.event_id,
+        studio_user_id: r.studio_user_id || '',
+        customer_user_id: r.customer_user_id,
+        customer_username: r.customer_username || '',
+        status: r.status || 'pending',
+        created_at: r.created_at || new Date().toISOString(),
+        updated_at: r.updated_at || new Date().toISOString(),
+        deleted: false
+      };
+      return {
+        updateOne: {
+          filter: { id: r.id },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await CustomerEventInviteModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventInvites upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchCustomerEventInvitesFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await CustomerEventInviteModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventInvites fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function markCustomerEventInvitesDeletedInMongo(filter: Record<string, any>): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await CustomerEventInviteModel.updateMany(filter, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventInvites delete warning:', err?.message || err);
+  }
+}
+
+export async function upsertCustomerEventLinksToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.customer_user_id && r?.event_id))
+    .map(r => {
+      const key = `${r.customer_user_id}::${r.event_id}`;
+      const fields = {
+        _id: key,
+        customer_user_id: r.customer_user_id,
+        event_id: r.event_id,
+        linked_at: r.linked_at || new Date().toISOString(),
+        deleted: false
+      };
+      return {
+        updateOne: {
+          filter: { _id: key },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await CustomerEventLinkModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventLinks upsert warning:', err?.message || err);
+  }
+}
+
+export async function markCustomerEventLinksDeletedInMongo(filter: Record<string, any>): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await CustomerEventLinkModel.updateMany(filter, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventLinks delete warning:', err?.message || err);
+  }
+}
+
+export async function fetchCustomerEventLinksFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await CustomerEventLinkModel.find({}).lean();
+  } catch (err: any) {
+    console.warn('MongoDB CustomerEventLinks fetch warning:', err?.message || err);
+    return [];
   }
 }

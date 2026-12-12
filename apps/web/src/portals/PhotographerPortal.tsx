@@ -92,11 +92,11 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       setCustVerifyResult({ status: 'idle' });
       return;
     }
-    setCustVerifyResult({ status: 'checking', message: 'Checking @username...' });
+    setCustVerifyResult({ status: 'checking', message: 'Checking @username, User ID, or Email...' });
     try {
-      const normalized = q.startsWith('@') ? q : `@${q}`;
-      const res = await fetch(`/api/v1/users/verify?query=${encodeURIComponent(normalized)}`, {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await fetch(`/api/v1/users/verify?query=${encodeURIComponent(q)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
       });
       const data = await res.json();
       if (!res.ok || !data.user) throw new Error(data.error || 'User not found');
@@ -134,7 +134,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     if (events.length === 0) setLoadingEvents(true);
     try {
       const res = await fetch('/api/v1/photographer/events', {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
       });
       if (res.ok) {
         const data = await res.json();

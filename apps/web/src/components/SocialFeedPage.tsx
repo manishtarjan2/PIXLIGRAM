@@ -398,8 +398,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     try {
       const headers = { Authorization: `Bearer ${token}` };
       const [evRes, invRes] = await Promise.all([
-        fetch('/api/v1/customer/my-events', { headers }),
-        fetch('/api/v1/customer/event-invites', { headers })
+        fetch('/api/v1/customer/my-events', { headers, cache: 'no-store' }),
+        fetch('/api/v1/customer/event-invites', { headers, cache: 'no-store' })
       ]);
       if (evRes.ok) {
         const rows = await evRes.json();
@@ -592,7 +592,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const params = new URLSearchParams({ viewerKey: myProfileKey });
-      const res = await fetch(`/api/v1/social/profiles?${params.toString()}`, { headers });
+      const res = await fetch(`/api/v1/social/profiles?${params.toString()}`, { headers, cache: 'no-store' });
       const data = await res.json();
       if (Array.isArray(data)) setProfilesList(data);
     } catch {
@@ -803,12 +803,29 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not update follow');
 
-      setPosts(prev =>
-        prev.map(p =>
+      setPosts(prev => {
+        const nextPosts = prev.map(p =>
           p.profileKey === targetKey
             ? { ...p, isFollowingAuthor: data.following, authorFollowersCount: data.followersCount }
             : p
-        )
+        );
+        if (feedScope !== 'following' && feedScope !== 'fitcheck') {
+          writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
+        }
+        return nextPosts;
+      });
+      setLightboxPost((curr: any) =>
+        curr && curr.profileKey === targetKey
+          ? { ...curr, isFollowingAuthor: data.following, authorFollowersCount: data.followersCount }
+          : curr
+      );
+      setChatPartner((curr: any) =>
+        curr && curr.profileKey === targetKey
+          ? { ...curr, isFollowing: data.following, followersCount: data.followersCount }
+          : curr
+      );
+      setNotifications(prev =>
+        prev.map(n => (n.actorKey === targetKey ? { ...n, isFollowingActor: data.following } : n))
       );
       setProfilesList(prev =>
         prev.map(pr =>
@@ -1564,7 +1581,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(
         `/api/v1/social/notifications?viewerKey=${encodeURIComponent(myProfileKey)}`,
-        { headers }
+        { headers, cache: 'no-store' }
       );
       const data = await res.json();
       if (res.ok && Array.isArray(data.items)) {
@@ -1874,6 +1891,23 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }, 5000);
     return () => clearInterval(interval);
   }, [feedScope, activeChatPartnerKey, myProfileKey]);
+
+  useEffect(() => {
+    if (!isLoggedIn || !token) return;
+    const refreshAlerts = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadNotifications(true, feedScope === 'notifications');
+      loadMyEventLinksAndInvites();
+    };
+    const interval = setInterval(refreshAlerts, 15000);
+    window.addEventListener('focus', refreshAlerts);
+    document.addEventListener('visibilitychange', refreshAlerts);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', refreshAlerts);
+      document.removeEventListener('visibilitychange', refreshAlerts);
+    };
+  }, [isLoggedIn, token, myProfileKey, feedScope]);
 
   useEffect(() => {
     if (composerOpen) {

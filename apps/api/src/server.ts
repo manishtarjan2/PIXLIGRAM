@@ -50,6 +50,22 @@ import {
   markSocialMessagesDeletedInMongo,
   upsertSocialChatThreadToMongo,
   fetchSocialChatThreadFromMongo,
+  upsertUsersToMongo,
+  fetchUsersFromMongo,
+  upsertSocialProfilesToMongo,
+  fetchSocialProfilesFromMongo,
+  upsertSocialFollowToMongo,
+  markSocialFollowDeletedInMongo,
+  fetchSocialFollowsFromMongo,
+  upsertEventsToMongo,
+  fetchEventsFromMongo,
+  markEventDeletedInMongo,
+  upsertCustomerEventInvitesToMongo,
+  fetchCustomerEventInvitesFromMongo,
+  markCustomerEventInvitesDeletedInMongo,
+  upsertCustomerEventLinksToMongo,
+  markCustomerEventLinksDeletedInMongo,
+  fetchCustomerEventLinksFromMongo,
   MediaBlobModel,
   MediaChunkModel,
   SqliteSnapshotModel,
@@ -556,7 +572,12 @@ app.post('/api/v1/auth/reset-password', (req: Request, res: Response) => {
   res.json({ success: true, message: 'Password reset successfully! You can now sign in.' });
 });
 
-app.post('/api/v1/auth/login', (req: Request, res: Response) => {
+app.post('/api/v1/auth/login', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileEventsAndInvitesFromMongo()
+  ]);
   const { email, password, expectedRole } = req.body;
   if (!email || !password) {
     return res.status(400).json({ error: 'Email and password required' });
@@ -644,7 +665,12 @@ app.post('/api/v1/auth/login', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/v1/auth/register-customer', (req: Request, res: Response) => {
+app.post('/api/v1/auth/register-customer', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileUsersAndProfilesFromMongo(true),
+    reconcileEventsAndInvitesFromMongo()
+  ]);
   const name = (req.body.name || '').trim();
   const email = (req.body.email || '').trim().toLowerCase();
   const mobile = (req.body.mobile || '').trim();
@@ -686,6 +712,12 @@ app.post('/api/v1/auth/register-customer', (req: Request, res: Response) => {
     VALUES (?, ?, ?, ?, ?, 'customer')
   `).run(userId, name, email, mobile || null, hash);
 
+  const createdUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+  if (createdUser) {
+    await upsertUsersToMongo([createdUser]);
+  }
+  await flushDbSync();
+
   const eventPayload = linkedEvent ? {
     id: linkedEvent.id,
     publicCode: linkedEvent.public_event_code,
@@ -717,7 +749,9 @@ app.post('/api/v1/auth/register-customer', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => {
+app.post('/api/v1/auth/register-photographer', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileUsersAndProfilesFromMongo(true);
   const name = (req.body.name || req.body.owner_name || '').trim();
   const email = (req.body.email || '').trim().toLowerCase();
   const password = req.body.password;
@@ -761,6 +795,12 @@ app.post('/api/v1/auth/register-photographer', (req: Request, res: Response) => 
       VALUES (?, ?, 'verified', ?)
     `).run(userId, studioName, details);
   })();
+
+  const createdStudioUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+  if (createdStudioUser) {
+    await upsertUsersToMongo([createdStudioUser]);
+  }
+  await flushDbSync();
 
   const token = generateToken({ id: userId, name, email, role: 'photographer' });
   res.status(201).json({
@@ -953,6 +993,354 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
   });
 });
 
+let lastUsersProfilesReconcileAt = 0;
+let usersProfilesReconcilePromise: Promise<void> | null = null;
+let seededUsersProfilesToMongo = false;
+
+async function reconcileUsersAndProfilesFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastUsersProfilesReconcileAt < 1500) return;
+  if (usersProfilesReconcilePromise) return usersProfilesReconcilePromise;
+
+  usersProfilesReconcilePromise = (async () => {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected()) return;
+
+      const [cloudUsers, cloudProfiles] = await Promise.all([
+        fetchUsersFromMongo(),
+        fetchSocialProfilesFromMongo()
+      ]);
+
+      const cloudUserIds = new Set<string>();
+      const cloudProfileKeys = new Set<string>();
+
+      const upsertUserStmt = db.prepare(`
+        INSERT INTO users (id, name, email, mobile, password_hash, role, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          email = excluded.email,
+          mobile = excluded.mobile,
+          password_hash = excluded.password_hash,
+          role = excluded.role,
+          status = excluded.status
+      `);
+
+      const upsertProfileStmt = db.prepare(`
+        INSERT INTO social_profiles (profile_key, display_name, username, role, bio, location, avatar_key, post_order, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile_key) DO UPDATE SET
+          display_name = excluded.display_name,
+          username = excluded.username,
+          role = excluded.role,
+          bio = excluded.bio,
+          location = excluded.location,
+          avatar_key = COALESCE(excluded.avatar_key, social_profiles.avatar_key),
+          post_order = COALESCE(excluded.post_order, social_profiles.post_order),
+          updated_at = excluded.updated_at
+        WHERE COALESCE(excluded.updated_at, '') >= COALESCE(social_profiles.updated_at, '')
+      `);
+
+      db.transaction(() => {
+        for (const u of cloudUsers) {
+          if (!u?.id || !u?.email || !u?.password_hash) continue;
+          cloudUserIds.add(u.id);
+          try {
+            const createdStr = u.created_at instanceof Date ? u.created_at.toISOString() : String(u.created_at || new Date().toISOString());
+            upsertUserStmt.run(
+              u.id,
+              u.name || 'PixLix User',
+              String(u.email).trim().toLowerCase(),
+              u.mobile || null,
+              u.password_hash,
+              u.role || 'customer',
+              u.status || 'active',
+              createdStr
+            );
+          } catch { }
+        }
+        for (const sp of cloudProfiles) {
+          if (!sp?.profile_key || !sp?.username) continue;
+          cloudProfileKeys.add(sp.profile_key);
+          try {
+            upsertProfileStmt.run(
+              sp.profile_key,
+              sp.display_name || 'PixLix Member',
+              sp.username,
+              sp.role || 'member',
+              sp.bio ?? null,
+              sp.location ?? null,
+              sp.avatar_key ?? null,
+              sp.post_order ?? null,
+              sp.updated_at || new Date().toISOString()
+            );
+          } catch { }
+        }
+      })();
+
+      if (!seededUsersProfilesToMongo) {
+        seededUsersProfilesToMongo = true;
+        const missingUsers = (db.prepare('SELECT * FROM users').all() as any[]).filter(u => u?.id && !cloudUserIds.has(u.id));
+        const missingProfiles = (db.prepare("SELECT * FROM social_profiles WHERE profile_key NOT LIKE 'own_%' AND profile_key NOT LIKE 'voter_%'").all() as any[])
+          .filter(sp => sp?.profile_key && sp?.username && !cloudProfileKeys.has(sp.profile_key));
+        await Promise.all([
+          missingUsers.length ? upsertUsersToMongo(missingUsers, true) : Promise.resolve(),
+          missingProfiles.length ? upsertSocialProfilesToMongo(missingProfiles, true) : Promise.resolve()
+        ]);
+      }
+
+      lastUsersProfilesReconcileAt = Date.now();
+    } catch (err: any) {
+      console.warn('reconcileUsersAndProfilesFromMongo warning:', err?.message || err);
+    } finally {
+      usersProfilesReconcilePromise = null;
+    }
+  })();
+
+  return usersProfilesReconcilePromise;
+}
+
+let lastFollowsReconcileAt = 0;
+let followsReconcilePromise: Promise<void> | null = null;
+let seededFollowsToMongo = false;
+
+async function reconcileSocialFollowsFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastFollowsReconcileAt < 1500) return;
+  if (followsReconcilePromise) return followsReconcilePromise;
+
+  followsReconcilePromise = (async () => {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected()) return;
+
+      const cloudFollows = await fetchSocialFollowsFromMongo();
+      const cloudMap = new Map<string, any>();
+      for (const f of cloudFollows) {
+        if (f?.follower_key && f?.following_key) {
+          cloudMap.set(`${f.follower_key}::${f.following_key}`, f);
+        }
+      }
+
+      const localFollows = db.prepare('SELECT * FROM social_follows').all() as any[];
+      const localMap = new Map<string, any>();
+      for (const lf of localFollows) {
+        localMap.set(`${lf.follower_key}::${lf.following_key}`, lf);
+      }
+
+      let changed = false;
+      const insStmt = db.prepare(`
+        INSERT OR REPLACE INTO social_follows (follower_key, following_key, follower_name, following_name, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+      const delStmt = db.prepare('DELETE FROM social_follows WHERE follower_key = ? AND following_key = ?');
+
+      db.transaction(() => {
+        for (const f of cloudFollows) {
+          if (!f?.follower_key || !f?.following_key) continue;
+          const k = `${f.follower_key}::${f.following_key}`;
+          const local = localMap.get(k);
+          if (f.deleted) {
+            if (local) {
+              delStmt.run(f.follower_key, f.following_key);
+              changed = true;
+            }
+          } else if (
+            !local ||
+            (local.follower_name || '') !== (f.follower_name || '') ||
+            (local.following_name || '') !== (f.following_name || '')
+          ) {
+            insStmt.run(
+              f.follower_key,
+              f.following_key,
+              f.follower_name || 'PixLix Member',
+              f.following_name || 'PixLix Member',
+              f.created_at || new Date().toISOString()
+            );
+            changed = true;
+          }
+        }
+      })();
+
+      if (!seededFollowsToMongo) {
+        seededFollowsToMongo = true;
+        const missingLocal = localFollows.filter(lf => !cloudMap.has(`${lf.follower_key}::${lf.following_key}`));
+        if (missingLocal.length > 0) {
+          await Promise.all(missingLocal.map(lf => upsertSocialFollowToMongo(lf)));
+        }
+      }
+
+      if (changed) {
+        feedPostsCache.clear();
+        momentsCache.clear();
+      }
+      lastFollowsReconcileAt = Date.now();
+    } catch (err: any) {
+      console.warn('reconcileSocialFollowsFromMongo warning:', err?.message || err);
+    } finally {
+      followsReconcilePromise = null;
+    }
+  })();
+
+  return followsReconcilePromise;
+}
+
+let lastEventsInvitesReconcileAt = 0;
+let eventsInvitesReconcilePromise: Promise<void> | null = null;
+let seededEventsInvitesToMongo = false;
+
+async function reconcileEventsAndInvitesFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastEventsInvitesReconcileAt < 1500) return;
+  if (eventsInvitesReconcilePromise) return eventsInvitesReconcilePromise;
+
+  eventsInvitesReconcilePromise = (async () => {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected()) return;
+
+      const [cloudEvents, cloudInvites, cloudLinks] = await Promise.all([
+        fetchEventsFromMongo(),
+        fetchCustomerEventInvitesFromMongo(),
+        fetchCustomerEventLinksFromMongo()
+      ]);
+
+      const cloudEventIds = new Set<string>();
+      const cloudInviteIds = new Set<string>();
+      const cloudLinkKeys = new Set<string>();
+
+      const upsertEventStmt = db.prepare(`
+        INSERT INTO events (id, public_event_code, photographer_id, customer_user_id, title, event_date, type, venue, status, package_id, customer_password_hash, custom_password_set, cover_thumbnail_key, retention_until, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          public_event_code = excluded.public_event_code,
+          photographer_id = excluded.photographer_id,
+          customer_user_id = COALESCE(excluded.customer_user_id, events.customer_user_id),
+          title = excluded.title,
+          event_date = excluded.event_date,
+          type = excluded.type,
+          venue = excluded.venue,
+          status = excluded.status,
+          package_id = COALESCE(excluded.package_id, events.package_id),
+          customer_password_hash = COALESCE(excluded.customer_password_hash, events.customer_password_hash),
+          custom_password_set = excluded.custom_password_set,
+          cover_thumbnail_key = COALESCE(excluded.cover_thumbnail_key, events.cover_thumbnail_key),
+          retention_until = COALESCE(excluded.retention_until, events.retention_until)
+      `);
+
+      const upsertInviteStmt = db.prepare(`
+        INSERT INTO customer_event_invites (id, event_id, studio_user_id, customer_user_id, customer_username, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          studio_user_id = excluded.studio_user_id,
+          customer_username = excluded.customer_username,
+          status = excluded.status,
+          updated_at = excluded.updated_at
+      `);
+
+      const upsertLinkStmt = db.prepare(`
+        INSERT OR IGNORE INTO customer_event_links (customer_user_id, event_id, linked_at)
+        VALUES (?, ?, ?)
+      `);
+
+      db.transaction(() => {
+        for (const ev of cloudEvents) {
+          if (!ev?.id) continue;
+          cloudEventIds.add(ev.id);
+          if (ev.deleted) {
+            db.prepare('DELETE FROM media_assets WHERE event_id = ?').run(ev.id);
+            db.prepare('DELETE FROM uploader_assignments WHERE event_id = ?').run(ev.id);
+            db.prepare('DELETE FROM guest_shares WHERE event_id = ?').run(ev.id);
+            db.prepare('DELETE FROM customer_event_links WHERE event_id = ?').run(ev.id);
+            db.prepare('DELETE FROM customer_event_invites WHERE event_id = ?').run(ev.id);
+            db.prepare('DELETE FROM events WHERE id = ?').run(ev.id);
+            continue;
+          }
+          try {
+            const createdStr = ev.created_at instanceof Date ? ev.created_at.toISOString() : String(ev.created_at || new Date().toISOString());
+            const retStr = ev.retention_until instanceof Date ? ev.retention_until.toISOString() : (ev.retention_until || null);
+            upsertEventStmt.run(
+              ev.id,
+              ev.public_event_code || ev.id,
+              ev.photographer_id || '',
+              ev.customer_user_id || null,
+              ev.title || 'Event Gallery',
+              ev.event_date || '',
+              ev.type || 'Wedding',
+              ev.venue || '',
+              ev.status || 'published',
+              ev.package_id || null,
+              ev.customer_password_hash || null,
+              Number(ev.custom_password_set || 0),
+              ev.cover_thumbnail_key || null,
+              retStr,
+              createdStr
+            );
+          } catch { }
+        }
+
+        for (const inv of cloudInvites) {
+          if (!inv?.id) continue;
+          cloudInviteIds.add(inv.id);
+          if (inv.deleted) {
+            db.prepare('DELETE FROM customer_event_invites WHERE id = ?').run(inv.id);
+            continue;
+          }
+          try {
+            db.prepare('DELETE FROM customer_event_invites WHERE event_id = ? AND customer_user_id = ? AND id != ?')
+              .run(inv.event_id, inv.customer_user_id, inv.id);
+            upsertInviteStmt.run(
+              inv.id,
+              inv.event_id,
+              inv.studio_user_id || '',
+              inv.customer_user_id,
+              inv.customer_username || '',
+              inv.status || 'pending',
+              inv.created_at || new Date().toISOString(),
+              inv.updated_at || new Date().toISOString()
+            );
+          } catch { }
+        }
+
+        for (const lnk of cloudLinks) {
+          if (!lnk?.customer_user_id || !lnk?.event_id) continue;
+          cloudLinkKeys.add(`${lnk.customer_user_id}::${lnk.event_id}`);
+          if (lnk.deleted) {
+            db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?')
+              .run(lnk.customer_user_id, lnk.event_id);
+            continue;
+          }
+          try {
+            upsertLinkStmt.run(lnk.customer_user_id, lnk.event_id, lnk.linked_at || new Date().toISOString());
+          } catch { }
+        }
+      })();
+
+      if (!seededEventsInvitesToMongo) {
+        seededEventsInvitesToMongo = true;
+        const missingEvents = (db.prepare('SELECT * FROM events').all() as any[]).filter(e => e?.id && !cloudEventIds.has(e.id));
+        const missingInvites = (db.prepare('SELECT * FROM customer_event_invites').all() as any[]).filter(i => i?.id && !cloudInviteIds.has(i.id));
+        const missingLinks = (db.prepare('SELECT * FROM customer_event_links').all() as any[])
+          .filter(l => l?.customer_user_id && l?.event_id && !cloudLinkKeys.has(`${l.customer_user_id}::${l.event_id}`));
+        await Promise.all([
+          missingEvents.length ? upsertEventsToMongo(missingEvents, true) : Promise.resolve(),
+          missingInvites.length ? upsertCustomerEventInvitesToMongo(missingInvites, true) : Promise.resolve(),
+          missingLinks.length ? upsertCustomerEventLinksToMongo(missingLinks, true) : Promise.resolve()
+        ]);
+      }
+
+      lastEventsInvitesReconcileAt = Date.now();
+    } catch (err: any) {
+      console.warn('reconcileEventsAndInvitesFromMongo warning:', err?.message || err);
+    } finally {
+      eventsInvitesReconcilePromise = null;
+    }
+  })();
+
+  return eventsInvitesReconcilePromise;
+}
+
 function findUserByUsernameHandle(rawHandle: string): { id: string; name: string; email: string; role: string; username: string } | null {
   const clean = String(rawHandle || '').trim();
   if (!clean) return null;
@@ -960,18 +1348,22 @@ function findUserByUsernameHandle(rawHandle: string): { id: string; name: string
   const withAt = normalized.startsWith('@') ? normalized : `@${normalized}`;
 
   const direct = db.prepare(`
-    SELECT u.id, u.name, u.email, u.role, u.status, sp.username
+    SELECT sp.profile_key, sp.display_name, sp.role as sp_role, sp.username,
+      u.id as user_id, u.name as user_name, u.email, u.role as user_role, u.status
     FROM social_profiles sp
-    JOIN users u ON u.id = sp.profile_key
+    LEFT JOIN users u ON u.id = sp.profile_key
     WHERE LOWER(sp.username) = ?
+      AND sp.profile_key NOT LIKE 'own_%'
+      AND sp.profile_key NOT LIKE 'voter_%'
     LIMIT 1
   `).get(withAt) as any;
   if (direct && direct.status !== 'suspended') {
+    const resolvedId = direct.user_id || direct.profile_key;
     return {
-      id: direct.id,
-      name: direct.name,
-      email: direct.email,
-      role: direct.role,
+      id: resolvedId,
+      name: direct.user_name || direct.display_name || 'PixLix Member',
+      email: direct.email || `${resolvedId}@pixligram.com`,
+      role: direct.user_role || direct.sp_role || 'customer',
       username: direct.username
     };
   }
@@ -984,17 +1376,38 @@ function findUserByUsernameHandle(rawHandle: string): { id: string; name: string
   `).all() as any[];
 
   const matched = allUsers.find(u => {
-    const resolved = (u.username || buildUniqueHandleFromName(u.name, u.id)).toLowerCase();
-    return resolved === withAt;
+    const uniqueResolved = (u.username || buildUniqueHandleFromName(u.name, u.id)).toLowerCase();
+    const baseResolved = buildHandleFromName(u.name).toLowerCase();
+    return uniqueResolved === withAt || baseResolved === withAt;
   });
-  if (!matched) return null;
-  return {
-    id: matched.id,
-    name: matched.name,
-    email: matched.email,
-    role: matched.role,
-    username: matched.username || buildUniqueHandleFromName(matched.name, matched.id)
-  };
+  if (matched) {
+    return {
+      id: matched.id,
+      name: matched.name,
+      email: matched.email,
+      role: matched.role,
+      username: matched.username || buildUniqueHandleFromName(matched.name, matched.id)
+    };
+  }
+
+  const directUser = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, u.status, sp.username
+    FROM users u
+    LEFT JOIN social_profiles sp ON sp.profile_key = u.id
+    WHERE (u.id = ? OR LOWER(u.email) = ?) AND u.status != 'suspended'
+    LIMIT 1
+  `).get(clean, normalized) as any;
+  if (directUser) {
+    return {
+      id: directUser.id,
+      name: directUser.name,
+      email: directUser.email,
+      role: directUser.role,
+      username: directUser.username || buildUniqueHandleFromName(directUser.name, directUser.id)
+    };
+  }
+
+  return null;
 }
 
 function attachEventInviteMeta(ev: any) {
@@ -1057,7 +1470,13 @@ function computeEventValidity(evt: {
 }
 
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
-  await reconcileEventMediaFromMongo();
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventMediaFromMongo(),
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo()
+  ]);
+  res.setHeader('Cache-Control', 'no-store');
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       p.storage_quota_gb as package_storage_gb, p.file_limit as package_file_limit, p.retention_days as package_retention_days,
@@ -1084,7 +1503,9 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
   }));
 });
 
-app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographer'), (req: Request, res: Response) => {
+app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographer'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileUsersAndProfilesFromMongo(true);
   const { title, event_date, type, venue, customer_name, customer_email, customer_username, customer_password, package_id } = req.body;
   if (!title || !event_date || !package_id) {
     return res.status(400).json({ error: 'Title, date, and package are required' });
@@ -1108,6 +1529,7 @@ app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographe
 
   // Create customer account or link
   let customerUserId = null;
+  let createdCustomerUserRow: any = null;
   if (customer_email) {
     const cleanCustEmail = customer_email.trim().toLowerCase();
     let existingCust = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND role = 'customer'").get(cleanCustEmail) as any;
@@ -1117,6 +1539,7 @@ app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographe
         INSERT INTO users (id, name, email, password_hash, role)
         VALUES (?, ?, ?, ?, 'customer')
       `).run(customerUserId, (customer_name || 'Event Customer').trim(), cleanCustEmail, custHash);
+      createdCustomerUserRow = db.prepare('SELECT * FROM users WHERE id = ?').get(customerUserId);
     } else {
       customerUserId = existingCust.id;
     }
@@ -1127,16 +1550,27 @@ app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographe
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)
   `).run(eventId, publicCode, req.user!.id, customerUserId, title.trim(), event_date, type || 'Wedding', (venue || '').trim(), package_id, custHash, customPasswordSet);
 
+  let createdInviteRow: any = null;
   if (invitedUser) {
     const invId = `evinv_${uuidv4().slice(0, 8)}`;
     db.prepare(`
       INSERT INTO customer_event_invites (id, event_id, studio_user_id, customer_user_id, customer_username, status)
       VALUES (?, ?, ?, ?, ?, 'pending')
     `).run(invId, eventId, req.user!.id, invitedUser.id, invitedUser.username);
+    createdInviteRow = db.prepare('SELECT * FROM customer_event_invites WHERE id = ?').get(invId);
   }
 
   // Automatically create pending hosting package order (SRS 6.1)
   const order = PaymentService.createPackageOrder(req.user!.id, eventId, package_id);
+
+  const createdEventRow = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  await Promise.all([
+    createdCustomerUserRow ? upsertUsersToMongo([createdCustomerUserRow]) : Promise.resolve(),
+    createdEventRow ? upsertEventsToMongo([createdEventRow]) : Promise.resolve(),
+    createdInviteRow ? upsertCustomerEventInvitesToMongo([createdInviteRow]) : Promise.resolve(),
+    bumpNamespaceVersion('events')
+  ]);
+  await flushDbSync();
 
   res.status(201).json({
     eventId,
@@ -1147,18 +1581,29 @@ app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographe
   });
 });
 
-app.post('/api/v1/photographer/events/:id/publish', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.post('/api/v1/photographer/events/:id/publish', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileEventsAndInvitesFromMongo(true);
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
 
   // Update status to published
   db.prepare(`UPDATE events SET status = 'published' WHERE id = ?`).run(event.id);
+  const updatedRow = db.prepare('SELECT * FROM events WHERE id = ?').get(event.id) as any;
+  if (updatedRow) await upsertEventsToMongo([updatedRow]);
+  await bumpNamespaceVersion('events');
+  await flushDbSync();
 
   res.json({ success: true, status: 'published', publicCode: event.public_event_code });
 });
 
 // Update / Edit Event Details (Studio & Admin)
 app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo(true)
+  ]);
   const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
@@ -1242,18 +1687,29 @@ app.patch('/api/v1/photographer/events/:id', authMiddleware, requireRole('photog
             WHERE id = ?
           `).run(invitedUser.username, event.photographer_id, existingInv.id);
         }
+        const invRow = db.prepare('SELECT * FROM customer_event_invites WHERE id = ?').get(existingInv.id);
+        if (invRow) await upsertCustomerEventInvitesToMongo([invRow]);
       } else {
         db.prepare(`DELETE FROM customer_event_invites WHERE event_id = ? AND status = 'pending'`).run(eventId);
+        await markCustomerEventInvitesDeletedInMongo({ event_id: eventId, status: 'pending' });
         const invId = `evinv_${uuidv4().slice(0, 8)}`;
         db.prepare(`
           INSERT INTO customer_event_invites (id, event_id, studio_user_id, customer_user_id, customer_username, status)
           VALUES (?, ?, ?, ?, ?, 'pending')
         `).run(invId, eventId, event.photographer_id, invitedUser.id, invitedUser.username);
+        const invRow = db.prepare('SELECT * FROM customer_event_invites WHERE id = ?').get(invId);
+        if (invRow) await upsertCustomerEventInvitesToMongo([invRow]);
       }
     } else {
       db.prepare(`DELETE FROM customer_event_invites WHERE event_id = ? AND status != 'accepted'`).run(eventId);
+      await markCustomerEventInvitesDeletedInMongo({ event_id: eventId, status: { $ne: 'accepted' } });
     }
   }
+
+  const rawUpdatedEvent = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+  if (rawUpdatedEvent) await upsertEventsToMongo([rawUpdatedEvent]);
+  await bumpNamespaceVersion('events');
+  await flushDbSync();
 
   const updatedEvent = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
@@ -1548,7 +2004,9 @@ function resolveStreamFile(media: {
 
 // Delete Entire Event & Media Assets (Studio & Admin)
 app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const eventId = String(req.params.id || '');
+  await reconcileEventsAndInvitesFromMongo(true);
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
   if (event.photographer_id !== req.user!.id && req.user!.role !== 'admin') {
@@ -1572,12 +2030,20 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
     db.prepare('DELETE FROM media_assets WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM uploader_assignments WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM guest_shares WHERE event_id = ?').run(eventId);
+    db.prepare('DELETE FROM customer_event_invites WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM customer_event_links WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
   })();
 
-  await markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals);
-  await markGuestSharesDeletedInMongo({ event_id: eventId });
+  await Promise.all([
+    markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals),
+    markGuestSharesDeletedInMongo({ event_id: eventId }),
+    markEventDeletedInMongo(eventId),
+    markCustomerEventInvitesDeletedInMongo({ event_id: eventId }),
+    markCustomerEventLinksDeletedInMongo({ event_id: eventId }),
+    bumpNamespaceVersion('events')
+  ]);
+  await flushDbSync();
 
   res.json({ success: true, message: 'Event and all stored media deleted successfully' });
 });
@@ -1713,14 +2179,17 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
 });
 
 // Verify Any Registered User by User ID, @Username Handle, or Email (before assigning to an event)
-app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileUsersAndProfilesFromMongo(true);
+  res.setHeader('Cache-Control', 'no-store');
   const rawQuery = String(req.query.query || '').trim();
   if (!rawQuery) return res.status(400).json({ error: 'Enter a User ID, @username, or Email to verify' });
 
   const cleanLower = rawQuery.toLowerCase();
   const handleNormalized = cleanLower.startsWith('@') ? cleanLower : `@${cleanLower}`;
 
-  // 1. Direct User ID match
+  // 1. Direct User ID match (registered users or active social member profiles)
   let matches = db.prepare(`
     SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
     FROM users u
@@ -1728,13 +2197,29 @@ app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'adm
     WHERE u.id = ?
   `).all(rawQuery) as any[];
 
-  // 2. Pixligram @username match (saved in social_profiles OR default unique handle of user)
+  if (matches.length === 0 && !rawQuery.startsWith('own_') && !rawQuery.startsWith('voter_')) {
+    matches = db.prepare(`
+      SELECT sp.profile_key as id, sp.display_name as name, '' as email, sp.role, 'active' as status, sp.username, sp.avatar_key
+      FROM social_profiles sp
+      WHERE sp.profile_key = ?
+    `).all(rawQuery) as any[];
+  }
+
+  // 2. Pixligram @username match (saved in social_profiles with LEFT JOIN users OR derived handle of user)
   if (matches.length === 0) {
     matches = db.prepare(`
-      SELECT u.id, u.name, u.email, u.role, u.status, sp.username, sp.avatar_key
+      SELECT sp.profile_key as id,
+        COALESCE(u.name, sp.display_name, 'PixLix Member') as name,
+        COALESCE(u.email, '') as email,
+        COALESCE(u.role, sp.role, 'customer') as role,
+        COALESCE(u.status, 'active') as status,
+        sp.username,
+        sp.avatar_key
       FROM social_profiles sp
-      JOIN users u ON u.id = sp.profile_key
+      LEFT JOIN users u ON u.id = sp.profile_key
       WHERE LOWER(sp.username) = ?
+        AND sp.profile_key NOT LIKE 'own_%'
+        AND sp.profile_key NOT LIKE 'voter_%'
     `).all(handleNormalized) as any[];
 
     if (matches.length === 0) {
@@ -1744,7 +2229,8 @@ app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'adm
         LEFT JOIN social_profiles sp ON sp.profile_key = u.id
       `).all() as any[];
       matches = allUsers.filter(u =>
-        (u.username || buildHandleFromName(u.name)).toLowerCase() === handleNormalized
+        (u.username || buildUniqueHandleFromName(u.name, u.id)).toLowerCase() === handleNormalized ||
+        buildHandleFromName(u.name).toLowerCase() === handleNormalized
       );
     }
   }
@@ -1766,7 +2252,7 @@ app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'adm
   const formatted = matches.map(m => ({
     id: m.id,
     name: m.name,
-    email: m.email,
+    email: m.email || `${m.id}@pixligram.com`,
     role: m.role,
     status: m.status,
     username: m.username || buildUniqueHandleFromName(m.name, m.id),
@@ -1777,7 +2263,12 @@ app.get('/api/v1/users/verify', authMiddleware, requireRole('photographer', 'adm
 });
 
 // Assign Any Verified User (or Cameraman Email) to an Event (SRS 4.3, 4.4)
-app.post('/api/v1/photographer/events/:id/assign-uploader', authMiddleware, requireRole('photographer', 'admin'), (req: Request, res: Response) => {
+app.post('/api/v1/photographer/events/:id/assign-uploader', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo(true)
+  ]);
   const { userId, uploaderEmail, cameramanName, cameramanPassword } = req.body;
   const event = req.user!.role === 'admin'
     ? db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id)
@@ -1812,6 +2303,9 @@ app.post('/api/v1/photographer/events/:id/assign-uploader', authMiddleware, requ
         INSERT INTO users (id, name, email, password_hash, role, status)
         VALUES (?, ?, ?, ?, 'uploader', 'active')
       `).run(newId, camName, normalized, hash);
+      const createdCamRow = db.prepare('SELECT * FROM users WHERE id = ?').get(newId);
+      if (createdCamRow) await upsertUsersToMongo([createdCamRow]);
+      await flushDbSync();
       targetUser = { id: newId, name: camName, email: normalized, role: 'uploader' };
     }
   }
@@ -2590,7 +3084,12 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
 
 // List Linked Events for Signed-In User Account (Customer or Creator invited via @username)
 app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'photographer', 'uploader', 'admin'), async (req: Request, res: Response) => {
-  await reconcileEventMediaFromMongo();
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventMediaFromMongo(),
+    reconcileEventsAndInvitesFromMongo(true)
+  ]);
+  res.setHeader('Cache-Control', 'no-store');
   const userId = req.user!.id;
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.retention_days as package_retention_days, p.storage_quota_gb as package_storage_gb,
@@ -2631,7 +3130,14 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
 });
 
 // List Pending Event Gallery Invitations Sent via @username
-app.get('/api/v1/customer/event-invites', authMiddleware, (req: Request, res: Response) => {
+app.get('/api/v1/customer/event-invites', authMiddleware, async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileEventMediaFromMongo()
+  ]);
+  res.setHeader('Cache-Control', 'no-store');
   const rows = db.prepare(`
     SELECT cei.*, e.public_event_code, e.title, e.event_date, e.venue, e.status as event_status,
       u.name as studio_owner_name, pp.studio_name, sp.username as studio_username,
@@ -2665,7 +3171,9 @@ app.get('/api/v1/customer/event-invites', authMiddleware, (req: Request, res: Re
 });
 
 // Respond to a Studio @username Event Link Invitation (Accept / Decline)
-app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, (req: Request, res: Response) => {
+app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileEventsAndInvitesFromMongo(true);
   const eventId = String(req.params.eventId || '').trim();
   const action = req.body.action === 'accept' ? 'accepted' : req.body.action === 'decline' ? 'declined' : '';
   if (!action) return res.status(400).json({ error: 'action must be accept or decline' });
@@ -2697,6 +3205,21 @@ app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, (req
     }
   }
 
+  const updatedInvite = db.prepare('SELECT * FROM customer_event_invites WHERE id = ?').get(invite.id);
+  const updatedLink = action === 'accepted'
+    ? db.prepare('SELECT * FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').get(req.user!.id, event.id)
+    : null;
+  const updatedEventRow = action === 'accepted' && !event.customer_user_id
+    ? db.prepare('SELECT * FROM events WHERE id = ?').get(event.id)
+    : null;
+  await Promise.all([
+    updatedInvite ? upsertCustomerEventInvitesToMongo([updatedInvite]) : Promise.resolve(),
+    updatedLink ? upsertCustomerEventLinksToMongo([updatedLink]) : Promise.resolve(),
+    updatedEventRow ? upsertEventsToMongo([updatedEventRow]) : Promise.resolve(),
+    bumpNamespaceVersion('events')
+  ]);
+  await flushDbSync();
+
   res.json({
     success: true,
     status: action,
@@ -2712,7 +3235,9 @@ app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, (req
 });
 
 // Link an Event Gallery to Signed-In Customer Account
-app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 'admin'), (req: Request, res: Response) => {
+app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileEventsAndInvitesFromMongo(true);
   const { eventCode, password } = req.body;
   if (!eventCode || !String(eventCode).trim()) {
     return res.status(400).json({ error: 'Event Code is required' });
@@ -2738,6 +3263,10 @@ app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 
     VALUES (?, ?)
   `).run(req.user!.id, event.id);
 
+  const linkRow = db.prepare('SELECT * FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').get(req.user!.id, event.id);
+  if (linkRow) await upsertCustomerEventLinksToMongo([linkRow]);
+  await flushDbSync();
+
   res.status(201).json({
     success: true,
     message: `Gallery "${event.title}" linked to your account.`,
@@ -2753,8 +3282,12 @@ app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 
 });
 
 // Unlink an Event Gallery from Signed-In Customer Account
-app.delete('/api/v1/customer/link-event/:eventId', authMiddleware, requireRole('customer', 'admin'), (req: Request, res: Response) => {
-  db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').run(req.user!.id, req.params.eventId);
+app.delete('/api/v1/customer/link-event/:eventId', authMiddleware, requireRole('customer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const eventId = String(req.params.eventId || '');
+  db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').run(req.user!.id, eventId);
+  await markCustomerEventLinksDeletedInMongo({ customer_user_id: req.user!.id, event_id: eventId });
+  await flushDbSync();
   res.json({ success: true });
 });
 
@@ -3300,7 +3833,9 @@ app.get('/api/v1/admin/dashboard', authMiddleware, requireRole('admin'), async (
       await Promise.race([
         Promise.all([
           syncLatestFromMongoIfNewer(false),
-          reconcileGuestSharesFromMongo()
+          reconcileGuestSharesFromMongo(),
+          reconcileUsersAndProfilesFromMongo(),
+          reconcileEventsAndInvitesFromMongo()
         ]),
         new Promise(resolve => setTimeout(resolve, 2500))
       ]);
@@ -3532,6 +4067,9 @@ app.post('/api/v1/admin/users', authMiddleware, requireRole('admin'), async (req
     }
   })();
 
+  const createdAdminUserRow = db.prepare('SELECT * FROM users WHERE id = ?').get(newId);
+  if (createdAdminUserRow) await upsertUsersToMongo([createdAdminUserRow]);
+
   logAdminAudit(req.user!.id, 'USER_CREATED_BY_ADMIN', 'USER', newId, `Created ${role} account ${name} (${email})`);
   await flushDbSync();
   res.status(201).json({ success: true, id: newId });
@@ -3551,6 +4089,8 @@ app.patch('/api/v1/admin/users/:id/status', authMiddleware, requireRole('admin')
   if (!target) return res.status(404).json({ error: 'User not found' });
 
   db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, targetId);
+  const updatedStatusUserRow = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId);
+  if (updatedStatusUserRow) await upsertUsersToMongo([updatedStatusUserRow]);
   logAdminAudit(req.user!.id, 'USER_STATUS_CHANGE', 'USER', targetId, `${target.name} (${target.role}) status updated to ${status}`);
   await flushDbSync();
   res.json({ success: true, status });
@@ -3620,6 +4160,9 @@ app.patch('/api/v1/admin/users/:id', authMiddleware, requireRole('admin'), async
   if (reasons.length === 0) {
     return res.status(400).json({ error: 'No valid fields provided to update' });
   }
+
+  const updatedAdminUserRow = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId);
+  if (updatedAdminUserRow) await upsertUsersToMongo([updatedAdminUserRow]);
 
   logAdminAudit(req.user!.id, 'USER_ADMIN_UPDATE', 'USER', targetId, `Updated ${user.email}: ${reasons.join(', ')}`);
   await flushDbSync();
@@ -5196,7 +5739,7 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
   const socVer = await getNamespaceVersion('social');
   const redisKey = `pix:feed:v${socVer}:${feedTab}:${viewerKey || 'anon'}:${voterKey || 'anon'}:${limit}:${offset}`;
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', tokenUser ? 'private, no-cache' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+  res.setHeader('Cache-Control', (tokenUser || viewerKey) ? 'private, no-store' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
 
   const hit = await cacheGetString(redisKey);
   if (hit) {
@@ -5204,7 +5747,11 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
-  await reconcileSocialTombstonesFromMongo();
+  await Promise.all([
+    reconcileSocialTombstonesFromMongo(),
+    reconcileSocialFollowsFromMongo(),
+    reconcileUsersAndProfilesFromMongo()
+  ]);
   const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   await cacheSetString(redisKey, result.json, 20);
   res.setHeader('X-Pixlix-Cache', 'MISS');
@@ -5223,7 +5770,7 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
   const socVer = await getNamespaceVersion('social');
   const redisKey = `pix:boot:v${socVer}:${feedTab}:${viewerKey || 'anon'}:${voterKey || 'anon'}:${limit}:${offset}`;
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', tokenUser ? 'private, no-cache' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
+  res.setHeader('Cache-Control', (tokenUser || viewerKey) ? 'private, no-store' : 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
 
   const hit = await cacheGetString(redisKey);
   if (hit) {
@@ -5231,7 +5778,11 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
-  await reconcileSocialTombstonesFromMongo();
+  await Promise.all([
+    reconcileSocialTombstonesFromMongo(),
+    reconcileSocialFollowsFromMongo(),
+    reconcileUsersAndProfilesFromMongo()
+  ]);
   const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
   const payload = `{"posts":${postsResult.json},"moments":${momentsResult.json}}`;
@@ -6290,7 +6841,12 @@ app.delete('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
 });
 
 // Toggle Follow / Unfollow a Creator Profile
-app.post('/api/v1/social/follow', (req: Request, res: Response) => {
+app.post('/api/v1/social/follow', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileSocialFollowsFromMongo(),
+    reconcileUsersAndProfilesFromMongo()
+  ]);
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.followerKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
   const tokenUser = resolved.tokenUser;
@@ -6311,30 +6867,56 @@ app.post('/api/v1/social/follow', (req: Request, res: Response) => {
     VALUES (?, ?, ?, ?)
   `).run(followerKey, followerName, buildUniqueHandleFromName(followerName, followerKey), tokenUser?.role || 'member');
 
+  const followerProfile = db.prepare('SELECT * FROM social_profiles WHERE profile_key = ?').get(followerKey);
+
   const existing = db.prepare('SELECT 1 FROM social_follows WHERE follower_key = ? AND following_key = ?').get(followerKey, targetKey);
   let following = false;
   if (existing) {
     db.prepare('DELETE FROM social_follows WHERE follower_key = ? AND following_key = ?').run(followerKey, targetKey);
     following = false;
+    await markSocialFollowDeletedInMongo(followerKey, targetKey);
   } else {
+    const createdAtIso = new Date().toISOString();
     db.prepare(`
-      INSERT OR REPLACE INTO social_follows (follower_key, following_key, follower_name, following_name)
-      VALUES (?, ?, ?, ?)
-    `).run(followerKey, targetKey, followerName, targetName);
+      INSERT OR REPLACE INTO social_follows (follower_key, following_key, follower_name, following_name, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(followerKey, targetKey, followerName, targetName, createdAtIso);
     following = true;
+    await upsertSocialFollowToMongo({
+      follower_key: followerKey,
+      following_key: targetKey,
+      follower_name: followerName,
+      following_name: targetName,
+      created_at: createdAtIso
+    });
   }
+
+  if (followerProfile && !followerKey.startsWith('own_') && !followerKey.startsWith('voter_')) {
+    await upsertSocialProfilesToMongo([followerProfile], true);
+  }
+
+  feedPostsCache.clear();
+  momentsCache.clear();
+  await bumpNamespaceVersion('social');
+  await flushDbSync();
 
   const followersCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE following_key = ?').get(targetKey) as { cnt: number })?.cnt || 0;
   const followingCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE follower_key = ?').get(targetKey) as { cnt: number })?.cnt || 0;
   const myFollowingCount = (db.prepare('SELECT COUNT(*) as cnt FROM social_follows WHERE follower_key = ?').get(followerKey) as { cnt: number })?.cnt || 0;
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ following, followersCount, followingCount, myFollowingCount });
 });
 
 // List Community Profiles & Creators
-app.get('/api/v1/social/profiles', (req: Request, res: Response) => {
+app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileSocialFollowsFromMongo()
+  ]);
   const tokenUser = extractTokenUser(req);
-  const viewerKey = String(tokenUser?.id || '').trim();
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   const search = String(req.query.q || '').trim().toLowerCase();
 
   const keys = new Set<string>();
@@ -6383,12 +6965,19 @@ app.get('/api/v1/social/profiles', (req: Request, res: Response) => {
     })
     .sort((a, b) => (b.postsCount - a.postsCount) || (b.followersCount - a.followersCount));
 
+  res.setHeader('Cache-Control', 'no-store');
   res.json(profiles);
 });
 
 // Get Full Profile (Details, Posts, Followers, Following)
 app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Response) => {
-  await reconcileSocialTombstonesFromMongo();
+  await ensureAppReady();
+  await Promise.all([
+    reconcileSocialTombstonesFromMongo(),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileSocialFollowsFromMongo(),
+    reconcileEventsAndInvitesFromMongo()
+  ]);
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || '').trim();
   const targetKey = decodeURIComponent(String(req.params.profileKey || '')).trim();
@@ -6583,7 +7172,9 @@ app.put('/api/v1/social/profile/arrange', (req: Request, res: Response) => {
 });
 
 // Check Live Username Availability (@handle uniqueness)
-app.get('/api/v1/social/username-check', (req: Request, res: Response) => {
+app.get('/api/v1/social/username-check', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileUsersAndProfilesFromMongo();
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   const normalized = normalizeRequestedHandle(String(req.query.username || ''));
@@ -6611,7 +7202,9 @@ app.get('/api/v1/social/username-check', (req: Request, res: Response) => {
 });
 
 // Create / Update Own Social Profile (Enforces Unique @Username)
-app.put('/api/v1/social/profile', (req: Request, res: Response) => {
+app.put('/api/v1/social/profile', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await reconcileUsersAndProfilesFromMongo();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'You can only edit your own profile' });
   const tokenUser = resolved.tokenUser;
@@ -6663,6 +7256,15 @@ app.put('/api/v1/social/profile', (req: Request, res: Response) => {
     }
   })();
 
+  const savedProfileRow = db.prepare('SELECT * FROM social_profiles WHERE profile_key = ?').get(profileKey) as any;
+  if (savedProfileRow && !profileKey.startsWith('own_') && !profileKey.startsWith('voter_')) {
+    await upsertSocialProfilesToMongo([savedProfileRow]);
+  }
+  feedPostsCache.clear();
+  momentsCache.clear();
+  await bumpNamespaceVersion('social');
+  await flushDbSync();
+
   const updated = resolveSocialProfileSummary(profileKey, profileKey);
   res.json({
     ...updated,
@@ -6697,6 +7299,14 @@ app.post('/api/v1/social/profile/avatar', upload.single('avatar'), async (req: R
         avatar_key = excluded.avatar_key,
         updated_at = CURRENT_TIMESTAMP
     `).run(profileKey, displayName, buildUniqueHandleFromName(displayName, profileKey), tokenUser?.role || 'member', avatarKey);
+
+    const savedAvatarProfile = db.prepare('SELECT * FROM social_profiles WHERE profile_key = ?').get(profileKey);
+    if (savedAvatarProfile && !profileKey.startsWith('own_') && !profileKey.startsWith('voter_')) {
+      await upsertSocialProfilesToMongo([savedAvatarProfile]);
+    }
+    feedPostsCache.clear();
+    await bumpNamespaceVersion('social');
+    await flushDbSync();
 
     const updated = resolveSocialProfileSummary(profileKey, profileKey);
     res.json({
@@ -8244,8 +8854,16 @@ app.post('/api/v1/social/fusions/:postId/respond', (req: Request, res: Response)
   res.json({ success: true, status: action, post: updatedPost });
 });
 
-// Get Live Social Notifications (Follows, Post Likes, Comments, Moment Views, Pings, Fusion Invites)
-app.get('/api/v1/social/notifications', (req: Request, res: Response) => {
+// Get Live Social Notifications (Follows, Post Likes, Comments, Moment Views, Pings, Fusion Invites, Event Invites)
+app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileSocialFollowsFromMongo(),
+    reconcileSocialTombstonesFromMongo()
+  ]);
+  res.setHeader('Cache-Control', 'no-store');
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   if (!viewerKey) {
@@ -8479,11 +9097,13 @@ app.get('/api/v1/social/notifications', (req: Request, res: Response) => {
   items.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
   const sliced = items.slice(0, 50);
   const unreadCount = sliced.filter(i => i.unread).length;
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ items: sliced, unreadCount, lastSeenAt: readRow?.last_seen_at || null });
 });
 
 // Mark Social Notifications as Seen
-app.post('/api/v1/social/notifications/read', (req: Request, res: Response) => {
+app.post('/api/v1/social/notifications/read', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.viewerKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'Authentication required' });
   const viewerKey = resolved.key || '';
@@ -8494,6 +9114,7 @@ app.post('/api/v1/social/notifications/read', (req: Request, res: Response) => {
     VALUES (?, CURRENT_TIMESTAMP)
     ON CONFLICT(viewer_key) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP
   `).run(viewerKey);
+  await flushDbSync();
   res.json({ success: true });
 });
 
