@@ -7932,6 +7932,7 @@ function syncPingCallDocToSqlite(doc: any): any {
         caller_ice, callee_ice, caller_name, callee_name, started_at, answered_at, ended_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        call_type = excluded.call_type,
         status = excluded.status,
         offer_sdp = COALESCE(excluded.offer_sdp, ping_calls.offer_sdp),
         answer_sdp = COALESCE(excluded.answer_sdp, ping_calls.answer_sdp),
@@ -8147,17 +8148,22 @@ app.post('/api/v1/social/calls/:callId/signal', authMiddleware, async (req: Requ
   const isCaller = row.caller_key === userId;
   const offerSdp = req.body.offerSdp;
   const answerSdp = req.body.answerSdp;
+  const requestedCallType = req.body.callType === 'video' ? 'video' : req.body.callType === 'audio' ? 'audio' : null;
   const incomingCandidates = Array.isArray(req.body.candidates)
     ? req.body.candidates.filter(Boolean)
     : req.body.candidate
       ? [req.body.candidate]
       : [];
 
-  if (!incomingCandidates.length && !offerSdp && !answerSdp) {
-    return res.status(400).json({ error: 'ICE candidate or SDP is required' });
+  if (!incomingCandidates.length && !offerSdp && !answerSdp && !requestedCallType) {
+    return res.status(400).json({ error: 'ICE candidate, SDP, or callType is required' });
   }
 
   const nowIso = new Date().toISOString();
+  if (requestedCallType) {
+    db.prepare(`UPDATE ping_calls SET call_type = ?, updated_at = ? WHERE id = ?`).run(requestedCallType, nowIso, row.id);
+    await updatePingCallInMongo(row.id, { call_type: requestedCallType });
+  }
   if (offerSdp && isCaller) {
     const offerStr = JSON.stringify(offerSdp);
     db.prepare(`UPDATE ping_calls SET offer_sdp = ?, updated_at = ? WHERE id = ?`).run(offerStr, nowIso, row.id);

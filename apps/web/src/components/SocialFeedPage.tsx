@@ -396,6 +396,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [incomingCall, setIncomingCall] = useState<any>(null);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isCamOff, setIsCamOff] = useState(false);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
   const [callConnState, setCallConnState] = useState<string>('new');
@@ -1382,6 +1383,36 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     } catch { }
   };
 
+  const applySpeakerOutput = async (speakerOn: boolean) => {
+    const targets: Array<HTMLMediaElement | null> = [remoteAudioRef.current, remoteVideoRef.current];
+    const targetVolume = speakerOn ? 1.0 : 0.72;
+    for (const el of targets) {
+      if (!el) continue;
+      try {
+        el.volume = targetVolume;
+      } catch { }
+    }
+    try {
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = devices.filter(d => d.kind === 'audiooutput');
+        if (outputs.length > 0) {
+          const preferred = speakerOn
+            ? outputs.find(d => /speaker|loud|built-in|default/i.test(d.label)) || outputs.find(d => d.deviceId === 'default') || outputs[0]
+            : outputs.find(d => /earpiece|handset|receiver|phone/i.test(d.label)) || outputs.find(d => d.deviceId === 'communications') || outputs.find(d => d.deviceId === 'default') || outputs[0];
+          if (preferred?.deviceId) {
+            for (const el of targets) {
+              const mediaEl = el as (HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+              if (mediaEl && typeof mediaEl.setSinkId === 'function') {
+                mediaEl.setSinkId(preferred.deviceId).catch(() => { });
+              }
+            }
+          }
+        }
+      }
+    } catch { }
+  };
+
   const attachCallMediaElements = () => {
     if (localVideoRef.current && localStreamRef.current) {
       if (localVideoRef.current.srcObject !== localStreamRef.current) {
@@ -1401,6 +1432,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       remoteAudioRef.current.play?.().catch(() => {});
     }
+    void applySpeakerOutput(isSpeakerOn);
   };
 
   const stopCallResources = () => {
@@ -1443,6 +1475,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     iceRestartedRef.current = false;
     setIsMicMuted(false);
     setIsCamOff(false);
+    setIsSpeakerOn(false);
     setCallDurationSec(0);
     setCallConnState('new');
   };
@@ -1518,6 +1551,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       });
       if (ev.track && !rStream.getTracks().some(existing => existing.id === ev.track.id)) {
         rStream.addTrack(ev.track);
+      }
+      if (ev.track?.kind === 'video') {
+        ev.track.onunmute = () => {
+          setActiveCall(curr => (curr && curr.callType !== 'video' ? { ...curr, callType: 'video' } : curr));
+          attachCallMediaElements();
+        };
       }
       attachCallMediaElements();
     };
@@ -1631,6 +1670,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     stopCallResources();
     let callIdBox = '';
     setCallFacingMode('user');
+    setIsSpeakerOn(callType === 'video');
+    setIsCamOff(callType !== 'video');
     setActiveCall({
       id: '',
       callType,
@@ -1656,6 +1697,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const pc = buildPeerConnection(() => callIdBox);
       peerConnRef.current = pc;
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
+      // Pre-allocate video transceiver on voice calls so either side can turn on video mid-call via replaceTrack
+      if (callType !== 'video' && !stream.getVideoTracks().length && typeof pc.addTransceiver === 'function') {
+        try {
+          pc.addTransceiver('video', { direction: 'sendrecv' });
+        } catch { }
+      }
       attachCallMediaElements();
 
       const offer = await pc.createOffer();
@@ -1725,6 +1772,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     stopCallResources();
     setIncomingCall(null);
     const callType: 'audio' | 'video' = inc.callType === 'video' ? 'video' : 'audio';
+    setIsSpeakerOn(callType === 'video');
+    setIsCamOff(callType !== 'video');
     setActiveCall({
       id: inc.id,
       callType,
@@ -1762,6 +1811,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
       if (latestCall.offerSdp) {
         await pc.setRemoteDescription(new RTCSessionDescription(latestCall.offerSdp));
+        if (typeof pc.getTransceivers === 'function') {
+          pc.getTransceivers().forEach(tr => {
+            if (tr.receiver?.track?.kind === 'video' && (tr.direction === 'recvonly' || tr.direction === 'inactive')) {
+              try {
+                tr.direction = 'sendrecv';
+              } catch { }
+            }
+          });
+        }
         await drainPendingRemoteIce(pc);
       }
       if (Array.isArray(latestCall.callerIce)) {
@@ -1807,12 +1865,92 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setIsMicMuted(nextMuted);
   };
 
-  const toggleCallCamera = () => {
+  const toggleCallSpeaker = () => {
+    const nextSpeaker = !isSpeakerOn;
+    setIsSpeakerOn(nextSpeaker);
+    void applySpeakerOutput(nextSpeaker);
+    showToast(nextSpeaker ? 'Loudspeaker on' : 'Loudspeaker off');
+  };
+
+  const toggleCallCamera = async () => {
+    const currentVideoTracks = localStreamRef.current?.getVideoTracks() || [];
+    if (currentVideoTracks.length === 0) {
+      if (!navigator.mediaDevices?.getUserMedia || !activeCallRef.current) {
+        showToast('Camera access requires HTTPS or localhost.', 'error');
+        return;
+      }
+      try {
+        const camStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: callFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        const newTrack = camStream.getVideoTracks()[0];
+        if (!newTrack) return;
+
+        if (!localStreamRef.current) localStreamRef.current = new MediaStream();
+        localStreamRef.current.addTrack(newTrack);
+
+        const pc = peerConnRef.current;
+        if (pc) {
+          const videoTransceiver = typeof pc.getTransceivers === 'function'
+            ? pc.getTransceivers().find(t => t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video')
+            : null;
+          if (videoTransceiver?.sender) {
+            if (videoTransceiver.direction === 'recvonly' || videoTransceiver.direction === 'inactive') {
+              try { videoTransceiver.direction = 'sendrecv'; } catch { }
+            }
+            await videoTransceiver.sender.replaceTrack(newTrack);
+          } else {
+            const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+            if (sender) {
+              await sender.replaceTrack(newTrack);
+            } else {
+              pc.addTrack(newTrack, localStreamRef.current);
+            }
+          }
+        }
+
+        setIsCamOff(false);
+        setIsSpeakerOn(true);
+        setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
+        attachCallMediaElements();
+
+        const cid = activeCallRef.current?.id;
+        if (cid && token) {
+          fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ callType: 'video' })
+          }).catch(() => { });
+        }
+      } catch (err: any) {
+        showToast(
+          err?.name === 'NotAllowedError'
+            ? 'Camera permission denied.'
+            : 'Camera not available on this device.',
+          'error'
+        );
+      }
+      return;
+    }
+
     const nextOff = !isCamOff;
-    localStreamRef.current?.getVideoTracks().forEach(t => {
+    currentVideoTracks.forEach(t => {
       t.enabled = !nextOff;
     });
     setIsCamOff(nextOff);
+    if (!nextOff && activeCallRef.current?.callType !== 'video') {
+      setIsSpeakerOn(true);
+      setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
+      const cid = activeCallRef.current?.id;
+      if (cid && token) {
+        fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ callType: 'video' })
+        }).catch(() => { });
+      }
+    }
   };
 
   const switchCallCamera = async () => {
@@ -1840,7 +1978,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
   useEffect(() => {
     attachCallMediaElements();
-  }, [activeCall?.status, activeCall?.callType, isCamOff]);
+  }, [activeCall?.status, activeCall?.callType, isCamOff, isSpeakerOn]);
 
   useEffect(() => {
     if (!isLoggedIn || !token || activeCall?.id) return;
@@ -1904,6 +2042,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           loadInbox(true);
           loadNotifications(true);
           return;
+        }
+
+        if (c.callType === 'video' && activeCallRef.current?.callType !== 'video') {
+          setIsSpeakerOn(true);
+          setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
         }
 
         const pc = peerConnRef.current;
@@ -8860,6 +9003,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         callDurationSec={callDurationSec}
         callConnState={callConnState}
         isMicMuted={isMicMuted}
+        isSpeakerOn={isSpeakerOn}
         isCamOff={isCamOff}
         callFacingMode={callFacingMode}
         remoteAudioRef={remoteAudioRef}
@@ -8869,6 +9013,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onAcceptIncomingCall={handleAcceptIncomingCall}
         onSwitchCallCamera={switchCallCamera}
         onToggleCallMic={toggleCallMic}
+        onToggleCallSpeaker={toggleCallSpeaker}
         onToggleCallCamera={toggleCallCamera}
         onEndCallSession={endCallSession}
       />

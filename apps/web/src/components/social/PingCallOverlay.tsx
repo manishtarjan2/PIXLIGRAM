@@ -1,5 +1,5 @@
-import React from 'react';
-import { Mic, MicOff, Phone, PhoneIncoming, PhoneOff, RefreshCw, Video, VideoOff } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Mic, MicOff, Phone, PhoneIncoming, PhoneOff, RefreshCw, Video, VideoOff, Volume1, Volume2 } from 'lucide-react';
 
 interface PingCallOverlayProps {
   incomingCall: any;
@@ -7,6 +7,7 @@ interface PingCallOverlayProps {
   callDurationSec: number;
   callConnState?: string;
   isMicMuted: boolean;
+  isSpeakerOn: boolean;
   isCamOff: boolean;
   callFacingMode: 'user' | 'environment';
   remoteAudioRef: React.RefObject<HTMLAudioElement>;
@@ -16,6 +17,7 @@ interface PingCallOverlayProps {
   onAcceptIncomingCall: (call: any) => void;
   onSwitchCallCamera: () => void;
   onToggleCallMic: () => void;
+  onToggleCallSpeaker: () => void;
   onToggleCallCamera: () => void;
   onEndCallSession: (status: 'ended') => void;
 }
@@ -26,6 +28,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
   callDurationSec,
   callConnState = 'new',
   isMicMuted,
+  isSpeakerOn,
   isCamOff,
   callFacingMode,
   remoteAudioRef,
@@ -35,9 +38,15 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
   onAcceptIncomingCall,
   onSwitchCallCamera,
   onToggleCallMic,
+  onToggleCallSpeaker,
   onToggleCallCamera,
   onEndCallSession
 }) => {
+  const [hasRemoteVideoFrame, setHasRemoteVideoFrame] = useState(false);
+
+  useEffect(() => {
+    setHasRemoteVideoFrame(false);
+  }, [activeCall?.id, activeCall?.callType]);
   return (
     <>
       {incomingCall && !activeCall && (
@@ -107,7 +116,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
                     : 'Connecting...'}
               </span>
             </div>
-            {activeCall.callType === 'video' && (
+            {activeCall.callType === 'video' && !isCamOff && (
               <button
                 type="button"
                 onClick={onSwitchCallCamera}
@@ -125,11 +134,17 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
                 ref={remoteVideoRef}
                 autoPlay
                 playsInline
+                onLoadedData={e => {
+                  if (e.currentTarget.videoWidth > 0) setHasRemoteVideoFrame(true);
+                }}
+                onResize={e => {
+                  setHasRemoteVideoFrame(e.currentTarget.videoWidth > 0);
+                }}
                 className="w-full h-full object-cover"
               />
-              {activeCall.status !== 'active' && (
+              {(activeCall.status !== 'active' || !hasRemoteVideoFrame) && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 space-y-3">
-                  <div className="p-[3px] rounded-full pixligram-ring animate-pulse">
+                  <div className={`p-[3px] rounded-full pixligram-ring ${activeCall.status !== 'active' ? 'animate-pulse' : ''}`}>
                     <div className="w-24 h-24 rounded-full overflow-hidden bg-slate-900 flex items-center justify-center text-2xl font-black text-white uppercase">
                       {activeCall.peer.avatarUrl ? (
                         <img src={activeCall.peer.avatarUrl} alt={activeCall.peer.displayName} className="w-full h-full object-cover" />
@@ -139,7 +154,11 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
                     </div>
                   </div>
                   <div className="text-xl font-extrabold text-white">{activeCall.peer.displayName}</div>
-                  <div className="text-xs font-mono text-slate-400">{activeCall.peer.username || 'Calling on Pixligram...'}</div>
+                  <div className="text-xs font-mono text-slate-400">
+                    {activeCall.status === 'active'
+                      ? `${activeCall.peer.username || 'Connected'} • Peer camera off`
+                      : activeCall.peer.username || 'Calling on Pixligram...'}
+                  </div>
                 </div>
               )}
 
@@ -185,41 +204,79 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-center gap-4 pb-safe z-20">
+          <div className="flex items-center justify-center gap-3 sm:gap-4 pb-safe z-20 flex-wrap">
             <button
               type="button"
               onClick={onToggleCallMic}
-              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isMicMuted
-                ? 'bg-rose-500/25 border-rose-400 text-rose-300'
-                : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
-                }`}
+              className={`flex flex-col items-center gap-1 group`}
               title={isMicMuted ? 'Unmute Mic' : 'Mute Mic'}
             >
-              {isMicMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              <span className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isMicMuted
+                ? 'bg-rose-500/25 border-rose-400 text-rose-300'
+                : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
+                }`}>
+                {isMicMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              </span>
+              <span className="text-[10px] font-semibold text-slate-300">{isMicMuted ? 'Muted' : 'Mic'}</span>
             </button>
 
-            {activeCall.callType === 'video' && (
-              <button
-                type="button"
-                onClick={onToggleCallCamera}
-                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isCamOff
+            <button
+              type="button"
+              onClick={onToggleCallSpeaker}
+              className="flex flex-col items-center gap-1 group"
+              title={isSpeakerOn ? 'Turn Loudspeaker Off' : 'Turn Loudspeaker On'}
+            >
+              <span className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isSpeakerOn
+                ? 'bg-cyan-500/25 border-cyan-400 text-cyan-300 shadow-lg shadow-cyan-950/50'
+                : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
+                }`}>
+                {isSpeakerOn ? <Volume2 className="w-5 h-5" /> : <Volume1 className="w-5 h-5" />}
+              </span>
+              <span className="text-[10px] font-semibold text-slate-300">{isSpeakerOn ? 'Speaker On' : 'Speaker'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleCallCamera}
+              className="flex flex-col items-center gap-1 group"
+              title={
+                activeCall.callType !== 'video'
+                  ? 'Switch to Video Call'
+                  : isCamOff
+                    ? 'Turn Camera On'
+                    : 'Turn Camera Off'
+              }
+            >
+              <span className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${activeCall.callType === 'video' && !isCamOff
+                ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300'
+                : isCamOff && activeCall.callType === 'video'
                   ? 'bg-rose-500/25 border-rose-400 text-rose-300'
                   : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
-                  }`}
-                title={isCamOff ? 'Turn Camera On' : 'Turn Camera Off'}
-              >
-                {isCamOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
-              </button>
-            )}
+                }`}>
+                {activeCall.callType !== 'video' ? (
+                  <Video className="w-5 h-5" />
+                ) : isCamOff ? (
+                  <VideoOff className="w-5 h-5" />
+                ) : (
+                  <Video className="w-5 h-5" />
+                )}
+              </span>
+              <span className="text-[10px] font-semibold text-slate-300">
+                {activeCall.callType !== 'video' ? 'Video' : isCamOff ? 'Cam Off' : 'Video On'}
+              </span>
+            </button>
 
             <button
               type="button"
               onClick={() => onEndCallSession('ended')}
-              className="px-6 py-3.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 shadow-xl shadow-rose-900/40 transition-all"
+              className="flex flex-col items-center gap-1 group"
               title="End Call"
             >
-              <PhoneOff className="w-5 h-5" />
-              <span>End</span>
+              <span className="px-6 h-12 sm:h-14 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 shadow-xl shadow-rose-900/40 transition-all">
+                <PhoneOff className="w-5 h-5" />
+                <span>End</span>
+              </span>
+              <span className="text-[10px] font-semibold text-transparent select-none">End</span>
             </button>
           </div>
         </div>
