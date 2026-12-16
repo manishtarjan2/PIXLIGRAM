@@ -69,10 +69,12 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   const [doubleTapHeartId, setDoubleTapHeartId] = useState<string | null>(null);
   const [selectedQuality, setSelectedQuality] = useState<'Auto' | '1080p' | '720p' | '480p'>('Auto');
   const [adaptiveTierMap, setAdaptiveTierMap] = useState<Record<string, '1080p' | '720p' | '480p'>>({});
+  const [activeReelReady, setActiveReelReady] = useState(false);
   const stallCountRef = useRef<Record<string, number>>({});
   const autoRetryCountRef = useRef<Record<string, number>>({});
   const autoRetryTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const resumeTimeRef = useRef<Record<string, number>>({});
+  const prefetchedRangesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -126,6 +128,65 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   };
 
   const safeActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, reels.length - 1)));
+
+  // Reset readiness flag when swiping to a new reel; fallback timer ensures pre-fetching starts even on slow connections
+  useEffect(() => {
+    const active = reels[safeActiveIndex];
+    const vid = active ? videoRefs.current[active.id] : null;
+    if (vid && vid.readyState >= 2) {
+      setActiveReelReady(true);
+      return;
+    }
+    setActiveReelReady(false);
+    const t = setTimeout(() => setActiveReelReady(true), 450);
+    return () => clearTimeout(t);
+  }, [safeActiveIndex, reels.length]);
+
+  // Pre-buffer upcoming reels (N+1, N+2) & posters (N+1..N+3) in advance so swiping plays instantly without lag
+  useEffect(() => {
+    if (!activeReelReady || reels.length === 0) return;
+    const conn = (navigator as any)?.connection;
+    if (conn?.saveData) return;
+
+    const prefetchRange = (url: string | undefined, bytesEnd: number) => {
+      if (!url) return;
+      const cacheKey = `${url}::${bytesEnd}`;
+      if (prefetchedRangesRef.current.has(cacheKey)) return;
+      if (prefetchedRangesRef.current.size > 60) {
+        const first = prefetchedRangesRef.current.values().next().value;
+        if (first) prefetchedRangesRef.current.delete(first);
+      }
+      prefetchedRangesRef.current.add(cacheKey);
+      fetch(url, { headers: { Range: `bytes=0-${bytesEnd}` } }).catch(() => { });
+    };
+
+    const preloadPoster = (post: any) => {
+      const pUrl = post?.previewUrl || post?.thumbnailUrl;
+      if (pUrl && !prefetchedRangesRef.current.has(`img::${pUrl}`)) {
+        prefetchedRangesRef.current.add(`img::${pUrl}`);
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = pUrl;
+      }
+    };
+
+    const next1 = reels[safeActiveIndex + 1];
+    const next2 = reels[safeActiveIndex + 2];
+    const next3 = reels[safeActiveIndex + 3];
+    if (next1) {
+      preloadPoster(next1);
+      prefetchRange(resolveStreamForPost(next1).src, 2457599); // First ~2.4MB chunk into browser cache & server RAM
+    }
+    const timer2 = setTimeout(() => {
+      if (next2) {
+        preloadPoster(next2);
+        prefetchRange(resolveStreamForPost(next2).src, 524287); // Warm header + moov + first keyframes (512KB)
+      }
+      if (next3) preloadPoster(next3);
+    }, 220);
+
+    return () => clearTimeout(timer2);
+  }, [activeReelReady, safeActiveIndex, reels.length, selectedQuality]);
 
   // Scroll to initial deep-linked reel if opened from feed/profile/explore
   useEffect(() => {
@@ -283,7 +344,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
     >
       <div
         ref={containerRef}
-        className="w-full h-full md:max-w-[430px] md:h-[calc(100vh-28px)] overflow-y-scroll snap-y snap-mandatory no-scrollbar rounded-none md:rounded-3xl scroll-smooth"
+        className="w-full h-full md:max-w-[430px] md:h-[calc(100vh-28px)] overflow-y-scroll snap-y snap-mandatory no-scrollbar rounded-none md:rounded-3xl"
       >
         {reels.map((post, idx) => {
           const comments = post.comments || [];
@@ -291,9 +352,15 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
           const isBuffering = Boolean(bufferingMap[post.id]) && idx === safeActiveIndex && !isPaused;
           const hasError = Boolean(errorMap[post.id]);
           const retryNonce = retryNonceMap[post.id] || 0;
-          const shouldAttachMedia = Math.abs(idx - safeActiveIndex) <= 1;
+          const shouldAttachMedia = idx >= safeActiveIndex - 1 && idx <= safeActiveIndex + 2;
           const preloadMode: 'auto' | 'metadata' | 'none' =
-            idx === safeActiveIndex ? 'auto' : idx === safeActiveIndex + 1 ? 'metadata' : 'none';
+            idx === safeActiveIndex
+              ? 'auto'
+              : idx === safeActiveIndex + 1 && activeReelReady
+                ? 'auto'
+                : idx === safeActiveIndex + 1 || idx === safeActiveIndex + 2 || idx === safeActiveIndex - 1
+                  ? 'metadata'
+                  : 'none';
           const filterCss = getStoryLookCss(post.visualMeta?.look);
           const vybeMoment = getMomentStatusForProfile(post.profileKey);
           const vybeRing = vybeMoment.hasMoment ? 'p-[2px] pixligram-ring' : 'p-[1.5px] bg-slate-700';
@@ -305,6 +372,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
               key={post.id}
               data-vybe-idx={idx}
               ref={el => { slideRefs.current[idx] = el; }}
+              style={{ contain: 'layout paint' }}
               className="w-full h-full snap-start snap-always flex items-center justify-center p-0 md:py-1"
             >
               <div className="relative w-full h-full md:max-w-[420px] rounded-none md:rounded-3xl bg-black border-0 md:border md:border-slate-800/90 shadow-2xl overflow-hidden select-none">
@@ -317,6 +385,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     poster={post.previewUrl || post.thumbnailUrl || undefined}
                     loop
                     playsInline
+                    disablePictureInPicture
                     muted={muted}
                     preload={preloadMode}
                     style={filterCss !== 'none' ? { filter: filterCss } : undefined}
@@ -327,6 +396,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                       }
                     }}
                     onLoadedData={e => {
+                      if (idx === safeActiveIndex) setActiveReelReady(true);
                       setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                       if (idx === safeActiveIndex && !pausedMap[post.id] && e.currentTarget.paused) {
                         e.currentTarget.play().catch(() => { });
@@ -364,6 +434,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     onCanPlay={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
                     onCanPlayThrough={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
                     onPlaying={() => {
+                      if (idx === safeActiveIndex) setActiveReelReady(true);
                       autoRetryCountRef.current[post.id] = 0;
                       setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                       setErrorMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
@@ -413,13 +484,13 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     <button
                       type="button"
                       onClick={e => { e.stopPropagation(); onBackToFeed(); }}
-                      className="p-2 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-white hover:bg-black/80 transition-colors"
+                      className="p-2 rounded-full bg-black/65 border border-white/15 text-white hover:bg-black/80 transition-colors"
                       title="Back to Feed"
                       aria-label="Back to Feed"
                     >
                       <ArrowLeft className="w-4 h-4" />
                     </button>
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/10 text-[11px] font-extrabold text-amber-300">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/65 border border-white/10 text-[11px] font-extrabold text-amber-300">
                       <VybeIcon className="w-3.5 h-3.5" /> Vybe
                       {post.duration > 0 && (
                         <span className="text-[10px] font-mono text-white/75 ml-1">{formatDuration(post.duration)}</span>
@@ -430,7 +501,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     <button
                       type="button"
                       onClick={e => { e.stopPropagation(); cycleQualityForPost(post); }}
-                      className="px-2.5 py-1.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-[10px] font-bold text-cyan-200 hover:bg-black/80 transition-colors"
+                      className="px-2.5 py-1.5 rounded-full bg-black/65 border border-white/15 text-[10px] font-bold text-cyan-200 hover:bg-black/80 transition-colors"
                       title="Adaptive Streaming Quality (tap to switch Auto / 1080p / 720p / 480p)"
                     >
                       {selectedQuality === 'Auto' ? `Auto • ${streamInfo.activeLabel}` : selectedQuality}
@@ -438,7 +509,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     <button
                       type="button"
                       onClick={e => { e.stopPropagation(); onToggleMuted(); }}
-                      className="p-2 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white hover:bg-black/80 transition-colors"
+                      className="p-2 rounded-full bg-black/65 border border-white/15 text-white hover:bg-black/80 transition-colors"
                       title={muted ? 'Unmute Vybe' : 'Mute Vybe'}
                       aria-label={muted ? 'Unmute Vybe' : 'Mute Vybe'}
                     >
@@ -500,7 +571,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     onClick={e => { e.stopPropagation(); onToggleLike(post); }}
                     className="flex flex-col items-center gap-0.5 group"
                   >
-                    <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center group-active:scale-125 transition-transform">
+                    <div className="w-10 h-10 rounded-full bg-black/65 border border-white/15 flex items-center justify-center group-active:scale-125 transition-transform">
                       <Heart className={`w-5 h-5 ${post.likedByMe ? 'text-rose-500 fill-rose-500' : 'text-white'}`} />
                     </div>
                     <span className="text-[11px] font-bold text-white drop-shadow">{post.likes_count || 0}</span>
@@ -511,7 +582,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     onClick={e => { e.stopPropagation(); onOpenComments(post.id); }}
                     className="flex flex-col items-center gap-0.5 group"
                   >
-                    <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-cyan-400/60">
+                    <div className="w-10 h-10 rounded-full bg-black/65 border border-white/15 flex items-center justify-center group-hover:border-cyan-400/60">
                       <MessageCircle className="w-5 h-5 text-white" />
                     </div>
                     <span className="text-[11px] font-bold text-white drop-shadow">{comments.length}</span>
@@ -523,7 +594,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     className="flex flex-col items-center gap-0.5 group"
                     title="Share to Friends"
                   >
-                    <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-white group-hover:border-cyan-400/60 group-active:scale-110 transition-transform">
+                    <div className="w-10 h-10 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white group-hover:border-cyan-400/60 group-active:scale-110 transition-transform">
                       <Send className="w-4 h-4 -rotate-12" />
                     </div>
                     <span className="text-[10px] font-semibold text-white/90 drop-shadow">Share</span>
@@ -535,7 +606,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     className="flex flex-col items-center gap-0.5 group"
                     title={post.savedByMe ? 'Saved' : 'Save Vybe'}
                   >
-                    <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center group-active:scale-110 transition-transform">
+                    <div className="w-10 h-10 rounded-full bg-black/65 border border-white/15 flex items-center justify-center group-active:scale-110 transition-transform">
                       <Bookmark className={`w-5 h-5 ${post.savedByMe ? 'text-amber-400 fill-amber-400' : 'text-white'}`} />
                     </div>
                     <span className="text-[10px] font-semibold text-white/90 drop-shadow">
@@ -547,7 +618,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     href={post.downloadUrl}
                     download
                     onClick={e => e.stopPropagation()}
-                    className="w-9 h-9 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center text-white hover:text-amber-300"
+                    className="w-9 h-9 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white hover:text-amber-300"
                     title="Download Vybe Reel"
                   >
                     <Download className="w-4 h-4" />
