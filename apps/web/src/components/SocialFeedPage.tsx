@@ -90,6 +90,55 @@ interface SocialFeedPageProps {
 }
 
 
+const ViewportFeedVideo: React.FC<{
+  src: string;
+  poster?: string;
+  className?: string;
+  style?: React.CSSProperties;
+}> = ({ src, poster, className, style }) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.45) {
+          el.play().catch(() => { });
+        } else if (!el.paused) {
+          el.pause();
+        }
+      },
+      { threshold: [0.15, 0.45] }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [src, retryCount]);
+
+  const effectiveSrc = retryCount > 0 ? `${src}${src.includes('?') ? '&' : '?'}r=${retryCount}` : src;
+  return (
+    <video
+      ref={ref}
+      src={effectiveSrc}
+      poster={poster}
+      loop
+      muted
+      playsInline
+      preload="metadata"
+      onError={() => {
+        if (retryCount < 2) {
+          setTimeout(() => setRetryCount(c => c + 1), retryCount === 0 ? 400 : 1000);
+        }
+      }}
+      style={style}
+      className={className}
+    />
+  );
+};
+
 export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   token,
   currentUser,
@@ -6286,14 +6335,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                           ) : isMulti && post.collageLayout === 'carousel' ? (
                             <div className="relative w-full group">
                               {activeFeedItem.type === 'video' ? (
-                                <video
+                                <ViewportFeedVideo
                                   key={activeFeedItem.id}
                                   src={activeFeedItem.streamUrl}
                                   poster={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || undefined}
-                                  autoPlay
-                                  loop
-                                  muted
-                                  playsInline
                                   style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
                                   className="w-full max-h-[540px] object-cover bg-black"
                                 />
@@ -6357,14 +6402,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                             </div>
                           ) : isVid ? (
                             <div className="relative w-full group cursor-pointer">
-                              <video
+                              <ViewportFeedVideo
                                 src={post.streamUrl}
                                 poster={post.previewUrl || post.thumbnailUrl || undefined}
-                                autoPlay
-                                loop
-                                muted
-                                playsInline
-                                preload="metadata"
                                 style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
                                 className="w-full max-h-[540px] object-cover bg-black"
                               />

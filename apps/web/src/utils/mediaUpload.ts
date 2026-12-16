@@ -246,11 +246,11 @@ export interface UploadProgressState {
 function pickSupportedRecorderMime(): { mimeType: string; ext: string } | null {
   if (typeof MediaRecorder === 'undefined') return null;
   const candidates = [
-    { mimeType: 'video/mp4;codecs=hvc1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
-    { mimeType: 'video/mp4;codecs=hev1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/mp4;codecs=avc1.640028,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/mp4', ext: '.mp4' },
+    { mimeType: 'video/mp4;codecs=hvc1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
+    { mimeType: 'video/mp4;codecs=hev1.1.6.L93.B0,mp4a.40.2', ext: '.mp4' },
     { mimeType: 'video/webm;codecs=vp9,opus', ext: '.webm' },
     { mimeType: 'video/webm;codecs=vp8,opus', ext: '.webm' },
     { mimeType: 'video/webm', ext: '.webm' }
@@ -774,7 +774,8 @@ export async function uploadMediaQueue(params: {
     rawBytesWeight: number
   ) => {
     if (signal?.aborted) throw new Error('Upload cancelled by user');
-    const CHUNK_SIZE = 2.2 * 1024 * 1024;
+    // Exact integer multiple of 1024 (2.15 MiB) so slice boundaries match server offsets to the exact byte
+    const CHUNK_SIZE = 2252800;
     const totalChunks = Math.ceil(videoFile.size / CHUNK_SIZE);
     const extMatch = videoFile.name.match(/(\.[^.]+)$/);
     const ext = extMatch ? extMatch[1].toLowerCase() : '.mp4';
@@ -1023,7 +1024,8 @@ export async function uploadSocialChunkedFile(
   token: string,
   onProgress?: (pct: number) => void
 ): Promise<string> {
-  const chunkSize = 2.4 * 1024 * 1024;
+  // Exact integer multiple of 1024 (~2.34 MiB, safely under Vercel's 4.5MB limit) so every chunk offset is exact
+  const chunkSize = 2457600;
   const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
   const dotIdx = file.name.lastIndexOf('.');
   const rawExt = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : '.mp4';
@@ -1033,28 +1035,50 @@ export async function uploadSocialChunkedFile(
     .join('');
   const objectKey = `${Date.now()}_${randHex}_soc${safeExt}`;
 
-  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+  const headers: Record<string, string> = {};
+  if (token && token !== 'null' && token !== 'undefined') {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let completed = 0;
+  let nextIdx = 0;
+  const concurrency = Math.min(3, totalChunks);
+
+  const uploadOne = async (chunkIndex: number) => {
     const start = chunkIndex * chunkSize;
     const end = Math.min(file.size, start + chunkSize);
     const slice = file.slice(start, end);
-    const fd = new FormData();
-    fd.append('chunk', slice, `chunk_${chunkIndex}${safeExt}`);
-    fd.append('objectKey', objectKey);
-    fd.append('chunkIndex', String(chunkIndex));
-    fd.append('totalChunks', String(totalChunks));
-    fd.append('chunkSize', String(chunkSize));
-    fd.append('totalSize', String(file.size));
-    fd.append('contentType', file.type || 'video/mp4');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fd = new FormData();
+      fd.append('chunk', slice, `chunk_${chunkIndex}${safeExt}`);
+      fd.append('objectKey', objectKey);
+      fd.append('chunkIndex', String(chunkIndex));
+      fd.append('totalChunks', String(totalChunks));
+      fd.append('chunkSize', String(chunkSize));
+      fd.append('totalSize', String(file.size));
+      fd.append('contentType', file.type || 'video/mp4');
 
-    const headers: Record<string, string> = {};
-    if (token && token !== 'null' && token !== 'undefined') {
-      headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/v1/social/upload-chunk', { method: 'POST', headers, body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        completed += 1;
+        onProgress?.(Math.min(99, Math.round((completed / totalChunks) * 100)));
+        return;
+      }
+      if (attempt === 1) {
+        throw new Error(data.error || `Chunk upload failed (HTTP ${res.status})`);
+      }
     }
-    const res = await fetch('/api/v1/social/upload-chunk', { method: 'POST', headers, body: fd });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Chunk upload failed (HTTP ${res.status})`);
-    onProgress?.(Math.min(99, Math.round(((chunkIndex + 1) / totalChunks) * 100)));
-  }
+  };
+
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (nextIdx < totalChunks) {
+        const idx = nextIdx++;
+        await uploadOne(idx);
+      }
+    })
+  );
   return objectKey;
 }
 

@@ -64,12 +64,21 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   const [pausedMap, setPausedMap] = useState<Record<string, boolean>>({});
   const [bufferingMap, setBufferingMap] = useState<Record<string, boolean>>({});
   const [errorMap, setErrorMap] = useState<Record<string, boolean>>({});
+  const [retryNonceMap, setRetryNonceMap] = useState<Record<string, number>>({});
   const [expandedCaptionMap, setExpandedCaptionMap] = useState<Record<string, boolean>>({});
   const [doubleTapHeartId, setDoubleTapHeartId] = useState<string | null>(null);
   const [selectedQuality, setSelectedQuality] = useState<'Auto' | '1080p' | '720p' | '480p'>('Auto');
   const [adaptiveTierMap, setAdaptiveTierMap] = useState<Record<string, '1080p' | '720p' | '480p'>>({});
   const stallCountRef = useRef<Record<string, number>>({});
+  const autoRetryCountRef = useRef<Record<string, number>>({});
+  const autoRetryTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const resumeTimeRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      Object.values(autoRetryTimersRef.current).forEach(t => clearTimeout(t));
+    };
+  }, []);
 
   const pickNetworkTier = (post: any): '1080p' | '720p' | '480p' => {
     const conn = (navigator as any)?.connection;
@@ -281,8 +290,10 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
           const isPaused = Boolean(pausedMap[post.id]);
           const isBuffering = Boolean(bufferingMap[post.id]) && idx === safeActiveIndex && !isPaused;
           const hasError = Boolean(errorMap[post.id]);
-          const shouldAttachMedia = Math.abs(idx - safeActiveIndex) <= 2;
-          const preloadMode = Math.abs(idx - safeActiveIndex) <= 1 ? 'auto' : 'metadata';
+          const retryNonce = retryNonceMap[post.id] || 0;
+          const shouldAttachMedia = Math.abs(idx - safeActiveIndex) <= 1;
+          const preloadMode: 'auto' | 'metadata' | 'none' =
+            idx === safeActiveIndex ? 'auto' : idx === safeActiveIndex + 1 ? 'metadata' : 'none';
           const filterCss = getStoryLookCss(post.visualMeta?.look);
           const vybeMoment = getMomentStatusForProfile(post.profileKey);
           const vybeRing = vybeMoment.hasMoment ? 'p-[2px] pixligram-ring' : 'p-[1.5px] bg-slate-700';
@@ -300,8 +311,9 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                 {/* Video Stage (Tap = Play/Pause, Double-Tap = Like) */}
                 {shouldAttachMedia ? (
                   <video
+                    key={`${post.id}_${retryNonce}`}
                     ref={el => { videoRefs.current[post.id] = el; }}
-                    src={streamInfo.src}
+                    src={retryNonce > 0 ? `${streamInfo.src}${streamInfo.src.includes('?') ? '&' : '?'}r=${retryNonce}` : streamInfo.src}
                     poster={post.previewUrl || post.thumbnailUrl || undefined}
                     loop
                     playsInline
@@ -312,6 +324,12 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                       setErrorMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                       if (idx === safeActiveIndex) {
                         setBufferingMap(prev => ({ ...prev, [post.id]: true }));
+                      }
+                    }}
+                    onLoadedData={e => {
+                      setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
+                      if (idx === safeActiveIndex && !pausedMap[post.id] && e.currentTarget.paused) {
+                        e.currentTarget.play().catch(() => { });
                       }
                     }}
                     onLoadedMetadata={e => {
@@ -344,11 +362,23 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                       }
                     }}
                     onCanPlay={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
+                    onCanPlayThrough={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
                     onPlaying={() => {
+                      autoRetryCountRef.current[post.id] = 0;
                       setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                       setErrorMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                     }}
                     onError={() => {
+                      const attempts = autoRetryCountRef.current[post.id] || 0;
+                      if (attempts < 2) {
+                        autoRetryCountRef.current[post.id] = attempts + 1;
+                        setBufferingMap(prev => ({ ...prev, [post.id]: true }));
+                        if (autoRetryTimersRef.current[post.id]) clearTimeout(autoRetryTimersRef.current[post.id]);
+                        autoRetryTimersRef.current[post.id] = setTimeout(() => {
+                          setRetryNonceMap(prev => ({ ...prev, [post.id]: (prev[post.id] || 0) + 1 }));
+                        }, attempts === 0 ? 380 : 900);
+                        return;
+                      }
                       setBufferingMap(prev => ({ ...prev, [post.id]: false }));
                       setErrorMap(prev => ({ ...prev, [post.id]: true }));
                     }}
@@ -432,12 +462,10 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                       type="button"
                       onClick={e => {
                         e.stopPropagation();
+                        autoRetryCountRef.current[post.id] = 0;
                         setErrorMap(prev => ({ ...prev, [post.id]: false }));
-                        const vid = videoRefs.current[post.id];
-                        if (vid) {
-                          vid.load();
-                          vid.play().catch(() => { });
-                        }
+                        setBufferingMap(prev => ({ ...prev, [post.id]: true }));
+                        setRetryNonceMap(prev => ({ ...prev, [post.id]: (prev[post.id] || 0) + 1 }));
                       }}
                       className="px-4 py-2 rounded-full bg-black/80 border border-white/20 text-white text-xs font-bold inline-flex items-center gap-2 hover:bg-black"
                     >

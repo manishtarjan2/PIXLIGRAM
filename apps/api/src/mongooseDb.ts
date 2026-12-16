@@ -744,6 +744,36 @@ export async function updateMediaAssetsInMongo(filter: Record<string, any>, setF
   }
 }
 
+export interface MediaChunkMetaInfo {
+  key: string;
+  scope: string;
+  totalChunks: number;
+  chunkSize: number;
+  totalSize: number;
+  contentType: string;
+}
+
+const mediaChunkMetaCache = new Map<string, { meta: MediaChunkMetaInfo; exp: number }>();
+const recentMediaChunkCache = new Map<string, { data: Buffer; exp: number }>();
+
+function cacheChunkMeta(scope: string, key: string, meta: MediaChunkMetaInfo) {
+  if (mediaChunkMetaCache.size > 500) {
+    const firstKey = mediaChunkMetaCache.keys().next().value;
+    if (firstKey) mediaChunkMetaCache.delete(firstKey);
+  }
+  mediaChunkMetaCache.set(`${scope}:${key}`, { meta, exp: Date.now() + 10 * 60 * 1000 });
+}
+
+function cacheChunkBuffer(cacheId: string, data: Buffer) {
+  recentMediaChunkCache.delete(cacheId);
+  while (recentMediaChunkCache.size >= 6) {
+    const oldestKey = recentMediaChunkCache.keys().next().value;
+    if (!oldestKey) break;
+    recentMediaChunkCache.delete(oldestKey);
+  }
+  recentMediaChunkCache.set(cacheId, { data, exp: Date.now() + 60 * 1000 });
+}
+
 export async function saveMediaChunkToMongo(params: {
   scope?: string;
   key: string;
@@ -778,6 +808,17 @@ export async function saveMediaChunkToMongo(params: {
       },
       { upsert: true }
     );
+    if (params.chunkIndex === 0) {
+      cacheChunkMeta(scope, cleanKey, {
+        key: cleanKey,
+        scope,
+        totalChunks: params.totalChunks,
+        chunkSize: params.chunkSize,
+        totalSize: params.totalSize,
+        contentType: params.contentType || 'video/mp4'
+      });
+    }
+    cacheChunkBuffer(id, params.buffer);
     return true;
   } catch (err: any) {
     console.warn('MongoDB media chunk save warning:', err?.message || err);
@@ -788,17 +829,22 @@ export async function saveMediaChunkToMongo(params: {
 export async function getMediaChunkMetaFromMongo(
   key: string,
   preferredScope = 'events'
-): Promise<{ key: string; scope: string; totalChunks: number; chunkSize: number; totalSize: number; contentType: string } | null> {
+): Promise<MediaChunkMetaInfo | null> {
   if (!isMongoConnected() || !key) return null;
   const cleanKey = key.replace(/^.*[\\/]/, '');
   const scopes = preferredScope === 'social' ? ['social', 'events'] : ['events', 'social'];
+  const now = Date.now();
+  for (const sc of scopes) {
+    const cached = mediaChunkMetaCache.get(`${sc}:${cleanKey}`);
+    if (cached && cached.exp > now) return cached.meta;
+  }
   try {
     for (const sc of scopes) {
       const doc = await MediaChunkModel.findById(`${sc}/${cleanKey}::0`)
         .select('key scope totalChunks chunkSize totalSize contentType')
         .lean<{ key?: string; scope?: string; totalChunks?: number; chunkSize?: number; totalSize?: number; contentType?: string } | null>();
       if (doc && doc.totalSize && doc.chunkSize && doc.totalChunks) {
-        return {
+        const meta: MediaChunkMetaInfo = {
           key: doc.key || cleanKey,
           scope: doc.scope || sc,
           totalChunks: doc.totalChunks,
@@ -806,6 +852,8 @@ export async function getMediaChunkMetaFromMongo(
           totalSize: doc.totalSize,
           contentType: doc.contentType || 'video/mp4'
         };
+        cacheChunkMeta(meta.scope, cleanKey, meta);
+        return meta;
       }
     }
     return null;
@@ -822,16 +870,23 @@ export async function loadMediaChunkFromMongo(
 ): Promise<Buffer | null> {
   if (!isMongoConnected()) return null;
   const cleanKey = key.replace(/^.*[\\/]/, '');
+  const cacheId = `${scope}/${cleanKey}::${chunkIndex}`;
+  const cached = recentMediaChunkCache.get(cacheId);
+  if (cached && cached.exp > Date.now()) {
+    return cached.data;
+  }
   try {
-    const doc = await MediaChunkModel.findById(`${scope}/${cleanKey}::${chunkIndex}`)
+    const doc = await MediaChunkModel.findById(cacheId)
       .select('data')
       .lean<{ data?: any } | null>();
     if (!doc?.data) return null;
-    return Buffer.isBuffer(doc.data)
+    const buf = Buffer.isBuffer(doc.data)
       ? doc.data
       : doc.data?.buffer
         ? Buffer.from(doc.data.buffer)
         : Buffer.from(doc.data);
+    cacheChunkBuffer(cacheId, buf);
+    return buf;
   } catch (err: any) {
     console.warn('MongoDB chunk read warning:', err?.message || err);
     return null;
@@ -841,6 +896,13 @@ export async function loadMediaChunkFromMongo(
 export async function deleteMediaChunksFromMongo(keys: string[]): Promise<void> {
   const cleanKeys = keys.filter(Boolean).map(k => String(k).replace(/^.*[\\/]/, ''));
   if (!isMongoConnected() || cleanKeys.length === 0) return;
+  for (const ck of cleanKeys) {
+    mediaChunkMetaCache.delete(`social:${ck}`);
+    mediaChunkMetaCache.delete(`events:${ck}`);
+    for (const k of Array.from(recentMediaChunkCache.keys())) {
+      if (k.includes(`/${ck}::`)) recentMediaChunkCache.delete(k);
+    }
+  }
   try {
     await MediaChunkModel.deleteMany({ key: { $in: cleanKeys } });
   } catch (err: any) {

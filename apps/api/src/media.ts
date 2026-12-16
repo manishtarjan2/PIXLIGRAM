@@ -909,7 +909,49 @@ export class MediaService {
     const totalSize = meta.totalSize;
     const chunkSize = meta.chunkSize;
     const resolvedMime = mimeType || meta.contentType || this.getMimeType(key);
-    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
+    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(3.0 * 1024 * 1024) : null;
+
+    const { start, end: rawEnd, isPartial, invalid } = this.computeRangeWindow(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      totalSize,
+      maxVercelStreamBytes
+    );
+    if (invalid) {
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      res.end();
+      return true;
+    }
+
+    const startChunk = Math.floor(start / chunkSize);
+    const endChunk = Math.floor(rawEnd / chunkSize);
+    const spanCount = endChunk - startChunk + 1;
+
+    // For bounded playback/seek windows (<= 3 chunks), prefetch in parallel first so
+    // we verify chunk presence and exact byte length before committing HTTP headers.
+    let preloaded: Array<Buffer | null> | null = null;
+    let effectiveEnd = rawEnd;
+    if (spanCount <= 3) {
+      preloaded = await Promise.all(
+        Array.from({ length: spanCount }, (_, offset) =>
+          loadMediaChunkFromMongo(meta.key, startChunk + offset, meta.scope)
+        )
+      );
+      if (!preloaded[0]) return false;
+      let contiguousEnd = start - 1;
+      for (let i = 0; i < preloaded.length; i++) {
+        const b = preloaded[i];
+        if (!b) break;
+        const cStart = (startChunk + i) * chunkSize;
+        const cEnd = cStart + b.length - 1;
+        if (cEnd >= start) {
+          contiguousEnd = Math.min(rawEnd, cEnd);
+        }
+        if (contiguousEnd >= rawEnd) break;
+      }
+      if (contiguousEnd < start) return false;
+      effectiveEnd = contiguousEnd;
+    }
 
     if (downloadFilename) {
       res.setHeader('Content-Disposition', this.formatContentDispositionAttachment(downloadFilename));
@@ -922,43 +964,46 @@ export class MediaService {
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Disposition');
     res.setHeader('Vary', 'Range');
 
-    const { start, end, isPartial, invalid } = this.computeRangeWindow(
-      typeof req.headers.range === 'string' ? req.headers.range : undefined,
-      totalSize,
-      maxVercelStreamBytes
-    );
-    if (invalid) {
-      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
-      res.end();
-      return true;
-    }
-
-    const contentLength = end - start + 1;
+    const contentLength = effectiveEnd - start + 1;
     res.status(isPartial ? 206 : 200);
     if (isPartial) {
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Range', `bytes ${start}-${effectiveEnd}/${totalSize}`);
     }
     res.setHeader('Content-Length', contentLength);
     res.setHeader('Content-Type', resolvedMime);
 
-    const startChunk = Math.floor(start / chunkSize);
-    const endChunk = Math.floor(end / chunkSize);
-
     try {
-      let currentPromise: Promise<Buffer | null> | null = loadMediaChunkFromMongo(meta.key, startChunk, meta.scope);
-      for (let idx = startChunk; idx <= endChunk; idx++) {
-        if (res.writableEnded || res.destroyed) break;
-        const nextPromise = idx + 1 <= endChunk ? loadMediaChunkFromMongo(meta.key, idx + 1, meta.scope) : null;
-        const buf = await currentPromise;
-        currentPromise = nextPromise;
-        if (!buf) break;
-        const chunkGlobalStart = idx * chunkSize;
-        const sliceStart = Math.max(0, start - chunkGlobalStart);
-        const sliceEnd = Math.min(buf.length, end - chunkGlobalStart + 1);
-        if (sliceEnd > sliceStart) {
-          const ok = res.write(buf.subarray(sliceStart, sliceEnd));
-          if (!ok) {
-            await new Promise<void>(resolve => res.once('drain', resolve));
+      if (preloaded) {
+        for (let i = 0; i < preloaded.length; i++) {
+          if (res.writableEnded || res.destroyed) break;
+          const buf = preloaded[i];
+          if (!buf) break;
+          const chunkGlobalStart = (startChunk + i) * chunkSize;
+          const sliceStart = Math.max(0, start - chunkGlobalStart);
+          const sliceEnd = Math.min(buf.length, effectiveEnd - chunkGlobalStart + 1);
+          if (sliceEnd > sliceStart) {
+            const ok = res.write(buf.subarray(sliceStart, sliceEnd));
+            if (!ok) {
+              await new Promise<void>(resolve => res.once('drain', resolve));
+            }
+          }
+        }
+      } else {
+        let currentPromise: Promise<Buffer | null> | null = loadMediaChunkFromMongo(meta.key, startChunk, meta.scope);
+        for (let idx = startChunk; idx <= endChunk; idx++) {
+          if (res.writableEnded || res.destroyed) break;
+          const nextPromise = idx + 1 <= endChunk ? loadMediaChunkFromMongo(meta.key, idx + 1, meta.scope) : null;
+          const buf = await currentPromise;
+          currentPromise = nextPromise;
+          if (!buf) break;
+          const chunkGlobalStart = idx * chunkSize;
+          const sliceStart = Math.max(0, start - chunkGlobalStart);
+          const sliceEnd = Math.min(buf.length, effectiveEnd - chunkGlobalStart + 1);
+          if (sliceEnd > sliceStart) {
+            const ok = res.write(buf.subarray(sliceStart, sliceEnd));
+            if (!ok) {
+              await new Promise<void>(resolve => res.once('drain', resolve));
+            }
           }
         }
       }
@@ -988,7 +1033,7 @@ export class MediaService {
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
     const resolvedMime = this.getMimeType(filePath, mimeType);
-    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
+    const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(3.0 * 1024 * 1024) : null;
 
     if (downloadFilename) {
       res.setHeader('Content-Disposition', this.formatContentDispositionAttachment(downloadFilename));

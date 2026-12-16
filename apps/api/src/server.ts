@@ -6847,19 +6847,43 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
   }
 });
 
-// Stream Social Post Media (HTTP 206 Range, supports ?index=N and adaptive ?quality=auto|1080p|720p|480p|orig)
-app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) => {
-  await ensureAppReady();
-  const postIdParam = String(req.params.id || '').trim();
-  let post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
-  if (!post) {
-    if (!isMongoConnected()) await connectMongoDB();
-    await syncLatestFromMongoIfNewer(true);
+const socialPostStreamMetaCache = new Map<string, { row: any; exp: number }>();
+
+async function resolveStreamPostFast(postIdParam: string): Promise<any | null> {
+  const now = Date.now();
+  const cached = socialPostStreamMetaCache.get(postIdParam);
+  if (cached && cached.exp > now) return cached.row;
+
+  let post: any = null;
+  if (getDb()) {
     post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
   }
   if (!post) {
+    if (!isMongoConnected()) await connectMongoDB();
     post = await fetchSocialPostByIdFromMongo(postIdParam);
   }
+  if (!post) {
+    await ensureAppReady();
+    post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+    if (!post) {
+      await syncLatestFromMongoIfNewer(true);
+      post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+    }
+  }
+  if (post) {
+    if (socialPostStreamMetaCache.size > 400) {
+      const oldest = socialPostStreamMetaCache.keys().next().value;
+      if (oldest) socialPostStreamMetaCache.delete(oldest);
+    }
+    socialPostStreamMetaCache.set(postIdParam, { row: post, exp: now + 90_000 });
+  }
+  return post || null;
+}
+
+// Stream Social Post Media (HTTP 206 Range, supports ?index=N and adaptive ?quality=auto|1080p|720p|480p|orig)
+app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) => {
+  const postIdParam = String(req.params.id || '').trim();
+  const post = await resolveStreamPostFast(postIdParam);
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
   const idx = Math.max(0, Number(req.query.index || 0) || 0);
@@ -6904,14 +6928,32 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
       if (target.object_key) orderedCandidates.push({ bucket: 'originals', key: target.object_key, mime: target.mime_type || post.mime_type });
     }
 
+    const declaredSize = Number(target.size || post.size || 0);
     for (const cand of orderedCandidates) {
-      const localOrBlob = await ensureStorageFile(cand.bucket, cand.key, 'social');
-      if (localOrBlob && fs.existsSync(localOrBlob)) {
-        return MediaService.streamFileWithRange(req, res, localOrBlob, cand.mime);
+      const localDisk = resolveStorageFile(cand.bucket, cand.key, 'social');
+      if (localDisk && fs.existsSync(localDisk)) {
+        return MediaService.streamFileWithRange(req, res, localDisk, cand.mime);
       }
-      const streamedChunk = await MediaService.streamMongoChunksWithRange(req, res, cand.key, cand.mime, undefined, 'social');
-      if (streamedChunk) return;
+      // Large (>12MB) and chunk-uploaded videos live in MediaChunkModel; check chunks first to avoid wasted MediaBlob lookups.
+      const preferChunksFirst =
+        (cand.bucket === 'originals' && declaredSize > 12 * 1024 * 1024) ||
+        cand.key.includes('_soc.');
+      if (preferChunksFirst) {
+        const streamedChunk = await MediaService.streamMongoChunksWithRange(req, res, cand.key, cand.mime, undefined, 'social');
+        if (streamedChunk) return;
+      }
+      if (declaredSize <= 12 * 1024 * 1024 || cand.bucket === 'previews') {
+        const restoredBlob = await ensureStorageFile(cand.bucket, cand.key, 'social');
+        if (restoredBlob && fs.existsSync(restoredBlob)) {
+          return MediaService.streamFileWithRange(req, res, restoredBlob, cand.mime);
+        }
+      }
+      if (!preferChunksFirst) {
+        const streamedChunk = await MediaService.streamMongoChunksWithRange(req, res, cand.key, cand.mime, undefined, 'social');
+        if (streamedChunk) return;
+      }
     }
+    return res.status(404).json({ error: 'Media file missing from storage' });
   }
 
   await ensureStorageFile('originals', target.object_key, 'social');
@@ -6924,14 +6966,14 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
     mime_type: target.mime_type,
     stream_preview_key: target.stream_preview_key
   }, 'social');
-  if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.preview_key || post.preview_key)) {
+  if (!fs.existsSync(filePath) && (target.preview_key || post.preview_key)) {
     const fallbackPreview = await ensureStorageFile('previews', target.preview_key || post.preview_key, 'social');
     if (fallbackPreview) {
       filePath = fallbackPreview;
       mimeType = 'image/webp';
     }
   }
-  if (!fs.existsSync(filePath) && effectivePostType !== 'video' && (target.thumbnail_key || post.thumbnail_key)) {
+  if (!fs.existsSync(filePath) && (target.thumbnail_key || post.thumbnail_key)) {
     const fallbackThumb = await ensureStorageFile('thumbnails', target.thumbnail_key || post.thumbnail_key, 'social');
     if (fallbackThumb) {
       filePath = fallbackThumb;
@@ -9437,37 +9479,79 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
   }
 });
 
-// Stream Moment Media
-app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response) => {
-  await ensureAppReady();
-  const momentIdParam = String(req.params.id || '').trim();
-  let m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
-  if (!m) {
-    if (!isMongoConnected()) await connectMongoDB();
-    await syncLatestFromMongoIfNewer(true);
+const socialMomentStreamMetaCache = new Map<string, { row: any; exp: number }>();
+
+async function resolveStreamMomentFast(momentIdParam: string): Promise<any | null> {
+  const now = Date.now();
+  const cached = socialMomentStreamMetaCache.get(momentIdParam);
+  if (cached && cached.exp > now) return cached.row;
+
+  let m: any = null;
+  if (getDb()) {
     m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
   }
   if (!m) {
+    if (!isMongoConnected()) await connectMongoDB();
     m = await fetchSocialMomentByIdFromMongo(momentIdParam);
   }
+  if (!m) {
+    await ensureAppReady();
+    m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
+    if (!m) {
+      await syncLatestFromMongoIfNewer(true);
+      m = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentIdParam) as any;
+    }
+  }
+  if (m) {
+    if (socialMomentStreamMetaCache.size > 400) {
+      const oldest = socialMomentStreamMetaCache.keys().next().value;
+      if (oldest) socialMomentStreamMetaCache.delete(oldest);
+    }
+    socialMomentStreamMetaCache.set(momentIdParam, { row: m, exp: now + 90_000 });
+  }
+  return m || null;
+}
+
+// Stream Moment Media
+app.get('/api/v1/social/moments/:id/stream', async (req: Request, res: Response) => {
+  const momentIdParam = String(req.params.id || '').trim();
+  const m = await resolveStreamMomentFast(momentIdParam);
   if (!m) return res.status(404).json({ error: 'Moment not found' });
 
   if (m.media_type === 'video') {
+    const declaredSize = Number(m.size || 0);
     if (m.stream_preview_key) {
-      const prevLocal = await ensureStorageFile('previews', m.stream_preview_key, 'social');
-      if (prevLocal && fs.existsSync(prevLocal)) {
-        return MediaService.streamFileWithRange(req, res, prevLocal, 'video/mp4');
+      const prevDisk = resolveStorageFile('previews', m.stream_preview_key, 'social');
+      if (prevDisk && fs.existsSync(prevDisk)) {
+        return MediaService.streamFileWithRange(req, res, prevDisk, 'video/mp4');
+      }
+      const prevBlob = await ensureStorageFile('previews', m.stream_preview_key, 'social');
+      if (prevBlob && fs.existsSync(prevBlob)) {
+        return MediaService.streamFileWithRange(req, res, prevBlob, 'video/mp4');
       }
       const streamedPreview = await MediaService.streamMongoChunksWithRange(req, res, m.stream_preview_key, 'video/mp4', undefined, 'social');
       if (streamedPreview) return;
     }
     if (m.object_key) {
-      const origLocal = await ensureStorageFile('originals', m.object_key, 'social');
-      if (origLocal && fs.existsSync(origLocal)) {
-        return MediaService.streamFileWithRange(req, res, origLocal, m.mime_type || 'video/mp4');
+      const origDisk = resolveStorageFile('originals', m.object_key, 'social');
+      if (origDisk && fs.existsSync(origDisk)) {
+        return MediaService.streamFileWithRange(req, res, origDisk, m.mime_type || 'video/mp4');
       }
-      const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type || 'video/mp4', undefined, 'social');
-      if (streamedOrig) return;
+      const preferChunksFirst = declaredSize > 12 * 1024 * 1024 || String(m.object_key).includes('_soc.');
+      if (preferChunksFirst) {
+        const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type || 'video/mp4', undefined, 'social');
+        if (streamedOrig) return;
+      }
+      if (declaredSize <= 12 * 1024 * 1024) {
+        const origBlob = await ensureStorageFile('originals', m.object_key, 'social');
+        if (origBlob && fs.existsSync(origBlob)) {
+          return MediaService.streamFileWithRange(req, res, origBlob, m.mime_type || 'video/mp4');
+        }
+      }
+      if (!preferChunksFirst) {
+        const streamedOrig = await MediaService.streamMongoChunksWithRange(req, res, m.object_key, m.mime_type || 'video/mp4', undefined, 'social');
+        if (streamedOrig) return;
+      }
     }
     return res.status(404).json({ error: 'Media file missing from storage' });
   }
