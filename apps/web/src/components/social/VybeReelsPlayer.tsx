@@ -75,6 +75,8 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   const autoRetryTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const resumeTimeRef = useRef<Record<string, number>>({});
   const prefetchedRangesRef = useRef<Set<string>>(new Set());
+  const prevActiveIndexRef = useRef<number>(-1);
+  const scrollSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
@@ -202,7 +204,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
     return () => clearTimeout(timer);
   }, [initialTargetPostId, reels.length]);
 
-  // Smooth IntersectionObserver snap tracking (avoids getBoundingClientRect jitter during scroll)
+  // Smooth IntersectionObserver + scroll-settle snap tracking so every swipe updates activeIndex reliably
   useEffect(() => {
     const root = containerRef.current;
     if (!root || reels.length === 0) return;
@@ -232,8 +234,48 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
       if (el && idx < reels.length) observer.observe(el);
     });
 
-    return () => observer.disconnect();
+    const handleScrollSettle = () => {
+      if (scrollSnapTimerRef.current) clearTimeout(scrollSnapTimerRef.current);
+      scrollSnapTimerRef.current = setTimeout(() => {
+        const slideH = root.clientHeight;
+        if (!slideH) return;
+        const snappedIdx = Math.max(0, Math.min(reels.length - 1, Math.round(root.scrollTop / slideH)));
+        onChangeActiveIndex(snappedIdx);
+      }, 90);
+    };
+    root.addEventListener('scroll', handleScrollSettle, { passive: true });
+
+    return () => {
+      observer.disconnect();
+      root.removeEventListener('scroll', handleScrollSettle);
+      if (scrollSnapTimerRef.current) clearTimeout(scrollSnapTimerRef.current);
+    };
   }, [reels.length, onChangeActiveIndex]);
+
+  // Auto-unpause whenever the user scrolls to a new reel slide
+  useEffect(() => {
+    const activeReel = reels[safeActiveIndex];
+    if (!activeReel) return;
+    if (prevActiveIndexRef.current !== safeActiveIndex) {
+      prevActiveIndexRef.current = safeActiveIndex;
+      setPausedMap(prev => (prev[activeReel.id] ? { ...prev, [activeReel.id]: false } : prev));
+    }
+  }, [safeActiveIndex, reels]);
+
+  const tryAutoPlayVideo = (vid: HTMLVideoElement | null, wantMuted: boolean) => {
+    if (!vid) return;
+    vid.muted = wantMuted;
+    const playAttempt = vid.play();
+    if (playAttempt && typeof playAttempt.catch === 'function') {
+      playAttempt.catch((err: any) => {
+        // Never poison pausedMap on AbortError/loading stall; only fall back to muted autoplay if audio policy blocked
+        if (!vid.muted && (err?.name === 'NotAllowedError' || err?.name === 'SecurityError')) {
+          vid.muted = true;
+          vid.play().catch(() => { });
+        }
+      });
+    }
+  };
 
   // Play ONLY the active reel and cleanly pause all offscreen reels
   useEffect(() => {
@@ -244,20 +286,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
       if (idx === safeActiveIndex) {
         vid.muted = muted;
         if (!pausedMap[post.id]) {
-          const playAttempt = vid.play();
-          if (playAttempt && typeof playAttempt.catch === 'function') {
-            playAttempt.catch(() => {
-              // If browser blocked unmuted autoplay, retry muted smoothly instead of freezing
-              if (!vid.muted) {
-                vid.muted = true;
-                vid.play().catch(() => {
-                  setPausedMap(prev => ({ ...prev, [post.id]: true }));
-                });
-              } else {
-                setPausedMap(prev => ({ ...prev, [post.id]: true }));
-              }
-            });
-          }
+          tryAutoPlayVideo(vid, muted);
         } else if (!vid.paused) {
           vid.pause();
         }
@@ -383,6 +412,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     ref={el => { videoRefs.current[post.id] = el; }}
                     src={retryNonce > 0 ? `${streamInfo.src}${streamInfo.src.includes('?') ? '&' : '?'}r=${retryNonce}` : streamInfo.src}
                     poster={post.previewUrl || post.thumbnailUrl || undefined}
+                    autoPlay={idx === safeActiveIndex && !isPaused}
                     loop
                     playsInline
                     disablePictureInPicture
@@ -399,7 +429,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                       if (idx === safeActiveIndex) setActiveReelReady(true);
                       setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
                       if (idx === safeActiveIndex && !pausedMap[post.id] && e.currentTarget.paused) {
-                        e.currentTarget.play().catch(() => { });
+                        tryAutoPlayVideo(e.currentTarget, muted);
                       }
                     }}
                     onLoadedMetadata={e => {
@@ -431,7 +461,13 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                         }
                       }
                     }}
-                    onCanPlay={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
+                    onCanPlay={e => {
+                      if (idx === safeActiveIndex) setActiveReelReady(true);
+                      setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev));
+                      if (idx === safeActiveIndex && !pausedMap[post.id] && e.currentTarget.paused) {
+                        tryAutoPlayVideo(e.currentTarget, muted);
+                      }
+                    }}
                     onCanPlayThrough={() => setBufferingMap(prev => (prev[post.id] ? { ...prev, [post.id]: false } : prev))}
                     onPlaying={() => {
                       if (idx === safeActiveIndex) setActiveReelReady(true);
