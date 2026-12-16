@@ -8099,25 +8099,51 @@ app.post('/api/v1/social/calls/initiate', authMiddleware, async (req: Request, r
   res.status(201).json({ call: formatPingCallRow(row, callerKey) });
 });
 
+const PING_CALL_RING_TIMEOUT_MS = 45_000;
+
+async function expireRingingRowIfTimedOut(row: any): Promise<any> {
+  if (!row || row.status !== 'ringing') return row;
+  const startedMs = Date.parse(String(row.started_at || row.updated_at || ''));
+  if (!Number.isFinite(startedMs) || Date.now() - startedMs < PING_CALL_RING_TIMEOUT_MS) {
+    return row;
+  }
+  const nowIso = new Date().toISOString();
+  try {
+    db.prepare(`UPDATE ping_calls SET status = 'missed', ended_at = ?, updated_at = ? WHERE id = ? AND status = 'ringing'`)
+      .run(nowIso, nowIso, row.id);
+    await updatePingCallInMongo(row.id, { status: 'missed', ended_at: nowIso });
+  } catch { }
+  return { ...row, status: 'missed', ended_at: nowIso, updated_at: nowIso };
+}
+
 app.get('/api/v1/social/calls/incoming', authMiddleware, async (req: Request, res: Response) => {
   await ensureAppReady();
   res.setHeader('Cache-Control', 'no-store');
   const userId = req.user!.id;
-  const mongoRow = await fetchIncomingPingCallFromMongo(userId);
   let row: any = null;
-  if (mongoRow) {
-    if (!db.prepare('SELECT id FROM users WHERE id = ?').get(mongoRow.caller_key)) {
-      await reconcileUsersAndProfilesFromMongo();
+  if (isMongoConnected()) {
+    const mongoRow = await fetchIncomingPingCallFromMongo(userId);
+    if (mongoRow) {
+      if (!db.prepare('SELECT id FROM users WHERE id = ?').get(mongoRow.caller_key)) {
+        await reconcileUsersAndProfilesFromMongo();
+      }
+      row = syncPingCallDocToSqlite(mongoRow);
+    } else {
+      // Never resurrect calls from a warm serverless container's stale SQLite once MongoDB shows none ringing
+      const nowIso = new Date().toISOString();
+      db.prepare(`UPDATE ping_calls SET status = 'missed', ended_at = COALESCE(ended_at, ?), updated_at = ? WHERE callee_key = ? AND status = 'ringing'`)
+        .run(nowIso, nowIso, userId);
     }
-    row = syncPingCallDocToSqlite(mongoRow);
   } else {
     row = db.prepare(`
       SELECT * FROM ping_calls
       WHERE callee_key = ? AND status = 'ringing'
-        AND REPLACE(SUBSTR(updated_at, 1, 19), 'T', ' ') >= datetime('now', '-65 seconds')
+        AND REPLACE(SUBSTR(started_at, 1, 19), 'T', ' ') >= datetime('now', '-45 seconds')
       ORDER BY started_at DESC
       LIMIT 1
     `).get(userId) as any;
+    row = await expireRingingRowIfTimedOut(row);
+    if (row && row.status !== 'ringing') row = null;
   }
 
   res.json({ call: row ? formatPingCallRow(row, userId) : null });
@@ -8127,11 +8153,12 @@ app.get('/api/v1/social/calls/:callId', authMiddleware, async (req: Request, res
   await ensureAppReady();
   res.setHeader('Cache-Control', 'no-store');
   const userId = req.user!.id;
-  const row = await resolvePingCallRow(String(req.params.callId || '').trim());
+  let row = await resolvePingCallRow(String(req.params.callId || '').trim());
   if (!row) return res.status(404).json({ error: 'Call session not found' });
   if (row.caller_key !== userId && row.callee_key !== userId) {
     return res.status(403).json({ error: 'Not authorized for this call' });
   }
+  row = await expireRingingRowIfTimedOut(row);
   res.json({ call: formatPingCallRow(row, userId) });
 });
 

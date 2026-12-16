@@ -420,6 +420,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const callRingTimeoutRef = useRef<any>(null);
   const ringToneStopRef = useRef<(() => void) | null>(null);
   const incomingRingIdRef = useRef<string | null>(null);
+  const incomingRingTimeoutRef = useRef<any>(null);
+  const dismissedCallIdsRef = useRef<Set<string>>(new Set());
+  const markCallDismissed = (id?: string | null) => {
+    if (!id) return;
+    if (dismissedCallIdsRef.current.size > 50) {
+      const first = dismissedCallIdsRef.current.values().next().value;
+      if (first) dismissedCallIdsRef.current.delete(first);
+    }
+    dismissedCallIdsRef.current.add(id);
+  };
   const iceRestartedRef = useRef(false);
   const callDurationSecRef = useRef(0);
   callDurationSecRef.current = callDurationSec;
@@ -1342,6 +1352,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   };
 
   const stopRingTone = () => {
+    if (incomingRingTimeoutRef.current) {
+      clearTimeout(incomingRingTimeoutRef.current);
+      incomingRingTimeoutRef.current = null;
+    }
     try {
       ringToneStopRef.current?.();
     } catch { }
@@ -1355,11 +1369,17 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
       let stopped = false;
+      let currentOsc: OscillatorNode | null = null;
+      let currentGain: GainNode | null = null;
+      let maxSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
       const playPulse = () => {
         if (stopped || ctx.state === 'closed') return;
         const now = ctx.currentTime;
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
+        currentOsc = osc;
+        currentGain = gain;
         osc.type = 'sine';
         osc.frequency.setValueAtTime(mode === 'incoming' ? 523.25 : 440, now);
         if (mode === 'incoming') {
@@ -1370,16 +1390,41 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         gain.gain.exponentialRampToValueAtTime(0.001, now + (mode === 'incoming' ? 0.45 : 0.65));
         osc.connect(gain);
         gain.connect(ctx.destination);
+        osc.onended = () => {
+          if (currentOsc === osc) currentOsc = null;
+          if (currentGain === gain) currentGain = null;
+        };
         osc.start(now);
         osc.stop(now + 0.7);
       };
-      ctx.resume?.().then(() => playPulse()).catch(() => {});
+
       const interval = setInterval(playPulse, mode === 'incoming' ? 2200 : 2800);
-      ringToneStopRef.current = () => {
+      const stopAll = () => {
+        if (stopped) return;
         stopped = true;
         clearInterval(interval);
+        if (maxSafetyTimer) {
+          clearTimeout(maxSafetyTimer);
+          maxSafetyTimer = null;
+        }
+        try {
+          if (currentGain && ctx.state !== 'closed') {
+            currentGain.gain.cancelScheduledValues(ctx.currentTime);
+            currentGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+          }
+          currentOsc?.stop();
+        } catch { }
+        currentOsc = null;
+        currentGain = null;
         try { ctx.close(); } catch { }
       };
+      // Hard fail-safe cap at 45s so ringtone can never continue indefinitely
+      maxSafetyTimer = setTimeout(stopAll, 45500);
+      ringToneStopRef.current = stopAll;
+
+      ctx.resume?.().then(() => {
+        if (!stopped) playPulse();
+      }).catch(() => {});
     } catch { }
   };
 
@@ -1483,6 +1528,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const endCallSession = async (reason: 'ended' | 'declined' | 'missed' = 'ended', explicitCallId?: string, partnerToRefresh?: string) => {
     callAbortedRef.current = true;
     const cid = explicitCallId || activeCallRef.current?.id;
+    markCallDismissed(cid);
+    markCallDismissed(incomingRingIdRef.current);
     const pKey = partnerToRefresh || activeCallRef.current?.peer?.profileKey;
     const dur = callDurationSecRef.current;
     stopCallResources();
@@ -1769,6 +1816,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }
 
     callAbortedRef.current = false;
+    markCallDismissed(inc.id);
     stopCallResources();
     setIncomingCall(null);
     const callType: 'audio' | 'video' = inc.callType === 'video' ? 'video' : 'audio';
@@ -1850,9 +1898,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
   const handleDeclineIncomingCall = async (inc: any) => {
     if (!inc?.id) {
+      incomingRingIdRef.current = null;
+      stopRingTone();
       setIncomingCall(null);
       return;
     }
+    markCallDismissed(inc.id);
+    incomingRingIdRef.current = null;
+    stopRingTone();
     setIncomingCall(null);
     await endCallSession('declined', inc.id, inc.caller?.profileKey);
   };
@@ -1983,6 +2036,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   useEffect(() => {
     if (!isLoggedIn || !token || activeCall?.id) return;
     let cancelled = false;
+    const clearIncomingRingState = () => {
+      if (incomingRingIdRef.current) {
+        incomingRingIdRef.current = null;
+      }
+      stopRingTone();
+      setIncomingCall(null);
+    };
     const pollIncoming = async () => {
       try {
         const res = await fetch('/api/v1/social/calls/incoming', {
@@ -1990,18 +2050,41 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           cache: 'no-store'
         });
         const data = await res.json();
-        if (!cancelled && res.ok) {
-          const nextCall = data.call || null;
-          setIncomingCall(nextCall);
-          if (nextCall?.id) {
-            if (incomingRingIdRef.current !== nextCall.id) {
-              incomingRingIdRef.current = nextCall.id;
-              startRingTone('incoming');
-            }
-          } else if (incomingRingIdRef.current) {
-            incomingRingIdRef.current = null;
-            stopRingTone();
-          }
+        if (cancelled || activeCallRef.current?.id || !res.ok) return;
+        const nextCall = data.call || null;
+        if (!nextCall?.id || dismissedCallIdsRef.current.has(nextCall.id)) {
+          clearIncomingRingState();
+          return;
+        }
+        const startedMs = Date.parse(String(nextCall.startedAt || ''));
+        const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+        if (elapsedMs >= 45000) {
+          markCallDismissed(nextCall.id);
+          clearIncomingRingState();
+          fetch(`/api/v1/social/calls/${encodeURIComponent(nextCall.id)}/end`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ reason: 'missed', durationSeconds: 0 })
+          }).catch(() => { });
+          return;
+        }
+
+        setIncomingCall(nextCall);
+        if (incomingRingIdRef.current !== nextCall.id) {
+          incomingRingIdRef.current = nextCall.id;
+          startRingTone('incoming');
+          const remainingMs = Math.max(500, 45000 - elapsedMs);
+          if (incomingRingTimeoutRef.current) clearTimeout(incomingRingTimeoutRef.current);
+          incomingRingTimeoutRef.current = setTimeout(() => {
+            markCallDismissed(nextCall.id);
+            clearIncomingRingState();
+            fetch(`/api/v1/social/calls/${encodeURIComponent(nextCall.id)}/end`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ reason: 'missed', durationSeconds: 0 })
+            }).catch(() => { });
+            showToast('Missed call');
+          }, remainingMs);
         }
       } catch { }
     };
@@ -2010,6 +2093,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     return () => {
       cancelled = true;
       clearInterval(t);
+      if (incomingRingTimeoutRef.current) {
+        clearTimeout(incomingRingTimeoutRef.current);
+        incomingRingTimeoutRef.current = null;
+      }
+      if (!activeCallRef.current?.id) {
+        incomingRingIdRef.current = null;
+        stopRingTone();
+      }
     };
   }, [isLoggedIn, token, activeCall?.id]);
 
@@ -2028,9 +2119,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         const c = data.call;
 
         if (c.status === 'ended' || c.status === 'declined' || c.status === 'missed') {
+          markCallDismissed(cid);
           const pKey = activeCallRef.current?.peer?.profileKey;
           stopCallResources();
           setActiveCall(null);
+          setIncomingCall(null);
           showToast(
             c.status === 'declined'
               ? 'Call declined.'

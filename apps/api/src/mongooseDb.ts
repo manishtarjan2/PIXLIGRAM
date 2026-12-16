@@ -1797,14 +1797,37 @@ export async function fetchPingCallByIdFromMongo(callId: string): Promise<any | 
 export async function fetchIncomingPingCallFromMongo(calleeKey: string): Promise<any | null> {
   if (!isMongoConnected() || !calleeKey) return null;
   try {
-    const cutoff = Date.now() - 65_000;
-    return await PingCallModel.findOne({
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const docs = await PingCallModel.find({
       callee_key: calleeKey,
       status: 'ringing',
-      updated_at_ms: { $gte: cutoff }
+      updated_at_ms: { $gte: nowMs - 180_000 }
     })
-      .sort({ updated_at_ms: -1 })
+      .sort({ started_at: -1, updated_at_ms: -1 })
+      .limit(5)
       .lean();
+
+    const expiredIds: string[] = [];
+    let validDoc: any = null;
+    for (const doc of docs as any[]) {
+      const startedMs = Date.parse(String(doc.started_at || doc.updated_at || ''));
+      const ageMs = Number.isFinite(startedMs) ? nowMs - startedMs : nowMs - Number(doc.updated_at_ms || 0);
+      if (doc.ended_at || !Number.isFinite(ageMs) || ageMs >= 45_000 || ageMs < -30_000) {
+        if (doc.id) expiredIds.push(doc.id);
+      } else if (!validDoc) {
+        validDoc = doc;
+      } else if (doc.id) {
+        expiredIds.push(doc.id);
+      }
+    }
+    if (expiredIds.length > 0) {
+      await PingCallModel.updateMany(
+        { id: { $in: expiredIds }, status: 'ringing' },
+        { $set: { status: 'missed', ended_at: nowIso, updated_at: nowIso, updated_at_ms: nowMs } }
+      ).catch(() => { });
+    }
+    return validDoc;
   } catch {
     return null;
   }
