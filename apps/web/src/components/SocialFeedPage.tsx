@@ -2006,6 +2006,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const idx = vybePosts.findIndex(p => p.id === postId);
     setActiveVybeIndex(idx >= 0 ? idx : 0);
     setVybeMuted(false);
+    setSearchQuery('');
     setActiveProfileKey(null);
     setEditingProfile(false);
     setFeedScope('clips');

@@ -13,7 +13,8 @@ export default async function handler(req: any, res: any) {
         url.startsWith('/storage/previews/') ||
         url.startsWith('/api/v1/storage/thumbnails/') ||
         url.startsWith('/api/v1/storage/previews/') ||
-        url.startsWith('/api/v1/social/qr'));
+        url.startsWith('/api/v1/social/qr') ||
+        url.includes('/stream'));
 
     if (!isFastMediaAsset) {
       await ensureAppReady();
