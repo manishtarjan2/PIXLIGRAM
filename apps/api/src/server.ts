@@ -899,7 +899,7 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
   const scopeKey = eventId || '__all__';
   const now = Date.now();
   const prev = lastMediaReconcileAt.get(scopeKey) || 0;
-  if (!force && now - prev < 1500) return;
+  if (!force && now - prev < 10_000) return;
   lastMediaReconcileAt.set(scopeKey, now);
 
   if (!isMongoConnected()) {
@@ -1054,7 +1054,7 @@ let seededUsersProfilesToMongo = false;
 
 async function reconcileUsersAndProfilesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastUsersProfilesReconcileAt < 1500) return;
+  if (!force && now - lastUsersProfilesReconcileAt < 10_000) return;
   if (usersProfilesReconcilePromise) return usersProfilesReconcilePromise;
 
   usersProfilesReconcilePromise = (async () => {
@@ -1162,7 +1162,7 @@ let seededFollowsToMongo = false;
 
 async function reconcileSocialFollowsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastFollowsReconcileAt < 1500) return;
+  if (!force && now - lastFollowsReconcileAt < 10_000) return;
   if (followsReconcilePromise) return followsReconcilePromise;
 
   followsReconcilePromise = (async () => {
@@ -1247,7 +1247,7 @@ let seededFusionsToMongo = false;
 
 async function reconcileSocialFusionsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastFusionsReconcileAt < 1500) return;
+  if (!force && now - lastFusionsReconcileAt < 10_000) return;
   if (fusionsReconcilePromise) return fusionsReconcilePromise;
 
   fusionsReconcilePromise = (async () => {
@@ -1330,7 +1330,7 @@ let seededEventsInvitesToMongo = false;
 
 async function reconcileEventsAndInvitesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastEventsInvitesReconcileAt < 1500) return;
+  if (!force && now - lastEventsInvitesReconcileAt < 10_000) return;
   if (eventsInvitesReconcilePromise) return eventsInvitesReconcilePromise;
 
   eventsInvitesReconcilePromise = (async () => {
@@ -5937,7 +5937,7 @@ let tombstoneSyncPromise: Promise<void> | null = null;
 
 async function reconcileSocialTombstonesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastTombstoneSyncAt < 3000) return;
+  if (!force && now - lastTombstoneSyncAt < 10_000) return;
   if (tombstoneSyncPromise) return tombstoneSyncPromise;
 
   tombstoneSyncPromise = (async () => {
@@ -6033,7 +6033,7 @@ let seededPostsToMongo = false;
 
 async function reconcileSocialPostsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastPostsReconcileAt < 1500) return;
+  if (!force && now - lastPostsReconcileAt < 10_000) return;
   if (postsReconcilePromise) return postsReconcilePromise;
 
   postsReconcilePromise = (async () => {
@@ -6146,7 +6146,7 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
     reconcileSocialFusionsFromMongo()
   ]);
   const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
-  await cacheSetString(redisKey, result.json, 20);
+  await cacheSetString(redisKey, result.json, 60);
   res.setHeader('X-Pixlix-Cache', 'MISS');
   res.send(result.json);
 });
@@ -6209,7 +6209,7 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
   const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
   const payload = `{"posts":${postsResult.json},"moments":${momentsResult.json}}`;
-  await cacheSetString(redisKey, payload, 20);
+  await cacheSetString(redisKey, payload, 60);
   res.setHeader('X-Pixlix-Cache', 'MISS');
   res.send(payload);
 });
@@ -7467,13 +7467,24 @@ app.post('/api/v1/social/follow', async (req: Request, res: Response) => {
 // List Community Profiles & Creators
 app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
   await ensureAppReady();
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const search = String(req.query.q || '').trim().toLowerCase();
+
+  const socVer = await getNamespaceVersion('social');
+  const redisKey = `pix:profiles:v${socVer}:${viewerKey || 'anon'}:${search || '_'}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  const cached = await cacheGetString(redisKey);
+  if (cached) {
+    res.setHeader('X-Pixlix-Cache', cached.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(cached.value);
+  }
+
   await Promise.all([
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFollowsFromMongo()
   ]);
-  const tokenUser = extractTokenUser(req);
-  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
-  const search = String(req.query.q || '').trim().toLowerCase();
 
   const keys = new Set<string>();
   const savedProfiles = db.prepare('SELECT profile_key FROM social_profiles').all() as { profile_key: string }[];
@@ -7529,8 +7540,10 @@ app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
     })
     .sort((a, b) => (b.postsCount - a.postsCount) || (b.followersCount - a.followersCount));
 
-  res.setHeader('Cache-Control', 'no-store');
-  res.json(profiles);
+  const profilesJson = JSON.stringify(profiles);
+  await cacheSetString(redisKey, profilesJson, 45);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.send(profilesJson);
 });
 
 // Get Full Profile (Details, Posts, Followers, Following)
@@ -7538,10 +7551,10 @@ app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Respons
   await ensureAppReady();
   await syncLatestFromMongoIfNewer(false);
   await Promise.all([
-    reconcileSocialTombstonesFromMongo(true),
-    reconcileSocialPostsFromMongo(true),
-    reconcileUsersAndProfilesFromMongo(true),
-    reconcileSocialFollowsFromMongo(true),
+    reconcileSocialTombstonesFromMongo(),
+    reconcileSocialPostsFromMongo(),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileSocialFollowsFromMongo(),
     reconcileEventsAndInvitesFromMongo(),
     reconcileSocialFusionsFromMongo(true)
   ]);
@@ -9171,72 +9184,98 @@ function getSocialMomentsCached(viewerKey: string, isAdmin = false) {
   return entry;
 }
 
-async function reconcileSocialMomentsFromMongo(): Promise<void> {
-  try {
-    if (!isMongoConnected()) await connectMongoDB();
-    if (!isMongoConnected()) return;
-    const [cloudMoments, tombstones] = await Promise.all([
-      fetchActiveSocialMomentsFromMongo(),
-      fetchSocialTombstonesFromMongo()
-    ]);
-    if (!cloudMoments.length) return;
-    const deletedSet = new Set<string>(tombstones?.momentIds || []);
-    const upsertStmt = db.prepare(`
-      INSERT OR IGNORE INTO social_moments (
-        id, author_id, owner_key, author_name, author_role, caption, story_meta,
-        media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
-        mime_type, size, duration, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    let added = false;
-    db.transaction(() => {
-      for (const m of cloudMoments) {
-        if (!m?.id || deletedSet.has(m.id)) continue;
-        const exists = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(m.id);
-        if (!exists) {
-          upsertStmt.run(
-            m.id,
-            m.author_id || null,
-            m.owner_key || null,
-            m.author_name || 'PixLix Member',
-            m.author_role || 'member',
-            m.caption || null,
-            m.story_meta || null,
-            m.media_type,
-            m.object_key,
-            m.thumbnail_key || null,
-            m.preview_key || null,
-            m.stream_preview_key || null,
-            m.mime_type || 'image/jpeg',
-            Number(m.size) || 0,
-            Number(m.duration) || 0,
-            m.expires_at,
-            m.created_at || new Date().toISOString()
-          );
-          added = true;
+let lastMomentsReconcileAt = 0;
+let momentsReconcilePromise: Promise<void> | null = null;
+
+async function reconcileSocialMomentsFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastMomentsReconcileAt < 10_000) return;
+  if (momentsReconcilePromise) return momentsReconcilePromise;
+
+  momentsReconcilePromise = (async () => {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected()) return;
+      const [cloudMoments, tombstones] = await Promise.all([
+        fetchActiveSocialMomentsFromMongo(),
+        fetchSocialTombstonesFromMongo()
+      ]);
+      lastMomentsReconcileAt = Date.now();
+      if (!cloudMoments.length) return;
+      const deletedSet = new Set<string>(tombstones?.momentIds || []);
+      const upsertStmt = db.prepare(`
+        INSERT OR IGNORE INTO social_moments (
+          id, author_id, owner_key, author_name, author_role, caption, story_meta,
+          media_type, object_key, thumbnail_key, preview_key, stream_preview_key,
+          mime_type, size, duration, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      let added = false;
+      db.transaction(() => {
+        for (const m of cloudMoments) {
+          if (!m?.id || deletedSet.has(m.id)) continue;
+          const exists = db.prepare('SELECT id FROM social_moments WHERE id = ?').get(m.id);
+          if (!exists) {
+            upsertStmt.run(
+              m.id,
+              m.author_id || null,
+              m.owner_key || null,
+              m.author_name || 'PixLix Member',
+              m.author_role || 'member',
+              m.caption || null,
+              m.story_meta || null,
+              m.media_type,
+              m.object_key,
+              m.thumbnail_key || null,
+              m.preview_key || null,
+              m.stream_preview_key || null,
+              m.mime_type || 'image/jpeg',
+              Number(m.size) || 0,
+              Number(m.duration) || 0,
+              m.expires_at,
+              m.created_at || new Date().toISOString()
+            );
+            added = true;
+          }
         }
-      }
-    })();
-    if (added) momentsCache.clear();
-  } catch (err) {
-    console.warn('reconcileSocialMomentsFromMongo warning:', err);
-  }
+      })();
+      if (added) momentsCache.clear();
+    } catch (err) {
+      console.warn('reconcileSocialMomentsFromMongo warning:', err);
+    } finally {
+      momentsReconcilePromise = null;
+    }
+  })();
+
+  return momentsReconcilePromise;
 }
 
 // List active 24h Moments grouped by Creator (like Instagram Stories tray)
 app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
   await ensureAppReady();
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const isAdmin = tokenUser?.role === 'admin';
+
+  const socVer = await getNamespaceVersion('social');
+  const redisKey = `pix:moments:v${socVer}:${viewerKey || 'anon'}:${isAdmin ? 1 : 0}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  const cached = await cacheGetString(redisKey);
+  if (cached) {
+    res.setHeader('X-Pixlix-Cache', cached.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(cached.value);
+  }
+
   await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(),
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialMomentsFromMongo()
   ]);
-  const tokenUser = extractTokenUser(req);
-  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
-  const result = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+  const result = getSocialMomentsCached(viewerKey, isAdmin);
+  await cacheSetString(redisKey, result.json, 45);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
   res.send(result.json);
 });
 
@@ -9813,6 +9852,7 @@ app.delete('/api/v1/social/posts/:id/fusion/:collaboratorKey', async (req: Reque
 // Get Live Social Notifications (Follows, Post Likes, Comments, Comment Likes, Reposts, Moment Views, Fusion Invites & Responses, Event Invites & Responses, Missed Calls, Tips)
 app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
   await ensureAppReady();
+  res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 'no-store');
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
@@ -9820,12 +9860,20 @@ app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
     return res.json({ items: [], unreadCount: 0, lastSeenAt: null });
   }
 
+  const socVer = await getNamespaceVersion('social');
+  const redisKey = `pix:notif:v${socVer}:${viewerKey}`;
+  const cachedNotifs = await cacheGetString(redisKey);
+  if (cachedNotifs) {
+    res.setHeader('X-Pixlix-Cache', cachedNotifs.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(cachedNotifs.value);
+  }
+
   await Promise.all([
     syncLatestFromMongoIfNewer(),
-    reconcileEventsAndInvitesFromMongo(true),
+    reconcileEventsAndInvitesFromMongo(),
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFollowsFromMongo(),
-    reconcileSocialFusionsFromMongo(true),
+    reconcileSocialFusionsFromMongo(),
     reconcileSocialTombstonesFromMongo()
   ]);
 
@@ -10199,8 +10247,10 @@ app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
   items.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
   const sliced = items.slice(0, 60);
   const unreadCount = sliced.filter(i => i.unread).length;
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({ items: sliced, unreadCount, lastSeenAt: effectiveLastSeenIso });
+  const notifJson = JSON.stringify({ items: sliced, unreadCount, lastSeenAt: effectiveLastSeenIso });
+  await cacheSetString(redisKey, notifJson, 15);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.send(notifJson);
 });
 
 // Mark Social Notifications as Seen
@@ -10218,6 +10268,7 @@ app.post('/api/v1/social/notifications/read', async (req: Request, res: Response
     ON CONFLICT(viewer_key) DO UPDATE SET last_seen_at = excluded.last_seen_at
   `).run(viewerKey, nowIso);
   await upsertNotificationReadToMongo(viewerKey, nowIso);
+  await bumpNamespaceVersion('social');
   await flushDbSync();
   res.json({ success: true, lastSeenAt: nowIso });
 });

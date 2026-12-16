@@ -23,8 +23,6 @@ export default async function handler(req: any, res: any) {
           await connectMongoDB();
         }
         await syncLatestFromMongoIfNewer(false);
-      } else {
-        await syncLatestFromMongoIfNewer(false);
       }
     }
 

@@ -2044,6 +2044,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       setIncomingCall(null);
     };
     const pollIncoming = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !incomingRingIdRef.current) {
+        return;
+      }
       try {
         const res = await fetch('/api/v1/social/calls/incoming', {
           headers: { Authorization: `Bearer ${token}` },
@@ -2089,10 +2092,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       } catch { }
     };
     pollIncoming();
-    const t = setInterval(pollIncoming, 2500);
+    const t = setInterval(pollIncoming, 3500);
+    document.addEventListener('visibilitychange', pollIncoming);
     return () => {
       cancelled = true;
       clearInterval(t);
+      document.removeEventListener('visibilitychange', pollIncoming);
       if (incomingRingTimeoutRef.current) {
         clearTimeout(incomingRingTimeoutRef.current);
         incomingRingTimeoutRef.current = null;
@@ -2261,16 +2266,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     if (feedScope !== 'messages' && feedScope !== 'notifications') {
       const sameIdentity = lastFeedSyncRef.current.key === identityKey;
       const sameTab = lastFeedSyncRef.current.tab === tabParam;
-      const isFresh = sameIdentity && sameTab && now - lastFeedSyncRef.current.at < 15000 && posts.length > 0;
+      const isFresh = sameIdentity && sameTab && now - lastFeedSyncRef.current.at < 45000 && posts.length > 0;
       if (!isFresh) {
         loadFeedBootstrap(feedScope);
       }
     }
 
-    const auxFresh = lastAuxSyncRef.current.key === identityKey && now - lastAuxSyncRef.current.at < 15000;
+    const auxFresh = lastAuxSyncRef.current.key === identityKey && now - lastAuxSyncRef.current.at < 45000;
     if (feedScope === 'messages') {
       loadInbox(true);
-      loadProfilesList();
+      if (profilesList.length === 0) loadProfilesList();
     } else if (feedScope === 'notifications') {
       loadNotifications(false, true);
     } else {
@@ -2529,12 +2534,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
   useEffect(() => {
     if (!isLoggedIn || !token) return;
+    let lastAlertAt = Date.now();
     const refreshAlerts = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAlertAt < 20000) return;
+      lastAlertAt = now;
       loadNotifications(true, feedScope === 'notifications');
       loadMyEventLinksAndInvites();
     };
-    const interval = setInterval(refreshAlerts, 15000);
+    const interval = setInterval(refreshAlerts, 30000);
     window.addEventListener('focus', refreshAlerts);
     document.addEventListener('visibilitychange', refreshAlerts);
     return () => {

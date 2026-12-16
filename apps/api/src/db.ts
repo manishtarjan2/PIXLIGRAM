@@ -90,7 +90,7 @@ export async function flushDbSync(): Promise<void> {
 export async function syncLatestFromMongoIfNewer(force = false): Promise<boolean> {
   if (!sqlDb || !cachedSqlConstructor || needsCloudSync || syncInFlight) return false;
   const now = Date.now();
-  if (!force && now - lastFreshnessCheckAt < (isVercel ? 800 : 2000)) return false;
+  if (!force && now - lastFreshnessCheckAt < (isVercel ? 8000 : 5000)) return false;
   lastFreshnessCheckAt = now;
 
   if (!isMongoConnected()) {
