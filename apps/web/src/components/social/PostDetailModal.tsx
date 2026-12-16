@@ -6,6 +6,8 @@ import {
 } from 'lucide-react';
 import { formatTimeAgo, getStoryLookCss } from './socialConstants';
 import { VisualEffectsAndStickersLayer } from './VisualOverlays';
+import { FusionIcon } from './SocialIcons';
+import { downloadMediaFile } from '../../utils/mediaDownload';
 
 interface PostDetailModalProps {
   lightboxPost: any;
@@ -46,6 +48,9 @@ interface PostDetailModalProps {
   onSetModalReplyTarget: (target: { commentId: string; authorName: string } | null) => void;
   onSetModalCommentText: React.Dispatch<React.SetStateAction<string>>;
   onAddComment: (postId: string, e: React.FormEvent, text: string, parentId: string | null) => void;
+  onRespondFusion?: (postId: string, action: 'accept' | 'decline') => void;
+  fusionRespondingId?: string | null;
+  onDownloadError?: (msg: string) => void;
   renderCollageGrid: (
     items: { src: string; isVideo: boolean; poster?: string; alt: string }[],
     layout: 'grid' | 'hero' | 'split',
@@ -92,8 +97,12 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   onSetModalReplyTarget,
   onSetModalCommentText,
   onAddComment,
+  onRespondFusion,
+  fusionRespondingId,
+  onDownloadError,
   renderCollageGrid
 }) => {
+  const [downloadingOriginal, setDownloadingOriginal] = React.useState(false);
   if (!lightboxPost) return null;
 
   const currentIndex = modalItems.findIndex((i: any) => i.id === lightboxPost.id);
@@ -248,6 +257,29 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             >
               {modalPost.author_name}
             </button>
+            {modalPost.fusionPartners?.length > 0 && (
+              <>
+                <span className="text-xs text-fuchsia-400 font-black">×</span>
+                {modalPost.fusionPartners.map((fp: any, fpIdx: number) => (
+                  <React.Fragment key={fp.profileKey}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenProfile(fp.profileKey, 'posts');
+                      }}
+                      className="text-xs font-extrabold text-cyan-300 hover:underline truncate"
+                    >
+                      {fp.displayName}
+                    </button>
+                    {fpIdx < modalPost.fusionPartners.length - 1 && <span className="text-xs text-slate-500">&amp;</span>}
+                  </React.Fragment>
+                ))}
+                <span className="px-1.5 py-0.5 rounded-full bg-gradient-to-r from-cyan-500/20 to-fuchsia-500/20 border border-fuchsia-500/35 text-fuchsia-200 text-[9px] font-extrabold inline-flex items-center gap-1">
+                  <FusionIcon className="w-2.5 h-2.5 text-cyan-300" /> Fusion
+                </span>
+              </>
+            )}
             {modalPost.author_role === 'photographer' && (
               <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-bold uppercase">
                 Studio
@@ -504,6 +536,33 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
           {renderPostAuthorBar('hidden md:flex')}
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            {modalPost.myFusionStatus === 'pending' && onRespondFusion && (
+              <div className="p-2.5 rounded-xl bg-gradient-to-r from-cyan-950/80 via-fuchsia-950/60 to-slate-900 border border-fuchsia-500/35 flex items-center justify-between gap-2 text-xs">
+                <span className="text-fuchsia-200 font-semibold inline-flex items-center gap-1.5">
+                  <FusionIcon className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span><strong>{modalPost.author_name}</strong> invited you to collaborate</span>
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={fusionRespondingId === modalPost.id}
+                    onClick={() => onRespondFusion(modalPost.id, 'accept')}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-[11px] hover:brightness-110 disabled:opacity-50"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    disabled={fusionRespondingId === modalPost.id}
+                    onClick={() => onRespondFusion(modalPost.id, 'decline')}
+                    className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-[11px] font-semibold disabled:opacity-50"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            )}
+
             {modalPost.caption && (
               <div className="flex items-start gap-2.5 pb-3 border-b border-slate-800/80">
                 <button
@@ -672,14 +731,28 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
 
               <div className="flex items-center gap-1.5">
                 {(activeModalMedia?.downloadUrl || modalPost.downloadUrl) && (
-                  <a
-                    href={activeModalMedia?.downloadUrl || modalPost.downloadUrl}
-                    download
-                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-300 hover:text-cyan-300 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800"
+                  <button
+                    type="button"
+                    disabled={downloadingOriginal}
+                    onClick={async () => {
+                      const dl = activeModalMedia?.downloadUrl || modalPost.downloadUrl;
+                      if (!dl || downloadingOriginal) return;
+                      setDownloadingOriginal(true);
+                      try {
+                        await downloadMediaFile(dl, modalPost.original_filename || `Pixligram_${modalPost.id}`, {
+                          expectedSize: modalPost.size
+                        });
+                      } catch (err: any) {
+                        onDownloadError?.(err?.message || 'Failed to download original file.');
+                      } finally {
+                        setDownloadingOriginal(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-300 hover:text-cyan-300 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-50"
                     title={isMultiModal ? `Download Photo ${safeMediaIndex + 1}` : 'Download Original'}
                   >
-                    <Download className="w-3.5 h-3.5" />
-                  </a>
+                    <Download className={`w-3.5 h-3.5 ${downloadingOriginal ? 'animate-pulse text-cyan-400' : ''}`} />
+                  </button>
                 )}
                 <button
                   type="button"

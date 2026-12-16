@@ -4,7 +4,39 @@
   "installCommand": "pnpm install --no-frozen-lockfile",
   "buildCommand": "pnpm --filter pixnex-web run build",
   "outputDirectory": "apps/web/dist",
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/storage/(thumbnails|previews)/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, s-maxage=31536000, stale-while-revalidate=86400, immutable" },
+        { "key": "CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/api/v1/storage/(thumbnails|previews)/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, s-maxage=31536000, stale-while-revalidate=86400, immutable" },
+        { "key": "CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "public, s-maxage=31536000, immutable" }
+      ]
+    }
+  ],
   "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://pixligram-api.vercel.app/api/:path*"
+    },
+    {
+      "source": "/storage/:path*",
+      "destination": "https://pixligram-api.vercel.app/storage/:path*"
+    },
     {
       "source": "/guest/:path*",
       "destination": "/index.html"

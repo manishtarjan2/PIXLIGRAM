@@ -5,6 +5,7 @@ interface PingCallOverlayProps {
   incomingCall: any;
   activeCall: any;
   callDurationSec: number;
+  callConnState?: string;
   isMicMuted: boolean;
   isCamOff: boolean;
   callFacingMode: 'user' | 'environment';
@@ -23,6 +24,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
   incomingCall,
   activeCall,
   callDurationSec,
+  callConnState = 'new',
   isMicMuted,
   isCamOff,
   callFacingMode,
@@ -84,17 +86,22 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
 
       {activeCall && (
         <div data-keep-dark="true" className="fixed inset-0 z-50 bg-black/95 backdrop-blur-xl flex flex-col items-center justify-between p-4 sm:p-6">
-          <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+          <audio ref={remoteAudioRef} autoPlay playsInline muted={activeCall.callType === 'video'} className="hidden" />
 
           <div className="w-full max-w-2xl flex items-center justify-between gap-3 z-20 pt-safe">
             <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/15">
-              <span className={`w-2 h-2 rounded-full ${activeCall.status === 'active' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-ping'}`} />
+              <span className={`w-2 h-2 rounded-full ${activeCall.status === 'active'
+                ? callConnState === 'connected' || callConnState === 'completed'
+                  ? 'bg-emerald-400 animate-pulse'
+                  : 'bg-cyan-400 animate-ping'
+                : 'bg-amber-400 animate-ping'
+                }`} />
               <span className="text-xs font-bold text-white">
                 {activeCall.callType === 'video' ? 'Ping Video Call' : 'Ping Voice Call'}
               </span>
               <span className="text-xs font-mono text-cyan-300">
                 {activeCall.status === 'active'
-                  ? `${String(Math.floor(callDurationSec / 60)).padStart(2, '0')}:${String(callDurationSec % 60).padStart(2, '0')}`
+                  ? `${String(Math.floor(callDurationSec / 60)).padStart(2, '0')}:${String(callDurationSec % 60).padStart(2, '0')}${callConnState === 'disconnected' ? ' • Reconnecting...' : ''}`
                   : activeCall.status === 'ringing'
                     ? 'Ringing...'
                     : 'Connecting...'}
@@ -182,7 +189,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
             <button
               type="button"
               onClick={onToggleCallMic}
-              className={`w-13 h-13 p-3.5 rounded-full border transition-all flex items-center justify-center ${isMicMuted
+              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isMicMuted
                 ? 'bg-rose-500/25 border-rose-400 text-rose-300'
                 : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
                 }`}
@@ -195,7 +202,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
               <button
                 type="button"
                 onClick={onToggleCallCamera}
-                className={`w-13 h-13 p-3.5 rounded-full border transition-all flex items-center justify-center ${isCamOff
+                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-full border transition-all flex items-center justify-center ${isCamOff
                   ? 'bg-rose-500/25 border-rose-400 text-rose-300'
                   : 'bg-white/10 hover:bg-white/20 border-white/20 text-white'
                   }`}

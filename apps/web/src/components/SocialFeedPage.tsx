@@ -20,6 +20,7 @@ import {
   stageSocialPhoto,
   uploadSocialChunkedFile
 } from '../utils/mediaUpload';
+import { downloadMediaFile } from '../utils/mediaDownload';
 
 import {
   PingIcon, VybeIcon, PixligramEmblem, PixligramWordmark, FusionIcon
@@ -71,7 +72,7 @@ interface SocialFeedPageProps {
   showToast: (msg: string, type?: 'success' | 'error') => void;
   initialPostId?: string;
   initialProfileKey?: string;
-  viewSignal?: { view: 'feed' | 'profile' | 'messages' | 'compose' | 'notifications' | 'search' | 'vybe' | 'settings' | 'qr'; nonce: number };
+  viewSignal?: { view: 'feed' | 'profile' | 'messages' | 'compose' | 'notifications' | 'search' | 'vybe' | 'settings' | 'qr'; targetProfileKey?: string; nonce: number };
   onProfileOpenChange?: (isOpen: boolean) => void;
   onChatOpenChange?: (isOpen: boolean) => void;
   onProfileMetaChange?: (meta: { profileKey?: string; username: string; displayName?: string; role?: string } | null) => void;
@@ -82,6 +83,7 @@ interface SocialFeedPageProps {
   onNavigateTab?: (tab: 'home' | 'customer' | 'photographer' | 'guest') => void;
   onOpenLogin?: () => void;
   onLogout?: () => void;
+  onUserUpdated?: (patch: { name?: string; username?: string }) => void;
   onOpenCustomerEvent?: (evt: any) => void;
   appTheme?: 'midnight' | 'light';
   onToggleTheme?: (mode?: 'midnight' | 'light') => void;
@@ -105,6 +107,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   onNavigateTab,
   onOpenLogin,
   onLogout,
+  onUserUpdated,
   onOpenCustomerEvent,
   appTheme = 'midnight',
   onToggleTheme
@@ -272,6 +275,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [editBio, setEditBio] = useState('');
   const [editLocation, setEditLocation] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [dpLightboxData, setDpLightboxData] = useState<{
+    imageUrl: string | null;
+    displayName: string;
+    username: string;
+    hasMoment: boolean;
+    momentGroupIdx: number;
+    isOwnProfile: boolean;
+  } | null>(null);
+  const profileReqSeqRef = useRef(0);
   const [usernameCheck, setUsernameCheck] = useState<{ status: 'idle' | 'checking' | 'available' | 'taken' | 'invalid'; message?: string; suggestion?: string }>({ status: 'idle' });
 
   // Direct Messages state
@@ -337,6 +349,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [isCamOff, setIsCamOff] = useState(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
+  const [callConnState, setCallConnState] = useState<string>('new');
+  const [inlineFusionInput, setInlineFusionInput] = useState('');
+  const [savingInlineFusion, setSavingInlineFusion] = useState(false);
 
   const activeCallRef = useRef<typeof activeCall>(null);
   activeCallRef.current = activeCall;
@@ -349,7 +364,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const processedIceCountRef = useRef(0);
   const appliedAnswerRef = useRef(false);
   const pendingLocalIceRef = useRef<any[]>([]);
+  const pendingRemoteIceRef = useRef<any[]>([]);
+  const callAbortedRef = useRef(false);
   const callDurationTimerRef = useRef<any>(null);
+  const callRingTimeoutRef = useRef<any>(null);
+  const ringToneStopRef = useRef<(() => void) | null>(null);
+  const incomingRingIdRef = useRef<string | null>(null);
+  const iceRestartedRef = useRef(false);
   const callDurationSecRef = useRef(0);
   callDurationSecRef.current = callDurationSec;
 
@@ -378,7 +399,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     } else {
       setActiveProfileKey(null);
     }
-  }, [currentUser?.id, currentUser?.name]);
+  }, [currentUser?.id]);
 
   useEffect(() => {
     if (!isLoggedIn && (activeProfileKey?.startsWith('own_') || profileData?.profileKey?.startsWith('own_') || profileData?.isOwnProfile)) {
@@ -443,7 +464,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   useEffect(() => {
     if (!viewSignal || viewSignal.nonce === 0) return;
     if (viewSignal.view === 'profile') {
-      openProfile(myProfileKey, 'posts');
+      openProfile(viewSignal.targetProfileKey || myProfileKey, 'posts');
     } else if (viewSignal.view === 'messages') {
       if (!isLoggedIn) {
         showToast('Please log in to use Ping messages.', 'error');
@@ -461,7 +482,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       setActiveProfileKey(null);
       setEditingProfile(false);
-      setFeedScope('notifications');
+      if (feedScope === 'notifications') {
+        loadNotifications(false, true);
+      } else {
+        setFeedScope('notifications');
+      }
     } else if (viewSignal.view === 'search') {
       setActiveProfileKey(null);
       setEditingProfile(false);
@@ -603,7 +628,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   };
 
   const openProfile = async (targetKey: string, initialTab: 'posts' | 'followers' | 'following' = 'posts') => {
-    if (!isLoggedIn && (!targetKey || targetKey === myProfileKey || targetKey === LOGIN_REQUIRED_PROFILE)) {
+    const cleanTarget = String(targetKey || '').trim();
+    if (!isLoggedIn && (!cleanTarget || cleanTarget === myProfileKey || cleanTarget === LOGIN_REQUIRED_PROFILE)) {
       setActiveProfileKey(LOGIN_REQUIRED_PROFILE);
       setProfileData(null);
       setEditingProfile(false);
@@ -611,9 +637,17 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       setLoadingProfile(false);
       return;
     }
-    setActiveProfileKey(targetKey);
+    if (!cleanTarget) return;
+
+    const reqId = ++profileReqSeqRef.current;
+    setActiveProfileKey(cleanTarget);
     setProfileTab(initialTab);
-    if ((!isLoggedIn || targetKey !== myProfileKey) && profileMediaFilter === 'saved') {
+    setFollowModalMode(null);
+    setDpLightboxData(null);
+    if (profileData?.profileKey !== cleanTarget) {
+      setProfileData(null);
+    }
+    if ((!isLoggedIn || cleanTarget !== myProfileKey) && profileMediaFilter === 'saved') {
       setProfileMediaFilter('all');
     }
     setEditingProfile(false);
@@ -624,14 +658,19 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       const viewerQuery = isLoggedIn ? myProfileKey : '';
       const res = await fetch(
-        `/api/v1/social/profiles/${encodeURIComponent(targetKey)}?viewerKey=${encodeURIComponent(viewerQuery)}`,
+        `/api/v1/social/profiles/${encodeURIComponent(cleanTarget)}?viewerKey=${encodeURIComponent(viewerQuery)}`,
         { headers, cache: 'no-store' }
       );
       const data = await res.json();
+      if (reqId !== profileReqSeqRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Could not load profile');
+      const resolvedKey = String(data?.profileKey || cleanTarget);
+      if (resolvedKey !== cleanTarget) {
+        setActiveProfileKey(resolvedKey);
+      }
       const normalizedData = {
         ...data,
-        isOwnProfile: Boolean(isLoggedIn && data?.isOwnProfile)
+        isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && resolvedKey === myProfileKey)))
       };
       setProfileData(normalizedData);
       setEditDisplayName(normalizedData.displayName || '');
@@ -645,10 +684,37 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       setArrangeGridGap(normalizedData.gridGap === 'tight' ? 'tight' : 'spaced');
       setArrangeProfileTheme((normalizedData.profileTheme as ProfileThemeId) || 'midnight');
     } catch (err: any) {
-      showToast(err.message || 'Could not load profile', 'error');
+      if (reqId === profileReqSeqRef.current) {
+        showToast(err.message || 'Could not load profile', 'error');
+      }
     } finally {
-      setLoadingProfile(false);
+      if (reqId === profileReqSeqRef.current) {
+        setLoadingProfile(false);
+      }
     }
+  };
+
+  const refreshProfileSilently = async (targetKey: string) => {
+    const cleanTarget = String(targetKey || '').trim();
+    if (!cleanTarget || cleanTarget === LOGIN_REQUIRED_PROFILE) return;
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const viewerQuery = isLoggedIn ? myProfileKey : '';
+      const res = await fetch(
+        `/api/v1/social/profiles/${encodeURIComponent(cleanTarget)}?viewerKey=${encodeURIComponent(viewerQuery)}`,
+        { headers, cache: 'no-store' }
+      );
+      const data = await res.json();
+      if (!res.ok) return;
+      setProfileData((curr: any) => {
+        if (!curr || curr.profileKey !== (data?.profileKey || cleanTarget)) return curr;
+        return {
+          ...data,
+          isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && (data?.profileKey || cleanTarget) === myProfileKey)))
+        };
+      });
+    } catch { }
   };
 
   const startArrangeGrid = () => {
@@ -838,12 +904,22 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       );
       if (profileData) {
         if (profileData.profileKey === targetKey) {
-          openProfile(targetKey, profileTab);
+          setProfileData((curr: any) =>
+            curr
+              ? {
+                ...curr,
+                isFollowing: data.following,
+                followersCount: data.followersCount
+              }
+              : curr
+          );
+          refreshProfileSilently(targetKey);
         } else {
           setProfileData((curr: any) =>
             curr
               ? {
                 ...curr,
+                ...(curr.profileKey === myProfileKey ? { followingCount: data.myFollowingCount } : {}),
                 followers: (curr.followers || []).map((f: any) =>
                   f.profileKey === targetKey ? { ...f, isFollowing: data.following, followersCount: data.followersCount } : f
                 ),
@@ -854,12 +930,13 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               : curr
           );
           if (profileData.profileKey === myProfileKey) {
-            openProfile(myProfileKey, profileTab);
+            refreshProfileSilently(myProfileKey);
           }
         }
       }
 
-      if (feedScope === 'following' && !data.following) {
+      loadProfilesList();
+      if (feedScope === 'following') {
         loadPosts('following');
       }
       showToast(data.following ? `Following ${targetName || 'creator'}!` : `Unfollowed ${targetName || 'creator'}`);
@@ -906,12 +983,52 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         prev ? { ...prev, ...updated, profileTheme: arrangeProfileTheme } : updated
       );
       setAuthorName(updated.displayName);
+      setEditDisplayName(updated.displayName || editDisplayName.trim());
+      setEditUsername(updated.username || editUsername.trim());
+      setProfilesList(prev =>
+        prev.map(pr =>
+          pr.profileKey === myProfileKey
+            ? {
+              ...pr,
+              displayName: updated.displayName,
+              username: updated.username,
+              bio: updated.bio,
+              location: updated.location
+            }
+            : pr
+        )
+      );
+      setPosts(prev =>
+        prev.map(p => ({
+          ...p,
+          ...(p.profileKey === myProfileKey
+            ? { author_name: updated.displayName, author_username: updated.username }
+            : {}),
+          ...(Array.isArray(p.fusionPartners)
+            ? {
+              fusionPartners: p.fusionPartners.map((fp: any) =>
+                fp.profileKey === myProfileKey
+                  ? { ...fp, displayName: updated.displayName, username: updated.username }
+                  : fp
+              )
+            }
+            : {})
+        }))
+      );
       try {
         localStorage.setItem('pixlix_social_name', updated.displayName);
       } catch { }
+      onUserUpdated?.({ name: updated.displayName, username: updated.username });
+      onProfileMetaChange?.({
+        profileKey: updated.profileKey || myProfileKey,
+        username: updated.username,
+        displayName: updated.displayName,
+        role: updated.role
+      });
       setEditingProfile(false);
       loadPosts();
-      showToast('Profile updated!');
+      loadProfilesList();
+      showToast(`Profile updated! User ID: ${updated.username}`);
     } catch (err: any) {
       showToast(err.message, 'error');
     } finally {
@@ -929,7 +1046,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       if (!silent) setLoadingInbox(true);
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(`/api/v1/social/messages/inbox?viewerKey=${encodeURIComponent(myProfileKey)}`, { headers });
+      const res = await fetch(`/api/v1/social/messages/inbox?viewerKey=${encodeURIComponent(myProfileKey)}`, { headers, cache: 'no-store' });
       const data = await res.json();
       if (res.ok) {
         setInboxThreads(Array.isArray(data.threads) ? data.threads : []);
@@ -1174,27 +1291,86 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }
   };
 
+  const stopRingTone = () => {
+    try {
+      ringToneStopRef.current?.();
+    } catch { }
+    ringToneStopRef.current = null;
+  };
+
+  const startRingTone = (mode: 'incoming' | 'outgoing') => {
+    stopRingTone();
+    try {
+      const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      let stopped = false;
+      const playPulse = () => {
+        if (stopped || ctx.state === 'closed') return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(mode === 'incoming' ? 523.25 : 440, now);
+        if (mode === 'incoming') {
+          osc.frequency.setValueAtTime(659.25, now + 0.16);
+        }
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.exponentialRampToValueAtTime(mode === 'incoming' ? 0.08 : 0.035, now + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + (mode === 'incoming' ? 0.45 : 0.65));
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.7);
+      };
+      ctx.resume?.().then(() => playPulse()).catch(() => {});
+      const interval = setInterval(playPulse, mode === 'incoming' ? 2200 : 2800);
+      ringToneStopRef.current = () => {
+        stopped = true;
+        clearInterval(interval);
+        try { ctx.close(); } catch { }
+      };
+    } catch { }
+  };
+
   const attachCallMediaElements = () => {
     if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+      localVideoRef.current.play?.().catch(() => {});
     }
     if (remoteVideoRef.current && remoteStreamRef.current) {
-      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteVideoRef.current.play?.().catch(() => {});
     }
     if (remoteAudioRef.current && remoteStreamRef.current) {
-      remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      if (remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteAudioRef.current.play?.().catch(() => {});
     }
   };
 
   const stopCallResources = () => {
+    stopRingTone();
+    incomingRingIdRef.current = null;
     if (callDurationTimerRef.current) {
       clearInterval(callDurationTimerRef.current);
       callDurationTimerRef.current = null;
+    }
+    if (callRingTimeoutRef.current) {
+      clearTimeout(callRingTimeoutRef.current);
+      callRingTimeoutRef.current = null;
     }
     if (peerConnRef.current) {
       try {
         peerConnRef.current.onicecandidate = null;
         peerConnRef.current.ontrack = null;
+        peerConnRef.current.oniceconnectionstatechange = null;
+        peerConnRef.current.onconnectionstatechange = null;
         peerConnRef.current.close();
       } catch { }
       peerConnRef.current = null;
@@ -1214,12 +1390,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     processedIceCountRef.current = 0;
     appliedAnswerRef.current = false;
     pendingLocalIceRef.current = [];
+    pendingRemoteIceRef.current = [];
+    iceRestartedRef.current = false;
     setIsMicMuted(false);
     setIsCamOff(false);
     setCallDurationSec(0);
+    setCallConnState('new');
   };
 
   const endCallSession = async (reason: 'ended' | 'declined' | 'missed' = 'ended', explicitCallId?: string, partnerToRefresh?: string) => {
+    callAbortedRef.current = true;
     const cid = explicitCallId || activeCallRef.current?.id;
     const pKey = partnerToRefresh || activeCallRef.current?.peer?.profileKey;
     const dur = callDurationSecRef.current;
@@ -1240,13 +1420,43 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       loadChatThread(pKey, true);
     }
     loadInbox(true);
+    loadNotifications(true);
+  };
+
+  const drainPendingRemoteIce = async (pc: RTCPeerConnection) => {
+    if (!pc.remoteDescription || pendingRemoteIceRef.current.length === 0) return;
+    const buffered = [...pendingRemoteIceRef.current];
+    pendingRemoteIceRef.current = [];
+    for (const c of buffered) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(c));
+      } catch { }
+    }
+  };
+
+  const enqueueOrAddRemoteIce = async (pc: RTCPeerConnection, cand: any) => {
+    if (!cand) return;
+    if (!pc.remoteDescription) {
+      pendingRemoteIceRef.current.push(cand);
+      return;
+    }
+    try {
+      await pc.addIceCandidate(new RTCIceCandidate(cand));
+    } catch { }
   };
 
   const buildPeerConnection = (getCallId: () => string) => {
     const pc = new RTCPeerConnection({
       iceServers: [
-        { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
-      ]
+        {
+          urls: [
+            'stun:stun.l.google.com:19302',
+            'stun:stun1.l.google.com:19302',
+            'stun:stun2.l.google.com:19302'
+          ]
+        }
+      ],
+      iceCandidatePoolSize: 4
     });
     const rStream = new MediaStream();
     remoteStreamRef.current = rStream;
@@ -1261,6 +1471,45 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         rStream.addTrack(ev.track);
       }
       attachCallMediaElements();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      setCallConnState(state);
+      if (state === 'connected' || state === 'completed') {
+        stopRingTone();
+        iceRestartedRef.current = false;
+        attachCallMediaElements();
+      } else if (state === 'disconnected' && !iceRestartedRef.current && typeof pc.restartIce === 'function') {
+        iceRestartedRef.current = true;
+        try {
+          pc.restartIce();
+          if (activeCallRef.current?.direction === 'outgoing' && getCallId() && token) {
+            pc.createOffer({ iceRestart: true })
+              .then(offer => pc.setLocalDescription(offer))
+              .then(() => {
+                const cid = getCallId();
+                if (!cid || !pc.localDescription) return;
+                return fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                  body: JSON.stringify({ offerSdp: pc.localDescription })
+                });
+              })
+              .catch(() => {});
+          }
+        } catch { }
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        setCallConnState('connected');
+        stopRingTone();
+        attachCallMediaElements();
+      } else if (pc.connectionState === 'failed') {
+        setCallConnState('failed');
+      }
     };
 
     pc.onicecandidate = (ev) => {
@@ -1282,11 +1531,39 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   };
 
   const startCallTimer = () => {
+    stopRingTone();
+    if (callRingTimeoutRef.current) {
+      clearTimeout(callRingTimeoutRef.current);
+      callRingTimeoutRef.current = null;
+    }
     if (callDurationTimerRef.current) clearInterval(callDurationTimerRef.current);
     setCallDurationSec(0);
     callDurationTimerRef.current = setInterval(() => {
       setCallDurationSec(s => s + 1);
     }, 1000);
+  };
+
+  const acquireCallMediaStream = async (callType: 'audio' | 'video', fallbackMsg: string): Promise<MediaStream> => {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: callType === 'video' ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } : false
+      });
+    } catch (mediaErr: any) {
+      if (
+        callType === 'video' &&
+        (mediaErr?.name === 'NotFoundError' || mediaErr?.name === 'NotReadableError' || mediaErr?.name === 'OverconstrainedError')
+      ) {
+        const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+        setIsCamOff(true);
+        showToast(fallbackMsg);
+        return audioOnlyStream;
+      }
+      throw mediaErr;
+    }
   };
 
   const handleStartCall = async (partner: any, callType: 'audio' | 'video') => {
@@ -1301,6 +1578,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       return;
     }
 
+    callAbortedRef.current = false;
     stopCallResources();
     let callIdBox = '';
     setCallFacingMode('user');
@@ -1318,10 +1596,12 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     });
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: callType === 'video' ? { facingMode: 'user' } : false
-      });
+      const stream = await acquireCallMediaStream(callType, 'Camera unavailable — joined with voice audio only.');
+
+      if (callAbortedRef.current) {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch { } });
+        return;
+      }
       localStreamRef.current = stream;
 
       const pc = buildPeerConnection(() => callIdBox);
@@ -1347,15 +1627,28 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
 
       callIdBox = data.call.id;
+      if (callAbortedRef.current) {
+        endCallSession('missed', callIdBox, partner.profileKey);
+        return;
+      }
+
       setActiveCall(curr => (curr ? { ...curr, id: callIdBox, status: 'ringing' } : curr));
+      startRingTone('outgoing');
+
+      callRingTimeoutRef.current = setTimeout(() => {
+        if (activeCallRef.current?.id === callIdBox && activeCallRef.current?.status !== 'active') {
+          showToast('No answer — marked as missed call.');
+          endCallSession('missed', callIdBox, partner.profileKey);
+        }
+      }, 45000);
 
       const queued = [...pendingLocalIceRef.current];
       pendingLocalIceRef.current = [];
-      for (const cand of queued) {
+      if (queued.length > 0) {
         fetch(`/api/v1/social/calls/${encodeURIComponent(callIdBox)}/signal`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ candidate: cand })
+          body: JSON.stringify({ candidates: queued })
         }).catch(() => { });
       }
     } catch (err: any) {
@@ -1379,6 +1672,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       return;
     }
 
+    callAbortedRef.current = false;
     stopCallResources();
     setIncomingCall(null);
     const callType: 'audio' | 'video' = inc.callType === 'video' ? 'video' : 'audio';
@@ -1391,10 +1685,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     });
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: callType === 'video' ? { facingMode: 'user' } : false
-      });
+      const stream = await acquireCallMediaStream(callType, 'Camera unavailable — answering with voice audio only.');
+      if (callAbortedRef.current) {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch { } });
+        return;
+      }
       localStreamRef.current = stream;
 
       const pc = buildPeerConnection(() => inc.id);
@@ -1402,14 +1697,29 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
       attachCallMediaElements();
 
-      if (inc.offerSdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(inc.offerSdp));
+      let latestCall = inc;
+      try {
+        const freshRes = await fetch(`/api/v1/social/calls/${encodeURIComponent(inc.id)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store'
+        });
+        const freshData = await freshRes.json();
+        if (freshRes.ok && freshData.call) latestCall = freshData.call;
+      } catch { }
+
+      if (latestCall.status && latestCall.status !== 'ringing') {
+        throw new Error('Call ended before answering');
       }
-      if (Array.isArray(inc.callerIce)) {
-        for (const c of inc.callerIce) {
-          try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch { }
+
+      if (latestCall.offerSdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(latestCall.offerSdp));
+        await drainPendingRemoteIce(pc);
+      }
+      if (Array.isArray(latestCall.callerIce)) {
+        for (const c of latestCall.callerIce) {
+          await enqueueOrAddRemoteIce(pc, c);
         }
-        processedIceCountRef.current = inc.callerIce.length;
+        processedIceCountRef.current = latestCall.callerIce.length;
       }
 
       const answer = await pc.createAnswer();
@@ -1489,16 +1799,27 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const pollIncoming = async () => {
       try {
         const res = await fetch('/api/v1/social/calls/incoming', {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store'
         });
         const data = await res.json();
         if (!cancelled && res.ok) {
-          setIncomingCall(data.call || null);
+          const nextCall = data.call || null;
+          setIncomingCall(nextCall);
+          if (nextCall?.id) {
+            if (incomingRingIdRef.current !== nextCall.id) {
+              incomingRingIdRef.current = nextCall.id;
+              startRingTone('incoming');
+            }
+          } else if (incomingRingIdRef.current) {
+            incomingRingIdRef.current = null;
+            stopRingTone();
+          }
         }
       } catch { }
     };
     pollIncoming();
-    const t = setInterval(pollIncoming, 3000);
+    const t = setInterval(pollIncoming, 2500);
     return () => {
       cancelled = true;
       clearInterval(t);
@@ -1512,7 +1833,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const pollCallSignal = async () => {
       try {
         const res = await fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}`, {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store'
         });
         const data = await res.json();
         if (cancelled || !res.ok || !data.call) return;
@@ -1531,6 +1853,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           );
           if (pKey && activeChatPartnerKey === pKey) loadChatThread(pKey, true);
           loadInbox(true);
+          loadNotifications(true);
           return;
         }
 
@@ -1540,22 +1863,46 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         if (c.status === 'active' && c.answerSdp && !appliedAnswerRef.current && activeCallRef.current?.direction === 'outgoing') {
           appliedAnswerRef.current = true;
           await pc.setRemoteDescription(new RTCSessionDescription(c.answerSdp));
+          await drainPendingRemoteIce(pc);
           setActiveCall(curr => (curr ? { ...curr, status: 'active' } : curr));
           startCallTimer();
+        } else if (
+          activeCallRef.current?.direction === 'incoming' &&
+          c.offerSdp &&
+          pc.signalingState === 'stable' &&
+          pc.remoteDescription &&
+          pc.remoteDescription.sdp !== c.offerSdp.sdp
+        ) {
+          await pc.setRemoteDescription(new RTCSessionDescription(c.offerSdp));
+          const reAnswer = await pc.createAnswer();
+          await pc.setLocalDescription(reAnswer);
+          fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ answerSdp: pc.localDescription })
+          }).catch(() => {});
+        } else if (
+          activeCallRef.current?.direction === 'outgoing' &&
+          appliedAnswerRef.current &&
+          c.answerSdp &&
+          pc.signalingState === 'have-local-offer' &&
+          pc.remoteDescription?.sdp !== c.answerSdp.sdp
+        ) {
+          await pc.setRemoteDescription(new RTCSessionDescription(c.answerSdp));
+          await drainPendingRemoteIce(pc);
         }
 
         const remoteIceList = activeCallRef.current?.direction === 'outgoing' ? c.calleeIce : c.callerIce;
         if (Array.isArray(remoteIceList) && remoteIceList.length > processedIceCountRef.current) {
           for (let i = processedIceCountRef.current; i < remoteIceList.length; i++) {
-            try {
-              await pc.addIceCandidate(new RTCIceCandidate(remoteIceList[i]));
-            } catch { }
+            await enqueueOrAddRemoteIce(pc, remoteIceList[i]);
           }
           processedIceCountRef.current = remoteIceList.length;
         }
       } catch { }
     };
 
+    pollCallSignal();
     const t = setInterval(pollCallSignal, 900);
     return () => {
       cancelled = true;
@@ -1594,6 +1941,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
             body: JSON.stringify({ viewerKey: myProfileKey })
           }).catch(() => { });
         }
+      } else if (!res.ok && !silent) {
+        showToast(data?.error || 'Failed to load notifications', 'error');
       }
     } catch {
       if (!silent) showToast('Failed to load notifications', 'error');
@@ -1943,16 +2292,63 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setMobileComposerTool('none');
   };
 
-  const handleAddFusionPartner = (partner: { profileKey?: string; username: string; displayName?: string }) => {
+  const openPostById = async (postId: string) => {
+    if (!postId) return;
+    const existing = posts.find(p => p.id === postId);
+    if (existing) {
+      if (existing.type === 'video') openPostInVybe(existing.id);
+      else openPostModal(existing, 0, false);
+      return;
+    }
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/v1/social/posts/${encodeURIComponent(postId)}`, { headers, cache: 'no-store' });
+      const data = await res.json();
+      const loadedPost = data?.post || (data?.id ? data : null);
+      if (!res.ok || !loadedPost) {
+        showToast(data?.error || 'Post is no longer available.', 'error');
+        return;
+      }
+      setPosts(prev => (prev.some(p => p.id === loadedPost.id) ? prev : [loadedPost, ...prev]));
+      if (loadedPost.type === 'video') openPostInVybe(loadedPost.id);
+      else openPostModal(loadedPost, 0, false);
+    } catch {
+      showToast('Could not load post.', 'error');
+    }
+  };
+
+  const handleAddFusionPartner = async (partner: { profileKey?: string; username: string; displayName?: string }) => {
     const cleanHandle = String(partner.username || '').replace(/^@+/, '').trim().toLowerCase();
-    const matched = profilesList.find(
+    let matched = profilesList.find(
       p =>
         (partner.profileKey && p.profileKey === partner.profileKey) ||
         String(p.username || '').replace(/^@+/, '').toLowerCase() === cleanHandle
     );
+
+    if (!matched && !partner.profileKey && cleanHandle) {
+      try {
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(`/api/v1/social/profiles?q=${encodeURIComponent(cleanHandle)}`, { headers, cache: 'no-store' });
+        const data = await res.json();
+        const items = Array.isArray(data) ? data : Array.isArray(data?.profiles) ? data.profiles : [];
+        matched = items.find(
+          (p: any) => String(p.username || '').replace(/^@+/, '').toLowerCase() === cleanHandle
+        ) || items[0];
+        if (items.length > 0) {
+          setProfilesList(prev => {
+            const seen = new Set(prev.map(x => x.profileKey));
+            const additions = items.filter((x: any) => x?.profileKey && !seen.has(x.profileKey));
+            return additions.length ? [...prev, ...additions] : prev;
+          });
+        }
+      } catch { }
+    }
+
     const resolvedKey = partner.profileKey || matched?.profileKey || '';
     if (!resolvedKey) {
-      showToast('Select a valid Pixligram @username for Fusion', 'error');
+      showToast('No Pixligram user found with that @username.', 'error');
       return;
     }
     if (resolvedKey === myProfileKey) {
@@ -1977,6 +2373,32 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setFusionInput('');
   };
 
+  const handleInviteFusionOnExistingPost = async (postId: string, usernameInput: string) => {
+    const clean = usernameInput.replace(/^@+/, '').trim();
+    if (!postId || !clean || savingInlineFusion) return;
+    setSavingInlineFusion(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/v1/social/posts/${encodeURIComponent(postId)}/fusion`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ username: clean, actorKey: myProfileKey })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not send Fusion invite');
+      if (data.post) {
+        syncPostPatch(postId, () => data.post);
+      }
+      setInlineFusionInput('');
+      showToast(`Fusion invite sent to @${clean}!`);
+    } catch (err: any) {
+      showToast(err?.message || 'Could not send Fusion invite', 'error');
+    } finally {
+      setSavingInlineFusion(false);
+    }
+  };
+
   const handleRespondFusion = async (postId: string, action: 'accept' | 'decline') => {
     if (!postId || fusionRespondingId) return;
     setFusionRespondingId(postId);
@@ -1991,10 +2413,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not respond to Fusion invite');
       if (data.post) {
-        setPosts(prev => prev.map(p => (p.id === postId ? data.post : p)));
+        syncPostPatch(postId, () => data.post);
       }
-      await loadNotifications(true, feedScope === 'notifications');
-      if (activeProfileKey === myProfileKey) openProfile(myProfileKey, profileTab);
+      lastFeedSyncRef.current.at = 0;
+      await Promise.all([
+        loadNotifications(true, feedScope === 'notifications'),
+        loadFeedBootstrap(feedScope === 'notifications' ? 'all' : feedScope)
+      ]);
+      if (activeProfileKey) refreshProfileSilently(activeProfileKey);
       showToast(action === 'accept' ? 'Fusion accepted! Post now appears on both profiles.' : 'Fusion invite declined.');
     } catch (err: any) {
       showToast(err?.message || 'Could not update Fusion status', 'error');
@@ -3686,6 +4112,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       if (!res.ok) throw new Error(updated.error || `Avatar upload failed (HTTP ${res.status})`);
       setProfileData((prev: any) => (prev ? { ...prev, ...updated } : updated));
+      if (updated?.avatarUrl) {
+        setProfilesList(prev =>
+          prev.map(pr => (pr.profileKey === myProfileKey ? { ...pr, avatarUrl: updated.avatarUrl } : pr))
+        );
+        setPosts(prev =>
+          prev.map(p => (p.profileKey === myProfileKey ? { ...p, author_avatar: updated.avatarUrl } : p))
+        );
+      }
       loadFeedBootstrap(feedScope);
       loadProfilesList();
       showToast('Profile photo updated!');
@@ -3699,7 +4133,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const handleShareProfile = () => {
     if (!profileData) return;
     const text = `${profileData.displayName} (${profileData.username}) on PixLix`;
-    navigator.clipboard.writeText(`${window.location.origin}/?tab=feed`);
+    navigator.clipboard.writeText(`${window.location.origin}/?tab=feed&profile=${encodeURIComponent(profileData.profileKey)}`);
     showToast(`Copied profile link for ${text}`);
   };
 
@@ -4093,7 +4527,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
           <button
             type="button"
-            onClick={() => { setActiveProfileKey(null); setEditingProfile(false); setFeedScope('notifications'); }}
+            onClick={() => {
+              setActiveProfileKey(null);
+              setEditingProfile(false);
+              if (feedScope === 'notifications') {
+                loadNotifications(false, true);
+              } else {
+                setFeedScope('notifications');
+              }
+            }}
             className={`w-full px-3.5 py-2.5 rounded-2xl text-sm font-bold transition-all flex items-center justify-between gap-2 ${!activeProfileKey && feedScope === 'notifications'
               ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow-lg shadow-rose-500/20'
               : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
@@ -4486,39 +4928,43 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                         <ArrowLeft className="w-4 h-4 text-cyan-400" /> Back to Feed
                       </button>
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSettingsOpen(false);
-                            openCreatorWallet();
-                          }}
-                          className="w-full p-3 rounded-2xl bg-gradient-to-r from-emerald-950/40 to-cyan-950/40 hover:brightness-110 border border-emerald-500/40 flex items-center justify-between text-left transition-all"
-                        >
-                          <span className="flex items-center gap-3 text-xs font-bold text-emerald-300">
-                            <Wallet className="w-4 h-4 text-emerald-400" /> FC Creator Wallet &amp; Earnings
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">Earn ₹</span>
-                        </button>
+                        {profileData.isOwnProfile && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSettingsOpen(false);
+                                openCreatorWallet();
+                              }}
+                              className="p-2.5 rounded-xl bg-gradient-to-r from-emerald-950/40 to-cyan-950/40 hover:brightness-110 border border-emerald-500/40 inline-flex items-center gap-2 text-left transition-all"
+                            >
+                              <span className="flex items-center gap-2 text-xs font-bold text-emerald-300">
+                                <Wallet className="w-4 h-4 text-emerald-400" /> FC Wallet
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">Earn ₹</span>
+                            </button>
 
-                        {onOpenScanner && (
-                          <button
-                            type="button"
-                            onClick={onOpenScanner}
-                            className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-emerald-300 hover:text-emerald-200 hover:border-emerald-500/40 transition-colors inline-flex items-center gap-1.5 text-xs font-bold"
-                            title="QR / Barcode Scanner"
-                            aria-label="QR / Barcode Scanner"
-                          >
-                            <ScanLine className="w-3.5 h-3.5" /> Scan QR
-                          </button>
+                            {onOpenScanner && (
+                              <button
+                                type="button"
+                                onClick={onOpenScanner}
+                                className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-emerald-300 hover:text-emerald-200 hover:border-emerald-500/40 transition-colors inline-flex items-center gap-1.5 text-xs font-bold"
+                                title="QR / Barcode Scanner"
+                                aria-label="QR / Barcode Scanner"
+                              >
+                                <ScanLine className="w-3.5 h-3.5" /> Scan QR
+                              </button>
+                            )}
+                          </>
                         )}
                         <button
                           type="button"
-                          onClick={() => setProfileQrModalOpen(true)}
+                          onClick={() => (profileData.isOwnProfile ? setProfileQrModalOpen(true) : handleShareProfile())}
                           className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-fuchsia-300 hover:text-cyan-300 hover:border-fuchsia-500/40 transition-colors inline-flex items-center gap-1.5 text-xs font-bold"
-                          title="My QR / Barcode"
-                          aria-label="Profile QR Code"
+                          title={profileData.isOwnProfile ? 'My QR / Barcode' : 'Share Profile Link'}
+                          aria-label={profileData.isOwnProfile ? 'Profile QR Code' : 'Share Profile Link'}
                         >
-                          <QrCode className="w-3.5 h-3.5" /> Profile QR
+                          {profileData.isOwnProfile ? <><QrCode className="w-3.5 h-3.5" /> Profile QR</> : <><Share2 className="w-3.5 h-3.5" /> Share Profile</>}
                         </button>
                       </div>
                     </div>
@@ -4531,27 +4977,23 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                           const dpMoment = getMomentStatusForProfile(profileData.profileKey);
                           const ringCls = dpMoment.hasMoment
                             ? 'p-[3px] pixligram-ring cursor-pointer hover:scale-105'
-                            : profileData.isOwnProfile
-                              ? 'p-[2px] bg-slate-800 border border-slate-700 cursor-pointer hover:border-cyan-500/60'
-                              : 'p-[2px] bg-slate-800 border border-slate-800';
+                            : 'p-[2px] bg-slate-800 border border-slate-700 cursor-pointer hover:border-cyan-500/60 hover:scale-105';
                           return (
                             <div className="relative shrink-0">
-                              <div
-                                onClick={() => {
-                                  if (dpMoment.hasMoment) {
-                                    setMomentViewer({ groupIndex: dpMoment.groupIndex, itemIndex: 0 });
-                                  } else if (profileData.isOwnProfile) {
-                                    avatarInputRef.current?.click();
-                                  }
-                                }}
-                                title={
-                                  dpMoment.hasMoment
-                                    ? `View active Moment (${dpMoment.count})`
-                                    : profileData.isOwnProfile
-                                      ? 'No active Moments — Tap to change DP'
-                                      : 'No active Moments'
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDpLightboxData({
+                                    imageUrl: profileData.avatarUrl || null,
+                                    displayName: profileData.displayName || 'PixLix Member',
+                                    username: profileData.username || '',
+                                    hasMoment: dpMoment.hasMoment,
+                                    momentGroupIdx: dpMoment.groupIndex,
+                                    isOwnProfile: Boolean(profileData.isOwnProfile)
+                                  })
                                 }
-                                className={`w-20 h-20 sm:w-24 sm:h-24 rounded-full transition-transform ${ringCls}`}
+                                title="Click to view Profile Photo (DP)"
+                                className={`w-20 h-20 sm:w-24 sm:h-24 rounded-full transition-transform block ${ringCls}`}
                               >
                                 <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border-2 border-slate-950 flex items-center justify-center">
                                   {profileData.avatarUrl ? (
@@ -4562,12 +5004,15 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                     </span>
                                   )}
                                 </div>
-                              </div>
+                              </button>
                               {profileData.isOwnProfile && (
                                 <>
                                   <button
                                     type="button"
-                                    onClick={() => avatarInputRef.current?.click()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      avatarInputRef.current?.click();
+                                    }}
                                     disabled={uploadingAvatar}
                                     className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-cyan-500 text-slate-950 border-2 border-slate-900 flex items-center justify-center shadow-lg hover:brightness-110"
                                     title="Change Profile Photo"
@@ -4633,7 +5078,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                       </div>
 
                       {/* Full-Width Instagram Action Buttons Row */}
-                      <div className={`grid ${profileData.isOwnProfile ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}>
+                      <div className={`grid ${profileData.isOwnProfile ? 'grid-cols-3' : 'grid-cols-4'} gap-2`}>
                         {profileData.isOwnProfile ? (
                           <>
                             <button
@@ -4666,19 +5111,35 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                             <button
                               type="button"
                               onClick={() => handleToggleFollow(profileData.profileKey, profileData.displayName)}
-                              className={`py-2.5 px-4 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all ${profileData.isFollowing
+                              className={`py-2.5 px-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all ${profileData.isFollowing
                                 ? 'bg-slate-800 border border-slate-700 text-emerald-300 hover:border-rose-500/40 hover:text-rose-300'
                                 : 'bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110'
                                 }`}
                             >
-                              {profileData.isFollowing ? <><UserCheck className="w-4 h-4" /> Following</> : <><UserPlus className="w-4 h-4" /> Follow</>}
+                              {profileData.isFollowing ? <><UserCheck className="w-4 h-4 shrink-0" /> Following</> : <><UserPlus className="w-4 h-4 shrink-0" /> Follow</>}
                             </button>
                             <button
                               type="button"
                               onClick={() => openChatWith(profileData.profileKey)}
-                              className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                              className="py-2.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                             >
-                              <PingIcon className="w-4 h-4 text-emerald-400" /> Ping
+                              <PingIcon className="w-4 h-4 text-emerald-400 shrink-0" /> Ping
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartCall(profileData, 'audio')}
+                              className="py-2.5 px-2.5 rounded-xl bg-slate-800 hover:bg-emerald-600/30 border border-slate-700 hover:border-emerald-500/50 text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                              title="Ping Voice Call"
+                            >
+                              <Phone className="w-3.5 h-3.5 shrink-0" /> Voice
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartCall(profileData, 'video')}
+                              className="py-2.5 px-2.5 rounded-xl bg-slate-800 hover:bg-cyan-600/30 border border-slate-700 hover:border-cyan-500/50 text-cyan-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                              title="Ping Video Call"
+                            >
+                              <Video className="w-3.5 h-3.5 shrink-0" /> Video
                             </button>
                           </>
                         )}
@@ -5346,6 +5807,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               onOpenChatWith={openChatWith}
               onOpenPostInVybe={openPostInVybe}
               onOpenLightboxPost={setLightboxPost}
+              onOpenPostById={openPostById}
+              onStartCall={handleStartCall}
             />
           ) : feedScope === 'messages' ? (
             <PingChatView
@@ -6221,16 +6684,26 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2">
-                          <a
-                            href={post.downloadUrl}
-                            download
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await downloadMediaFile(
+                                  post.downloadUrl,
+                                  post.original_filename || `Pixligram_${post.id}`,
+                                  { expectedSize: post.size }
+                                );
+                              } catch (err: any) {
+                                showToast(err?.message || 'Failed to download original file.', 'error');
+                              }
+                            }}
                             className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-300 hover:text-cyan-300 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800"
                             title={`Download original quality (${formatFileSize(post.size)})`}
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span className="hidden sm:inline">Original ({formatFileSize(post.size)})</span>
                             <span className="sm:hidden">{formatFileSize(post.size)}</span>
-                          </a>
+                          </button>
 
                           <button
                             type="button"
@@ -6264,6 +6737,23 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                             placeholder="Edit caption..."
                             className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
                           />
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={inlineFusionInput}
+                              onChange={e => setInlineFusionInput(e.target.value)}
+                              placeholder="Invite Fusion collaborator (@username)..."
+                              className="flex-1 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
+                            />
+                            <button
+                              type="button"
+                              disabled={!inlineFusionInput.trim() || savingInlineFusion}
+                              onClick={() => handleInviteFusionOnExistingPost(post.id, inlineFusionInput)}
+                              className="px-3 py-1.5 rounded-lg bg-fuchsia-500/20 border border-fuchsia-400/50 text-fuchsia-200 hover:bg-fuchsia-500/35 text-[11px] font-bold disabled:opacity-40"
+                            >
+                              {savingInlineFusion ? '...' : 'Invite Fusion'}
+                            </button>
+                          </div>
                           <div className="flex justify-end gap-2">
                             <button
                               type="button"
@@ -8128,6 +8618,81 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         </div>
       )}
 
+      {dpLightboxData && (
+        <div
+          data-keep-dark="true"
+          className="fixed inset-0 z-50 bg-black/92 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setDpLightboxData(null)}
+        >
+          <div
+            className="relative max-w-md w-full bg-slate-900/95 border border-slate-800 rounded-3xl p-6 text-center space-y-4 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setDpLightboxData(null)}
+              className="absolute top-3.5 right-3.5 p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
+              title="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="w-60 h-60 sm:w-72 sm:h-72 mx-auto rounded-full p-[3px] pixligram-ring shadow-2xl">
+              <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border-4 border-slate-950 flex items-center justify-center">
+                {dpLightboxData.imageUrl ? (
+                  <img
+                    src={dpLightboxData.imageUrl}
+                    alt={dpLightboxData.displayName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="text-5xl font-black text-white uppercase">
+                    {String(dpLightboxData.displayName || 'PX').slice(0, 2)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-0.5">
+              <h3 className="text-lg font-extrabold text-white">{dpLightboxData.displayName}</h3>
+              {dpLightboxData.username && (
+                <p className="text-xs font-mono text-cyan-400">{dpLightboxData.username}</p>
+              )}
+            </div>
+
+            {(dpLightboxData.hasMoment || dpLightboxData.isOwnProfile) && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {dpLightboxData.hasMoment && dpLightboxData.momentGroupIdx >= 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const gIdx = dpLightboxData.momentGroupIdx;
+                      setDpLightboxData(null);
+                      setMomentViewer({ groupIndex: gIdx, itemIndex: 0 });
+                    }}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-400 via-rose-500 to-fuchsia-600 text-white font-bold text-xs inline-flex items-center gap-1.5 hover:brightness-110"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> View Active 24h Moment
+                  </button>
+                )}
+                {dpLightboxData.isOwnProfile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDpLightboxData(null);
+                      avatarInputRef.current?.click();
+                    }}
+                    className="px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 hover:brightness-110"
+                  >
+                    <Camera className="w-3.5 h-3.5" /> Change Profile Photo
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <MomentViewerModal
         activeMomentGroup={activeMomentGroup}
         activeMomentItem={activeMomentItem}
@@ -8252,6 +8817,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         incomingCall={incomingCall}
         activeCall={activeCall}
         callDurationSec={callDurationSec}
+        callConnState={callConnState}
         isMicMuted={isMicMuted}
         isCamOff={isCamOff}
         callFacingMode={callFacingMode}
@@ -8344,6 +8910,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onSetModalReplyTarget={setModalReplyTarget}
         onSetModalCommentText={setModalCommentText}
         onAddComment={handleAddComment}
+        onRespondFusion={handleRespondFusion}
+        fusionRespondingId={fusionRespondingId}
+        onDownloadError={(msg) => showToast(msg, 'error')}
         renderCollageGrid={renderCollageGrid}
       />
     </div>

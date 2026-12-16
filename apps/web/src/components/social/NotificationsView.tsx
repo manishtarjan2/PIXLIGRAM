@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowLeft, Check, Heart, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Check, Heart, Phone, RefreshCw, Video } from 'lucide-react';
 import { formatTimeAgo } from './socialConstants';
 import { FusionIcon, PingIcon } from './SocialIcons';
 
@@ -18,6 +18,8 @@ interface NotificationsViewProps {
   onOpenChatWith: (profileKey: string) => void;
   onOpenPostInVybe: (postId: string) => void;
   onOpenLightboxPost: (post: any) => void;
+  onOpenPostById?: (postId: string) => void;
+  onStartCall?: (partner: { profileKey: string; displayName: string; username?: string; avatarUrl?: string | null }, callType: 'audio' | 'video') => void;
 }
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
@@ -34,8 +36,25 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onToggleFollow,
   onOpenChatWith,
   onOpenPostInVybe,
-  onOpenLightboxPost
+  onOpenLightboxPost,
+  onOpenPostById,
+  onStartCall
 }) => {
+  const openNotificationPost = (n: any) => {
+    if (n.postId) {
+      if (onOpenPostById) {
+        onOpenPostById(n.postId);
+        return;
+      }
+      const found = posts.find(p => p.id === n.postId);
+      if (found) {
+        if (found.type === 'video') onOpenPostInVybe(found.id);
+        else onOpenLightboxPost(found);
+        return;
+      }
+    }
+    if (n.actorKey) onOpenProfile(n.actorKey, 'posts');
+  };
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-slate-900 border border-slate-800">
@@ -141,6 +160,16 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                   </div>
                 ) : n.type === 'fusion_invite' && n.postId ? (
                   <div className="flex items-center gap-1.5">
+                    {n.mediaThumb && (
+                      <button
+                        type="button"
+                        onClick={() => openNotificationPost(n)}
+                        className="w-9 h-9 rounded-lg overflow-hidden border border-slate-700 hover:scale-105 transition-transform shrink-0"
+                        title="Preview Fusion Post"
+                      >
+                        <img src={n.mediaThumb} alt="" className="w-full h-full object-cover" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={fusionRespondingId === n.postId}
@@ -156,6 +185,36 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                       className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-[11px] font-semibold disabled:opacity-50"
                     >
                       Decline
+                    </button>
+                  </div>
+                ) : n.type === 'missed_call' && n.actorKey ? (
+                  <div className="flex items-center gap-1.5">
+                    {onStartCall && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartCall(
+                            {
+                              profileKey: n.actorKey,
+                              displayName: n.actorName,
+                              username: n.actorUsername,
+                              avatarUrl: n.actorAvatar
+                            },
+                            n.callType === 'video' ? 'video' : 'audio'
+                          )
+                        }
+                        className="px-2.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-[11px] inline-flex items-center gap-1 hover:brightness-110"
+                      >
+                        {n.callType === 'video' ? <Video className="w-3.5 h-3.5" /> : <Phone className="w-3.5 h-3.5" />}
+                        Call Back
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenChatWith(n.actorKey)}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-slate-700"
+                    >
+                      <PingIcon className="w-3 h-3 text-emerald-400" /> Message
                     </button>
                   </div>
                 ) : n.type === 'follow' && n.actorKey ? (
@@ -183,20 +242,18 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                 ) : n.mediaThumb ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (n.postId) {
-                        const found = posts.find(p => p.id === n.postId);
-                        if (found) {
-                          if (found.type === 'video') onOpenPostInVybe(found.id);
-                          else onOpenLightboxPost(found);
-                          return;
-                        }
-                      }
-                      if (n.actorKey) onOpenProfile(n.actorKey, 'posts');
-                    }}
+                    onClick={() => openNotificationPost(n)}
                     className="w-11 h-11 rounded-xl overflow-hidden border border-slate-700/80 block hover:scale-105 transition-transform"
                   >
                     <img src={n.mediaThumb} alt="" className="w-full h-full object-cover" />
+                  </button>
+                ) : n.postId ? (
+                  <button
+                    type="button"
+                    onClick={() => openNotificationPost(n)}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-bold"
+                  >
+                    View Post
                   </button>
                 ) : null}
               </div>

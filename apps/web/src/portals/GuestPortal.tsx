@@ -18,15 +18,12 @@ import { CustomerAuthPage } from '../components/CustomerAuthPage';
 import { MediaLightbox } from '../components/MediaLightbox';
 import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
-import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { downloadMediaFile } from '../utils/mediaDownload';
 import { LazyLoadSentinel } from '../components/SkeletonLoaders';
 
-export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenSocialTarget }: any) {
-  const [accessMode, setAccessMode] = useState<'guest' | 'event'>('guest');
+export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenEventCode, onOpenSocialTarget }: any) {
   const [tokenInput, setTokenInput] = useState(initialToken);
-  const [eventCodeInput, setEventCodeInput] = useState('');
-  const [eventPasswordInput, setEventPasswordInput] = useState('');
   const [verifyingAccess, setVerifyingAccess] = useState(false);
 
   // Live Camera & Image QR Scanner State
@@ -68,6 +65,14 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     };
   }, []);
 
+  const normalizeEventCode = (rawCode: string) => {
+    const clean = rawCode.trim();
+    if (/^\d{6}$/.test(clean)) return `PX-${clean}`;
+    if (/^px\d{6}$/i.test(clean)) return `PX-${clean.slice(2)}`;
+    if (/^px-\d{6}$/i.test(clean)) return clean.toUpperCase();
+    return clean;
+  };
+
   const parseScannedOrTypedCode = (rawInput: string) => {
     const raw = rawInput.trim();
     if (!raw) return { kind: 'empty' as const, value: '' };
@@ -78,35 +83,69 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         const g = u.searchParams.get('guest');
         if (g) return { kind: 'guest' as const, value: g.trim() };
         const ev = u.searchParams.get('event');
-        if (ev) return { kind: 'event' as const, value: ev.trim().toUpperCase() };
+        if (ev) return { kind: 'event' as const, value: normalizeEventCode(ev) };
         const prof = u.searchParams.get('profile');
         const post = u.searchParams.get('post');
-        if (prof || post) return { kind: 'social' as const, profileKey: prof || undefined, postId: post || undefined };
+        if (prof || post) {
+          return {
+            kind: 'social' as const,
+            profileKey: prof ? prof.trim() : undefined,
+            postId: post ? post.trim() : undefined
+          };
+        }
         if (u.pathname.startsWith('/guest/')) {
-          const tok = u.pathname.replace('/guest/', '').split('/')[0];
+          const tok = decodeURIComponent(u.pathname.replace('/guest/', '').split('/')[0] || '');
           if (tok) return { kind: 'guest' as const, value: tok.trim() };
+        }
+        if (u.pathname.startsWith('/event/') || u.pathname.startsWith('/events/')) {
+          const evSlug = decodeURIComponent(u.pathname.replace(/^\/events?\//, '').split('/')[0] || '');
+          if (evSlug) return { kind: 'event' as const, value: normalizeEventCode(evSlug) };
+        }
+        if (u.pathname.startsWith('/profile/')) {
+          const pk = decodeURIComponent(u.pathname.replace('/profile/', '').split('/')[0] || '');
+          if (pk) return { kind: 'social' as const, profileKey: pk.trim() };
         }
       }
     } catch { }
 
     if (raw.startsWith('/guest/')) {
-      return { kind: 'guest' as const, value: raw.replace('/guest/', '').split('/')[0].trim() };
+      return { kind: 'guest' as const, value: decodeURIComponent(raw.replace('/guest/', '').split('/')[0] || '').trim() };
+    }
+    if (raw.startsWith('/event/') || raw.startsWith('/events/')) {
+      return { kind: 'event' as const, value: normalizeEventCode(decodeURIComponent(raw.replace(/^\/events?\//, '').split('/')[0] || '')) };
+    }
+    if (raw.startsWith('/profile/')) {
+      return { kind: 'social' as const, profileKey: decodeURIComponent(raw.replace('/profile/', '').split('/')[0] || '').trim() };
     }
     if (/^pxg_/i.test(raw)) {
       return { kind: 'guest' as const, value: raw };
     }
-    if (/^(px-?\d{6}|\d{6}|evt_)/i.test(raw)) {
-      const normalized = /^\d{6}$/.test(raw) ? `PX-${raw}` : /^px\d{6}$/i.test(raw) ? `PX-${raw.slice(2)}` : raw.toUpperCase();
-      return { kind: 'event' as const, value: normalized };
+    if (/^(px-?\d{6}|\d{6}|evt_[a-z0-9_-]+)$/i.test(raw)) {
+      return { kind: 'event' as const, value: normalizeEventCode(raw) };
     }
-    if (raw.startsWith('@') || /^post_/i.test(raw)) {
+    if ((raw.startsWith('@') && raw.length > 1) || /^(usr_|name_)[a-z0-9_-]+$/i.test(raw) || /^post_[a-z0-9_-]+$/i.test(raw)) {
       return {
         kind: 'social' as const,
         postId: /^post_/i.test(raw) ? raw : undefined,
-        profileKey: raw.startsWith('@') ? undefined : raw
+        profileKey: /^post_/i.test(raw) ? undefined : raw
       };
     }
     return { kind: 'guest' as const, value: raw };
+  };
+
+  const resolveSocialUserProfile = async (queryValue: string) => {
+    const clean = queryValue.trim();
+    const res = await fetch(`/api/v1/social/profiles?q=${encodeURIComponent(clean)}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const list = await res.json();
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const cleanLower = clean.toLowerCase();
+    const withAtLower = cleanLower.startsWith('@') ? cleanLower : `@${cleanLower}`;
+    return (
+      list.find((p: any) => String(p.profileKey || '').toLowerCase() === cleanLower) ||
+      list.find((p: any) => String(p.username || '').toLowerCase() === withAtLower) ||
+      null
+    );
   };
 
   const handleValidateToken = async (rawToken: string) => {
@@ -114,17 +153,73 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     if (parsed.kind === 'empty') return;
 
     if (parsed.kind === 'social') {
-      stopCameraScanner();
-      showToast('Opening Pixligram...');
-      onOpenSocialTarget?.({ profileKey: parsed.profileKey, postId: parsed.postId });
+      if (parsed.postId && !parsed.profileKey) {
+        stopCameraScanner();
+        showToast('Opening post on Pixligram...');
+        onOpenSocialTarget?.({ postId: parsed.postId });
+        return;
+      }
+
+      if (parsed.profileKey) {
+        setVerifyingAccess(true);
+        try {
+          const matchedProfile = await resolveSocialUserProfile(parsed.profileKey);
+          if (!matchedProfile) {
+            showToast(`No Pixligram user found for "${parsed.profileKey}".`, 'error');
+            return;
+          }
+          stopCameraScanner();
+          showToast(`Opening ${matchedProfile.displayName} (${matchedProfile.username}) on Pixligram...`);
+          onOpenSocialTarget?.({ profileKey: matchedProfile.profileKey, postId: parsed.postId });
+        } catch {
+          showToast('Could not verify User ID right now. Please try again.', 'error');
+        } finally {
+          setVerifyingAccess(false);
+        }
+        return;
+      }
       return;
     }
 
     if (parsed.kind === 'event') {
-      stopCameraScanner();
-      setAccessMode('event');
-      setEventCodeInput(parsed.value);
-      showToast(`Event ID ${parsed.value} detected — enter Event Password to unlock`);
+      setVerifyingAccess(true);
+      try {
+        if (currentUser?.role === 'customer' && authToken) {
+          const myEvRes = await fetch('/api/v1/customer/my-events', {
+            headers: { Authorization: `Bearer ${authToken}` },
+            cache: 'no-store'
+          });
+          if (myEvRes.ok) {
+            const myEvents = await myEvRes.json();
+            if (Array.isArray(myEvents)) {
+              const linked = myEvents.find(
+                (ev: any) =>
+                  String(ev.publicCode || '').toUpperCase() === parsed.value.toUpperCase() ||
+                  String(ev.id || '') === parsed.value
+              );
+              if (linked) {
+                stopCameraScanner();
+                showToast(`Opening "${linked.title}"...`);
+                onOpenEventGallery?.(authToken, linked);
+                return;
+              }
+            }
+          }
+        }
+
+        const lookupRes = await fetch(`/api/v1/events/lookup/${encodeURIComponent(parsed.value)}`, { cache: 'no-store' });
+        const lookupData = await lookupRes.json();
+        if (!lookupRes.ok) {
+          throw new Error(lookupData.error || `Event "${parsed.value}" not found.`);
+        }
+        stopCameraScanner();
+        showToast(`Event ${lookupData.publicCode} detected — opening Event Gallery...`);
+        onOpenEventCode?.(lookupData.publicCode);
+      } catch (err: any) {
+        showToast(err.message || 'Event not found', 'error');
+      } finally {
+        setVerifyingAccess(false);
+      }
       return;
     }
 
@@ -133,64 +228,41 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     try {
       const res = await fetch(`/api/v1/guest/access/${encodeURIComponent(clean)}`);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (!res.ok) {
+        if (res.status === 404 && /^[a-z0-9._-]{3,32}$/i.test(clean)) {
+          const matchedProfile = await resolveSocialUserProfile(`@${clean}`);
+          if (matchedProfile) {
+            stopCameraScanner();
+            showToast(`Opening ${matchedProfile.displayName} (${matchedProfile.username}) on Pixligram...`);
+            onOpenSocialTarget?.({ profileKey: matchedProfile.profileKey });
+            return;
+          }
+        }
+        throw new Error(data.error);
+      }
       stopCameraScanner();
       setGuestData(data);
       setSelectionMode(false);
       setSelectedMediaIds([]);
-      setPurchasedPhotos([]);
-      setPurchasedDownloadUrls({});
       setShowBatchPaymentItems(null);
+      try {
+        const cacheKey = `pixlix_guest_purchases_${clean}`;
+        const cached = sessionStorage.getItem(cacheKey);
+        if (cached) {
+          const parsedCache = JSON.parse(cached);
+          setPurchasedPhotos(Array.isArray(parsedCache?.ids) ? parsedCache.ids : []);
+          setPurchasedDownloadUrls(parsedCache?.urls && typeof parsedCache.urls === 'object' ? parsedCache.urls : {});
+        } else {
+          setPurchasedPhotos([]);
+          setPurchasedDownloadUrls({});
+        }
+      } catch {
+        setPurchasedPhotos([]);
+        setPurchasedDownloadUrls({});
+      }
       showToast('Guest invitation verified! Welcome to the gallery.');
     } catch (err: any) {
-      showToast(err.message || 'Invalid guest code or QR', 'error');
-    } finally {
-      setVerifyingAccess(false);
-    }
-  };
-
-  const handleEventAccessSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = parseScannedOrTypedCode(eventCodeInput);
-    const codeToTry = (parsed.kind === 'event' ? parsed.value : eventCodeInput.trim()).toUpperCase();
-    if (!codeToTry || !eventPasswordInput) {
-      showToast('Enter both Event Code / ID and Master Event Password', 'error');
-      return;
-    }
-
-    setVerifyingAccess(true);
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-      // If signed in as Customer with email account, link event to account cleanly too
-      if (currentUser?.role === 'customer' && currentUser?.email && authToken) {
-        const linkRes = await fetch('/api/v1/customer/link-event', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ eventCode: codeToTry, password: eventPasswordInput })
-        });
-        const linkData = await linkRes.json();
-        if (!linkRes.ok) throw new Error(linkData.error || 'Could not verify Event ID');
-        stopCameraScanner();
-        showToast(`Event "${linkData.event.title}" unlocked!`);
-        onOpenEventGallery?.(authToken, linkData.event);
-        return;
-      }
-
-      const res = await fetch('/api/v1/customer/event-login', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ eventCode: codeToTry, password: eventPasswordInput })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Invalid Event ID or password');
-
-      stopCameraScanner();
-      showToast(`Unlocked "${data.event.title}"!`);
-      onOpenEventGallery?.(data.token, data.event);
-    } catch (err: any) {
-      showToast(err.message || 'Event verification failed', 'error');
+      showToast(err.message || 'Invalid guest code, user ID, or QR', 'error');
     } finally {
       setVerifyingAccess(false);
     }
@@ -287,31 +359,13 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     }
   }, [initialToken]);
 
-  const triggerDirectLinkDownload = (url: string, filename: string) => {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  };
-
-  const triggerSingleDownload = async (url: string, filename: string, approxSize?: number) => {
+  const triggerSingleDownload = async (url: string, filename: string, approxSize?: number, onProgress?: (pct: number) => void) => {
     if (!url) return false;
     try {
-      // Stream very large videos straight through the browser's download manager
-      if (approxSize && approxSize > 35 * 1024 * 1024) {
-        triggerDirectLinkDownload(url, filename);
-        return true;
-      }
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      triggerDirectLinkDownload(blobUrl, filename);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+      await downloadMediaFile(url, filename, { expectedSize: approxSize, onProgress });
       return true;
-    } catch {
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to download original file.', 'error');
       return false;
     }
   };
@@ -325,7 +379,9 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         setDownloadProgressText(`Downloading ${i + 1} / ${entries.length}...`);
-        const ok = await triggerSingleDownload(entry.url, entry.name, entry.size);
+        const ok = await triggerSingleDownload(entry.url, entry.name, entry.size, pct => {
+          setDownloadProgressText(`Downloading ${i + 1} / ${entries.length} (${pct}%)...`);
+        });
         if (ok) {
           successCount++;
         } else {
@@ -369,10 +425,20 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       newlyUnlockedIds.push(showPaymentModal.id);
     }
 
+    const mergedPurchasedIds = Array.from(new Set([...purchasedPhotos, ...newlyUnlockedIds]));
     setPurchasedDownloadUrls(nextUrlMap);
     if (newlyUnlockedIds.length > 0) {
-      setPurchasedPhotos(prev => Array.from(new Set([...prev, ...newlyUnlockedIds])));
+      setPurchasedPhotos(mergedPurchasedIds);
     }
+    try {
+      const storageToken = String(tokenInput || guestData?.share?.token || initialToken || '').trim();
+      if (storageToken) {
+        sessionStorage.setItem(
+          `pixlix_guest_purchases_${storageToken}`,
+          JSON.stringify({ ids: mergedPurchasedIds, urls: nextUrlMap })
+        );
+      }
+    } catch { }
 
     const wasBatch = Boolean(showBatchPaymentItems && showBatchPaymentItems.length > 0);
     const selectedIdsSnapshot = [...selectedMediaIds];
@@ -466,18 +532,38 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   };
 
   if (!guestData) {
+    const isLoggedInUser = Boolean(currentUser);
+    const detectedPreview = parseScannedOrTypedCode(tokenInput);
+    const submitLabel = verifyingAccess
+      ? 'Verifying...'
+      : !isLoggedInUser
+        ? 'Open Guest Gallery →'
+        : detectedPreview.kind === 'social'
+          ? detectedPreview.postId && !detectedPreview.profileKey
+            ? 'Open Pixligram Post →'
+            : 'Open User Profile →'
+          : detectedPreview.kind === 'event'
+            ? 'Open Event Gallery →'
+            : detectedPreview.kind === 'guest'
+              ? 'Open Guest Gallery →'
+              : 'Open →';
+
     return (
       <div className="max-w-lg mx-auto my-8 sm:my-12 px-4">
         <div className="p-6 sm:p-8 bg-slate-900 border border-slate-800 rounded-3xl shadow-2xl space-y-5">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500/20 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
-                <QrCode className="w-6 h-6" />
+                {isLoggedInUser ? <ScanLine className="w-6 h-6" /> : <QrCode className="w-6 h-6" />}
               </div>
               <div>
-                <h2 className="text-xl sm:text-2xl font-bold text-white">QR, ID & Event Access</h2>
+                <h2 className="text-xl sm:text-2xl font-bold text-white">
+                  {isLoggedInUser ? 'QR & ID Scanner' : 'Guest QR & Token'}
+                </h2>
                 <p className="text-slate-400 text-xs mt-0.5">
-                  Scan a QR code or enter a Guest Token / Event ID
+                  {isLoggedInUser
+                    ? 'Scan QR code or enter User ID, Event ID, or Guest Token'
+                    : 'Scan a QR code or enter your Guest Token'}
                 </p>
               </div>
             </div>
@@ -527,7 +613,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   <div className="w-44 h-44 border-2 border-emerald-400 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] animate-pulse" />
                 </div>
                 <span className="absolute bottom-2 inset-x-0 text-center text-[10px] font-mono text-emerald-300 bg-black/60 py-1">
-                  Point camera at PixLix / Pixligram QR code...
+                  Point camera at QR code...
                 </span>
               </div>
             )}
@@ -539,114 +625,43 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
             )}
           </div>
 
-          {/* Dual Access Mode Tabs: Guest ID / Invite vs Event ID & Password */}
-          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-950 border border-slate-800">
-            <button
-              type="button"
-              onClick={() => setAccessMode('guest')}
-              className={`py-2 rounded-xl text-xs font-bold transition-all ${accessMode === 'guest'
-                ? 'bg-cyan-500 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-white'
-                }`}
-            >
-              Guest ID / Token
-            </button>
-            <button
-              type="button"
-              onClick={() => setAccessMode('event')}
-              className={`py-2 rounded-xl text-xs font-bold transition-all ${accessMode === 'event'
-                ? 'bg-purple-600 text-white shadow'
-                : 'text-slate-400 hover:text-white'
-                }`}
-            >
-              Event ID + Password
-            </button>
-          </div>
-
-          {accessMode === 'guest' ? (
-            <form onSubmit={e => { e.preventDefault(); handleValidateToken(tokenInput); }} autoComplete="off" className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs text-slate-300 font-medium">Guest ID, Invite Link or Token</label>
-                  <button
-                    type="button"
-                    onClick={() => setTokenInput('pxg_wedding_guest_sample')}
-                    className="text-[11px] text-cyan-400 hover:underline font-semibold"
-                  >
-                    Use Sample Guest ID
-                  </button>
-                </div>
+          <form onSubmit={e => { e.preventDefault(); handleValidateToken(tokenInput); }} autoComplete="off" className="space-y-4">
+            <div>
+              <label className="text-xs text-slate-300 font-medium">
+                {isLoggedInUser ? 'User ID, Event ID, or Guest Token' : 'Guest Token'}
+              </label>
+              <div className="relative mt-1.5">
                 <input
                   type="text"
                   name="pixlix_guest_token"
                   autoComplete="off"
                   data-lpignore="true"
-                  placeholder="e.g. pxg_wedding_guest_sample or QR URL"
+                  placeholder={isLoggedInUser ? 'Enter @username, Event ID, or QR link' : 'Enter guest token or QR link'}
                   value={tokenInput}
                   onChange={e => setTokenInput(e.target.value)}
-                  className="w-full mt-1 px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white font-mono focus:outline-none focus:border-cyan-500"
+                  className="w-full pl-4 pr-9 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white font-mono focus:outline-none focus:border-cyan-500"
                   required
                 />
-              </div>
-              <button
-                type="submit"
-                disabled={verifyingAccess}
-                className="w-full py-3 rounded-xl bg-cyan-500 text-slate-950 font-bold hover:brightness-110 disabled:opacity-60 flex items-center justify-center gap-2"
-              >
-                {verifyingAccess ? 'Verifying...' : 'Open Guest Gallery →'}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleEventAccessSubmit} autoComplete="off" className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs text-slate-300 font-medium">Event ID / Public Code</label>
+                {tokenInput && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setEventCodeInput('PX-829104');
-                      setEventPasswordInput('happywedding123');
-                    }}
-                    className="text-[11px] text-purple-400 hover:underline font-semibold"
+                    onClick={() => setTokenInput('')}
+                    aria-label="Clear input"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-white"
                   >
-                    Use Sample Event
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                </div>
-                <input
-                  type="text"
-                  name="pixlix_event_id_access"
-                  autoComplete="off"
-                  data-lpignore="true"
-                  placeholder="e.g. PX-829104 or 829104"
-                  value={eventCodeInput}
-                  onChange={e => setEventCodeInput(e.target.value)}
-                  className="w-full mt-1 px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white uppercase font-mono tracking-wider focus:outline-none focus:border-purple-500"
-                  required
-                />
+                )}
               </div>
-              <div>
-                <label className="text-xs text-slate-300 font-medium">Master Event Password</label>
-                <PasswordInput
-                  name="pixlix_event_access_pass"
-                  autoComplete="new-password"
-                  data-lpignore="true"
-                  placeholder="Enter master event password"
-                  value={eventPasswordInput}
-                  onChange={e => setEventPasswordInput(e.target.value)}
-                  className="mt-1"
-                  inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-purple-500"
-                  required
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={verifyingAccess}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-cyan-500 text-white font-bold hover:brightness-110 disabled:opacity-60 flex items-center justify-center gap-2 shadow-lg shadow-purple-500/20"
-              >
-                {verifyingAccess ? 'Unlocking Event...' : 'Enter Full Event Gallery →'}
-              </button>
-            </form>
-          )}
+            </div>
+            <button
+              type="submit"
+              disabled={verifyingAccess}
+              className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-bold hover:brightness-110 disabled:opacity-60 flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/15"
+            >
+              {submitLabel}
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -976,6 +991,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           canDownload={canDownload}
           purchasedIds={purchasedPhotos}
           subtitle="Guest Preview"
+          onDownloadError={(msg) => showToast(msg, 'error')}
           onPaidUnlock={(m) => {
             setShowBatchPaymentItems(null);
             setShowPaymentModal(m);

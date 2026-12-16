@@ -286,14 +286,14 @@ export const ModernHome: React.FC<ModernHomeProps> = ({
               </div>
               <h3 className="text-xl font-bold text-white">For Wedding Guests &amp; Friends</h3>
               <p className="text-sm text-slate-400 leading-relaxed">
-                Scan table QR codes with the live camera scanner or enter an <strong className="text-emerald-300">Event ID + Password</strong>. Unlock HD photos for ₹3 via UPI instantly.
+                Scan table QR codes with the live camera scanner or enter a <strong className="text-emerald-300">Guest Token</strong>. Unlock HD photos for ₹3 via UPI instantly.
               </p>
             </div>
             <button
               onClick={() => setActiveTab('guest')}
               className="text-xs font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1.5"
             >
-              Open Guest QR / Event Access →
+              Open Guest QR &amp; Scanner →
             </button>
           </div>
         </div>

@@ -298,10 +298,18 @@ export function getOrCreateLocalKey(storageKey: string, prefix: string): string 
 
 export function formatTimeAgo(iso: string): string {
   if (!iso) return 'Just now';
-  const normalized = iso.includes('T') ? iso : iso.replace(' ', 'T') + 'Z';
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(normalized).getTime()) / 1000));
+  const raw = String(iso).trim();
+  const normalized = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`;
+  const ts = new Date(normalized).getTime();
+  if (!Number.isFinite(ts)) return 'Just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return 'Just now';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+  if (diffSec < 7 * 86400) return `${Math.floor(diffSec / 86400)}d ago`;
+  const dt = new Date(ts);
+  const sameYear = dt.getFullYear() === new Date().getFullYear();
+  return dt.toLocaleDateString(undefined, sameYear
+    ? { day: 'numeric', month: 'short' }
+    : { day: 'numeric', month: 'short', year: 'numeric' });
 }

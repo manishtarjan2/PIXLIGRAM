@@ -17,11 +17,11 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
   onSwitchToCustomer
 }) => {
   const [mode, setMode] = useState<'signin' | 'register'>(initialMode);
-  
+
   // Sign In State
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  
+
   // Registration State
   const [studioName, setStudioName] = useState('');
   const [ownerName, setOwnerName] = useState('');
@@ -284,7 +284,7 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
           {/* Benefits List */}
           <div className="p-6 rounded-3xl bg-slate-900/60 border border-slate-800/80 space-y-4">
             <h3 className="text-xs uppercase tracking-wider font-bold text-slate-400">Everything Your Studio Needs</h3>
-            
+
             <div className="space-y-3.5 text-xs text-slate-300">
               <div className="flex items-start gap-3">
                 <div className="w-6 h-6 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 flex items-center justify-center shrink-0 mt-0.5">
@@ -331,22 +331,20 @@ export const StudioAuthPage: React.FC<StudioAuthPageProps> = ({
             <button
               type="button"
               onClick={() => { setMode('signin'); setShowOtpStep(false); }}
-              className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${
-                mode === 'signin'
-                  ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${mode === 'signin'
+                ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20'
+                : 'text-slate-400 hover:text-white'
+                }`}
             >
               <Camera className="w-3.5 h-3.5" /> Studio Sign In
             </button>
             <button
               type="button"
               onClick={() => { setMode('register'); setShowOtpStep(false); }}
-              className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${
-                mode === 'register'
-                  ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20'
-                  : 'text-cyan-400 hover:text-cyan-300'
-              }`}
+              className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${mode === 'register'
+                ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20'
+                : 'text-cyan-400 hover:text-cyan-300'
+                }`}
             >
               <Building2 className="w-3.5 h-3.5" /> Register New Studio
             </button>

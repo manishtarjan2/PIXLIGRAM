@@ -20,13 +20,15 @@ import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 
-export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, showToast }: any) {
+export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, actionSignal, onActiveEventChange, showToast }: any) {
   const activeAuthToken = token || (typeof window !== 'undefined' ? localStorage.getItem('pixnex_token') : null);
   const isCustomerAccount = Boolean(currentUser?.role === 'customer' && activeAuthToken && currentUser?.email);
   const [eventCode, setEventCode] = useState(initialEventCode);
   const [password, setPassword] = useState('');
+  const linkEventInputRef = useRef<HTMLInputElement | null>(null);
   const [session, setSession] = useState<any>(() => {
     if (currentUser?.role === 'customer' && currentUser?.event && !currentUser?.email && activeAuthToken) {
       return { token: activeAuthToken, event: currentUser.event };
@@ -87,9 +89,9 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   };
 
-  // Pre-fill event code if coming from direct link /?event=PX-...
+  // Pre-fill event code if coming from direct link /?event=PX-... or QR Scanner
   useEffect(() => {
-    if (initialEventCode && !eventCode) {
+    if (initialEventCode) {
       setEventCode(initialEventCode);
     }
   }, [initialEventCode]);
@@ -135,6 +137,16 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   }, [session?.event?.id, session?.token]);
 
+  useEffect(() => {
+    onActiveEventChange?.(session?.event || null);
+  }, [session?.event?.id]);
+
+  useEffect(() => {
+    return () => {
+      onActiveEventChange?.(null);
+    };
+  }, []);
+
   // Filter & Search state
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedMediaType, setSelectedMediaType] = useState<'all' | 'photo' | 'video'>('all');
@@ -153,6 +165,34 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [expiresInDays, setExpiresInDays] = useState(30);
   const [createdShare, setCreatedShare] = useState<any>(null);
   const [activeTab, setActiveTab] = useState<'gallery' | 'shares' | 'activity'>('gallery');
+
+  useEffect(() => {
+    if (!actionSignal || !actionSignal.nonce) return;
+    if (actionSignal.action === 'galleries') {
+      setSession(null);
+    } else if (actionSignal.action === 'link') {
+      setSession(null);
+      setTimeout(() => {
+        linkEventInputRef.current?.focus();
+        linkEventInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    } else if (actionSignal.action === 'refresh') {
+      if (activeAuthToken && isCustomerAccount) {
+        loadLinkedEvents(activeAuthToken);
+      }
+      if (session?.event?.id && session?.token) {
+        loadEventGallery(session.event.id);
+        loadGuestShares(session.event.id, session.token);
+        loadActivity(session.event.id, session.token);
+      }
+      showToast('Refreshed event data');
+    } else if (
+      (actionSignal.action === 'gallery' || actionSignal.action === 'shares' || actionSignal.action === 'activity') &&
+      session?.event?.id
+    ) {
+      setActiveTab(actionSignal.action);
+    }
+  }, [actionSignal?.nonce]);
 
   const handleLinkEventToAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -402,23 +442,19 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
         setDownloadProgressText(`Downloading ${i + 1} / ${itemsToDownload.length}...`);
         try {
           const url = `/api/v1/customer/media/${encodeURIComponent(item.id)}/original?token=${encodeURIComponent(session.token)}`;
-          const res = await fetch(url);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const blob = await res.blob();
-          const blobUrl = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = item.original_filename || `PixLix_${item.id}`;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+          await downloadMediaFile(url, item.original_filename || `PixLix_${item.id}`, {
+            expectedSize: item.size,
+            onProgress: (pct) => setDownloadProgressText(`Downloading ${i + 1} / ${itemsToDownload.length} (${pct}%)...`)
+          });
           successCount++;
           if (i < itemsToDownload.length - 1) {
             await new Promise(resolve => setTimeout(resolve, 220));
           }
-        } catch {
+        } catch (err: any) {
           failCount++;
+          if (itemsToDownload.length === 1 && err?.message) {
+            showToast(err.message, 'error');
+          }
         }
       }
       if (successCount > 0 && failCount === 0) {
@@ -476,22 +512,14 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
 
               <form onSubmit={handleLinkEventToAccount} autoComplete="off" className="space-y-4 pt-1">
                 <div>
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs text-slate-300 font-medium">Event Code</label>
-                    <button
-                      type="button"
-                      onClick={() => { setEventCode('PX-829104'); setPassword('happywedding123'); }}
-                      className="text-[11px] text-cyan-400 hover:text-cyan-300 font-semibold underline"
-                    >
-                      Use Sample Code
-                    </button>
-                  </div>
+                  <label className="text-xs text-slate-300 font-medium">Event Code</label>
                   <input
+                    ref={linkEventInputRef}
                     type="text"
                     name="pixlix_event_code"
                     autoComplete="off"
                     data-lpignore="true"
-                    placeholder="e.g. PX-829104 (or just 829104)"
+                    placeholder="e.g. PX-123456"
                     value={eventCode}
                     onChange={e => setEventCode(e.target.value)}
                     className="w-full mt-1 px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white uppercase font-mono tracking-wider focus:outline-none focus:border-cyan-500"
@@ -504,7 +532,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
                     name="pixlix_event_master_pin"
                     autoComplete="new-password"
                     data-lpignore="true"
-                    placeholder="Enter event password (default: happywedding123)"
+                    placeholder="Enter event master password"
                     value={password}
                     onChange={e => setPassword(e.target.value)}
                     className="mt-1"
@@ -1012,6 +1040,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
               previewUrlFor={(m) => m.previewUrl || m.thumbnailUrl || ''}
               downloadUrlFor={(m) => `/api/v1/customer/media/${m.id}/original?token=${encodeURIComponent(session.token)}`}
               downloadLabel="Download Original (Free Master)"
+              onDownloadError={(msg) => showToast(msg, 'error')}
             />
           )}
         </div>

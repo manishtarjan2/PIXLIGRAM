@@ -115,6 +115,7 @@ const OrderSchema = new Schema({
   status: { type: String, default: 'pending' },
   gateway: { type: String, default: 'razorpay_mock' },
   gateway_reference: { type: String },
+  items: { type: [Schema.Types.Mixed], default: [] },
   created_at: { type: Date, default: Date.now }
 });
 
@@ -267,6 +268,42 @@ const CustomerEventLinkSchema = new Schema({
   deleted: { type: Boolean, default: false, index: true }
 });
 
+const SocialFusionSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  post_id: { type: String, required: true, index: true },
+  inviter_key: { type: String, required: true },
+  collaborator_key: { type: String, required: true, index: true },
+  status: { type: String, default: 'pending' },
+  created_at: { type: String, default: '' },
+  updated_at: { type: String, default: '' },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
+const SocialNotificationReadSchema = new Schema({
+  _id: { type: String, required: true },
+  viewer_key: { type: String, required: true, unique: true },
+  last_seen_at: { type: String, default: '' }
+});
+
+const PingCallSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  caller_key: { type: String, required: true, index: true },
+  callee_key: { type: String, required: true, index: true },
+  call_type: { type: String, default: 'audio' },
+  status: { type: String, default: 'ringing', index: true },
+  offer_sdp: { type: String, default: null },
+  answer_sdp: { type: String, default: null },
+  caller_ice: { type: [Schema.Types.Mixed], default: [] },
+  callee_ice: { type: [Schema.Types.Mixed], default: [] },
+  caller_name: { type: String, default: '' },
+  callee_name: { type: String, default: '' },
+  started_at: { type: String, default: '' },
+  answered_at: { type: String, default: null },
+  ended_at: { type: String, default: null },
+  updated_at: { type: String, default: '' },
+  updated_at_ms: { type: Number, default: () => Date.now(), index: true }
+});
+
 export const UserModel = mongoose.models.User || mongoose.model('User', UserSchema);
 export const PhotographerProfileModel = mongoose.models.PhotographerProfile || mongoose.model('PhotographerProfile', PhotographerProfileSchema);
 export const PackageModel = mongoose.models.Package || mongoose.model('Package', PackageSchema);
@@ -288,6 +325,9 @@ export const SocialProfileModel = mongoose.models.SocialProfile || mongoose.mode
 export const SocialFollowModel = mongoose.models.SocialFollow || mongoose.model('SocialFollow', SocialFollowSchema, 'app_social_follows');
 export const CustomerEventInviteModel = mongoose.models.CustomerEventInvite || mongoose.model('CustomerEventInvite', CustomerEventInviteSchema, 'app_customer_event_invites');
 export const CustomerEventLinkModel = mongoose.models.CustomerEventLink || mongoose.model('CustomerEventLink', CustomerEventLinkSchema, 'app_customer_event_links');
+export const SocialFusionModel = mongoose.models.SocialFusion || mongoose.model('SocialFusion', SocialFusionSchema, 'app_social_fusions');
+export const SocialNotificationReadModel = mongoose.models.SocialNotificationRead || mongoose.model('SocialNotificationRead', SocialNotificationReadSchema, 'app_social_notification_reads');
+export const PingCallModel = mongoose.models.PingCall || mongoose.model('PingCall', PingCallSchema, 'app_ping_calls');
 
 let isConnected = false;
 let connectPromise: Promise<boolean> | null = null;
@@ -950,11 +990,11 @@ export async function fetchSocialMessagesForUserFromMongo(viewerKey: string, par
   try {
     const query = partnerKey
       ? {
-          $or: [
-            { sender_key: viewerKey, recipient_key: partnerKey },
-            { sender_key: partnerKey, recipient_key: viewerKey }
-          ]
-        }
+        $or: [
+          { sender_key: viewerKey, recipient_key: partnerKey },
+          { sender_key: partnerKey, recipient_key: viewerKey }
+        ]
+      }
       : { $or: [{ sender_key: viewerKey }, { recipient_key: viewerKey }] };
     return await SocialMessageModel.find(query).sort({ created_at: -1 }).limit(300).lean();
   } catch (err: any) {
@@ -1339,6 +1379,281 @@ export async function fetchCustomerEventLinksFromMongo(): Promise<any[]> {
     return await CustomerEventLinkModel.find({}).lean();
   } catch (err: any) {
     console.warn('MongoDB CustomerEventLinks fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function upsertOrderToMongo(order: any, items: any[] = []): Promise<void> {
+  if (!isMongoConnected() || !order?.id) return;
+  try {
+    await OrderModel.findOneAndUpdate(
+      { id: order.id },
+      {
+        $set: {
+          id: order.id,
+          buyer_id: order.buyer_id || 'guest',
+          event_id: order.event_id,
+          order_type: order.order_type,
+          amount: Number(order.amount || 0),
+          currency: order.currency || 'INR',
+          status: order.status || 'pending',
+          gateway: order.gateway || 'razorpay_mock',
+          gateway_reference: order.gateway_reference || null,
+          ...(items.length > 0 ? { items } : {})
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB Order upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchOrderFromMongo(orderId: string): Promise<any | null> {
+  if (!isMongoConnected() || !orderId) return null;
+  try {
+    return await OrderModel.findOne({ id: orderId }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB Order fetch warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function upsertDownloadEntitlementsToMongo(rows: any[]): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id && r?.token && r?.media_asset_id))
+    .map(r => ({
+      updateOne: {
+        filter: { id: r.id },
+        update: {
+          $set: {
+            id: r.id,
+            order_item_id: r.order_item_id,
+            media_asset_id: r.media_asset_id,
+            token: r.token,
+            download_count: Number(r.download_count || 0),
+            expires_at: r.expires_at ? new Date(r.expires_at) : new Date(Date.now() + 2 * 60 * 60 * 1000)
+          }
+        },
+        upsert: true
+      }
+    }));
+  if (!ops.length) return;
+  try {
+    await DownloadEntitlementModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB DownloadEntitlement upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchDownloadEntitlementByTokenFromMongo(token: string): Promise<any | null> {
+  if (!isMongoConnected() || !token) return null;
+  try {
+    return await DownloadEntitlementModel.findOne({ token }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB DownloadEntitlement fetch warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function upsertSocialFusionsToMongo(rows: any[], onlyIfMissing = false): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id && r?.post_id && r?.collaborator_key))
+    .map(r => {
+      const fields = {
+        id: r.id,
+        post_id: r.post_id,
+        inviter_key: r.inviter_key || '',
+        collaborator_key: r.collaborator_key,
+        status: r.status || 'pending',
+        created_at: r.created_at || new Date().toISOString(),
+        updated_at: r.updated_at || new Date().toISOString(),
+        deleted: false
+      };
+      return {
+        updateOne: {
+          filter: { id: r.id },
+          update: onlyIfMissing ? { $setOnInsert: fields } : { $set: fields },
+          upsert: true
+        }
+      };
+    });
+  if (!ops.length) return;
+  try {
+    await SocialFusionModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB SocialFusion upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialFusionsFromMongo(filter: Record<string, any> = {}): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await SocialFusionModel.find(filter).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialFusion fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function markSocialFusionsDeletedInMongo(filter: Record<string, any>): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    await SocialFusionModel.updateMany(filter, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB SocialFusion delete warning:', err?.message || err);
+  }
+}
+
+export async function upsertNotificationReadToMongo(viewerKey: string, lastSeenIso: string): Promise<void> {
+  if (!isMongoConnected() || !viewerKey) return;
+  try {
+    await SocialNotificationReadModel.findByIdAndUpdate(
+      viewerKey,
+      { $set: { viewer_key: viewerKey, last_seen_at: lastSeenIso } },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB NotificationRead upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchNotificationReadFromMongo(viewerKey: string): Promise<string | null> {
+  if (!isMongoConnected() || !viewerKey) return null;
+  try {
+    const doc = await SocialNotificationReadModel.findById(viewerKey).lean<{ last_seen_at?: string } | null>();
+    return doc?.last_seen_at || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertPingCallToMongo(callDoc: {
+  id: string;
+  caller_key: string;
+  callee_key: string;
+  call_type: string;
+  status: string;
+  offer_sdp?: string | null;
+  answer_sdp?: string | null;
+  caller_ice?: any[];
+  callee_ice?: any[];
+  caller_name?: string;
+  callee_name?: string;
+  started_at?: string;
+  answered_at?: string | null;
+  ended_at?: string | null;
+  updated_at?: string;
+}): Promise<void> {
+  if (!isMongoConnected() || !callDoc?.id) return;
+  try {
+    await PingCallModel.findOneAndUpdate(
+      { id: callDoc.id },
+      {
+        $set: {
+          ...callDoc,
+          updated_at: callDoc.updated_at || new Date().toISOString(),
+          updated_at_ms: Date.now()
+        }
+      },
+      { upsert: true }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB PingCall upsert warning:', err?.message || err);
+  }
+}
+
+export async function expireRingingPingCallsInMongo(callerKey: string, calleeKey: string): Promise<void> {
+  if (!isMongoConnected()) return;
+  try {
+    const nowIso = new Date().toISOString();
+    await PingCallModel.updateMany(
+      {
+        status: 'ringing',
+        $or: [
+          { caller_key: callerKey, callee_key: calleeKey },
+          { caller_key: calleeKey, callee_key: callerKey },
+          { caller_key: callerKey },
+          { callee_key: calleeKey }
+        ]
+      },
+      { $set: { status: 'missed', ended_at: nowIso, updated_at: nowIso, updated_at_ms: Date.now() } }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB PingCall expire warning:', err?.message || err);
+  }
+}
+
+export async function appendPingCallIceInMongo(
+  callId: string,
+  field: 'caller_ice' | 'callee_ice',
+  candidate: any
+): Promise<void> {
+  if (!isMongoConnected() || !callId || !candidate) return;
+  try {
+    const nowIso = new Date().toISOString();
+    await PingCallModel.updateOne(
+      { id: callId },
+      {
+        $push: { [field]: { $each: [candidate], $slice: -60 } },
+        $set: { updated_at: nowIso, updated_at_ms: Date.now() }
+      }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB PingCall ICE append warning:', err?.message || err);
+  }
+}
+
+export async function updatePingCallInMongo(callId: string, setFields: Record<string, any>): Promise<void> {
+  if (!isMongoConnected() || !callId) return;
+  try {
+    await PingCallModel.updateOne(
+      { id: callId },
+      { $set: { ...setFields, updated_at: new Date().toISOString(), updated_at_ms: Date.now() } }
+    );
+  } catch (err: any) {
+    console.warn('MongoDB PingCall update warning:', err?.message || err);
+  }
+}
+
+export async function fetchPingCallByIdFromMongo(callId: string): Promise<any | null> {
+  if (!isMongoConnected() || !callId) return null;
+  try {
+    return await PingCallModel.findOne({ id: callId }).lean();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchIncomingPingCallFromMongo(calleeKey: string): Promise<any | null> {
+  if (!isMongoConnected() || !calleeKey) return null;
+  try {
+    const cutoff = Date.now() - 65_000;
+    return await PingCallModel.findOne({
+      callee_key: calleeKey,
+      status: 'ringing',
+      updated_at_ms: { $gte: cutoff }
+    })
+      .sort({ updated_at_ms: -1 })
+      .lean();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRecentMissedPingCallsFromMongo(calleeKey: string): Promise<any[]> {
+  if (!isMongoConnected() || !calleeKey) return [];
+  try {
+    return await PingCallModel.find({
+      callee_key: calleeKey,
+      status: 'missed'
+    })
+      .sort({ updated_at_ms: -1 })
+      .limit(15)
+      .lean();
+  } catch {
     return [];
   }
 }

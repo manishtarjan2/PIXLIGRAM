@@ -51,14 +51,15 @@ export const CustomerAuthPage: React.FC<CustomerAuthPageProps> = ({
 
   useEffect(() => {
     setMode(initialMode);
-    setPanel('customer');
+    setPanel(initialEventCode ? 'events' : 'customer');
     setForgotMode(false);
     setErrorMsg(null);
   }, [initialMode]);
 
   useEffect(() => {
-    if (initialEventCode && !eventCode) {
+    if (initialEventCode) {
       setEventCode(initialEventCode);
+      setPanel('events');
     }
   }, [initialEventCode]);
 
@@ -629,32 +630,18 @@ export const CustomerAuthPage: React.FC<CustomerAuthPageProps> = ({
                 <p className="text-xs text-slate-400 mt-0.5">Open an event gallery directly with its Public Event Code & Master Password.</p>
               </div>
               <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs text-slate-300 font-medium">Public Event Code</label>
-                  <button
-                    type="button"
-                    onClick={() => { setEventCode('PX-829104'); setEventPassword('happywedding123'); setErrorMsg(null); }}
-                    className="text-[11px] text-cyan-400 hover:text-cyan-300 font-semibold underline"
-                  >
-                    Use Demo Code
-                  </button>
-                </div>
+                <label className="text-xs text-slate-300 font-medium">Public Event Code</label>
                 <input
                   type="text"
                   value={eventCode}
                   onChange={e => { setEventCode(e.target.value); setErrorMsg(null); }}
-                  placeholder="e.g. PX-829104 (or 829104)"
+                  placeholder="e.g. PX-123456"
                   className="w-full mt-1.5 px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white uppercase font-mono tracking-wider focus:outline-none focus:border-purple-500"
                   required
                 />
               </div>
               <div>
-                <div className="flex justify-between items-center">
-                  <label className="text-xs text-slate-300 font-medium">Master Event Password</label>
-                  <span className="text-[10px] text-slate-400 font-mono">
-                    Default: <span className="text-cyan-400 font-bold">happywedding123</span>
-                  </span>
-                </div>
+                <label className="text-xs text-slate-300 font-medium">Master Event Password</label>
                 <PasswordInput
                   value={eventPassword}
                   onChange={e => { setEventPassword(e.target.value); setErrorMsg(null); }}
@@ -692,7 +679,7 @@ export const CustomerAuthPage: React.FC<CustomerAuthPageProps> = ({
                     type="email"
                     value={email}
                     onChange={e => { setEmail(e.target.value); setErrorMsg(null); }}
-                    placeholder={panel === 'admin' ? 'admin@pixligram.com' : 'cameraman@studio.com'}
+                    placeholder={panel === 'admin' ? 'admin@domain.com' : 'crew@yourstudio.com'}
                     className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
                     required
                   />

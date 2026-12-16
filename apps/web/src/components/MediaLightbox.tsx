@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, ChevronLeft, ChevronRight, Film, CreditCard, Lock, X, CheckCircle2 } from 'lucide-react';
 import { formatDuration, formatFileSize } from '../utils/mediaUpload';
+import { downloadMediaFile } from '../utils/mediaDownload';
 
 interface MediaLightboxProps {
   items: any[];
@@ -12,6 +13,7 @@ interface MediaLightboxProps {
   downloadUrlFor?: (item: any) => string | null;
   downloadLabel?: string;
   onPaidUnlock?: (item: any) => void;
+  onDownloadError?: (msg: string) => void;
   canDownload?: boolean;
   purchasedIds?: string[];
   subtitle?: string;
@@ -27,6 +29,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   downloadUrlFor,
   downloadLabel = 'Download Original',
   onPaidUnlock,
+  onDownloadError,
   canDownload = true,
   purchasedIds = [],
   subtitle
@@ -37,9 +40,14 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   const dragStartX = useRef<number | null>(null);
   const [dragOffsetX, setDragOffsetX] = useState(0);
   const [videoError, setVideoError] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const [downloadErr, setDownloadErr] = useState('');
 
   useEffect(() => {
     setVideoError(false);
+    setDownloadErr('');
+    setDownloadPct(null);
   }, [currentItem.id]);
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -78,6 +86,26 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   const isVideo = currentItem.type === 'video';
   const isPurchased = purchasedIds.includes(currentItem.id);
   const dlUrl = downloadUrlFor ? downloadUrlFor(currentItem) : null;
+
+  const handleDownloadClick = async () => {
+    if (!dlUrl || downloading) return;
+    setDownloading(true);
+    setDownloadErr('');
+    setDownloadPct(0);
+    try {
+      await downloadMediaFile(dlUrl, filename, {
+        expectedSize: currentItem.size,
+        onProgress: pct => setDownloadPct(pct)
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to download file. Please try again.';
+      setDownloadErr(msg);
+      onDownloadError?.(msg);
+    } finally {
+      setDownloading(false);
+      setDownloadPct(null);
+    }
+  };
 
   return (
     <div
@@ -157,14 +185,15 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
                   This may be a large local studio video or a camera codec (such as HEVC/MOV) not supported by inline browser playback.
                 </p>
                 {canDownload && dlUrl && (
-                  <a
-                    href={dlUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs hover:brightness-110"
+                  <button
+                    type="button"
+                    disabled={downloading}
+                    onClick={handleDownloadClick}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs hover:brightness-110 disabled:opacity-60"
                   >
-                    <Download className="w-4 h-4" /> Download Video File
-                  </a>
+                    <Download className="w-4 h-4" />
+                    {downloading ? `Downloading${downloadPct !== null ? ` (${downloadPct}%)` : '...'}` : 'Download Video File'}
+                  </button>
                 )}
               </div>
             ) : (
@@ -226,23 +255,32 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-            {dlUrl && (
-              <a
-                href={dlUrl}
-                download={filename}
-                className="px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-bold hover:brightness-110 flex items-center gap-2 text-xs sm:text-sm shadow-lg shadow-cyan-500/20"
-              >
-                <Download className="w-4 h-4" /> {downloadLabel}{currentItem.size ? ` (${formatFileSize(currentItem.size)})` : ''}
-              </a>
-            )}
-            {onPaidUnlock && canDownload && !dlUrl && (
-              <button
-                onClick={() => onPaidUnlock(currentItem)}
-                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-emerald-500/20 flex items-center gap-2 text-xs sm:text-sm"
-              >
-                <CreditCard className="w-4 h-4" /> Pay ₹{currentItem.downloadPrice || 3} & Instant Download
-              </button>
+          <div className="flex flex-col items-end gap-1.5 w-full sm:w-auto">
+            <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+              {dlUrl && (
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={handleDownloadClick}
+                  className="px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-bold hover:brightness-110 disabled:opacity-60 flex items-center gap-2 text-xs sm:text-sm shadow-lg shadow-cyan-500/20"
+                >
+                  <Download className="w-4 h-4" />
+                  {downloading
+                    ? `Downloading${downloadPct !== null ? ` (${downloadPct}%)` : '...'}`
+                    : `${downloadLabel}${currentItem.size ? ` (${formatFileSize(currentItem.size)})` : ''}`}
+                </button>
+              )}
+              {onPaidUnlock && canDownload && !dlUrl && (
+                <button
+                  onClick={() => onPaidUnlock(currentItem)}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-emerald-500/20 flex items-center gap-2 text-xs sm:text-sm"
+                >
+                  <CreditCard className="w-4 h-4" /> Pay ₹{currentItem.downloadPrice || 3} & Instant Download
+                </button>
+              )}
+            </div>
+            {downloadErr && (
+              <p className="text-[11px] text-rose-400 font-medium">{downloadErr}</p>
             )}
           </div>
         </div>

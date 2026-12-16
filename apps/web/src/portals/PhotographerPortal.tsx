@@ -20,6 +20,7 @@ import { MediaFilterDropdown } from '../components/MediaFilterDropdown';
 import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, compressImageForUpload, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
+import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
@@ -45,7 +46,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [customerName, setCustomerName] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
   const [customerUsername, setCustomerUsername] = useState('');
-  const [newCustomerPassword, setNewCustomerPassword] = useState('happywedding123');
+  const [newCustomerPassword, setNewCustomerPassword] = useState('');
   const [selectedPkg, setSelectedPkg] = useState('pkg_standard');
 
   // Assign User / Crew Modal State (Verify User ID before assigning)
@@ -206,7 +207,11 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const handleCreateEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const custPwd = newCustomerPassword.trim() || 'happywedding123';
+      const custPwd = newCustomerPassword.trim();
+      if (!custPwd || custPwd.length < 4) {
+        showToast('Please enter an Event Master Password (minimum 4 characters)', 'error');
+        return;
+      }
       const res = await fetch('/api/v1/photographer/events', {
         method: 'POST',
         headers: {
@@ -240,7 +245,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       setCustomerEmail('');
       setCustomerUsername('');
       setCustVerifyResult({ status: 'idle' });
-      setNewCustomerPassword('happywedding123');
+      setNewCustomerPassword('');
       fetchEvents();
       fetchStats();
     } catch (err: any) {
@@ -937,208 +942,208 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               {loadingEvents && events.length === 0 ? (
                 <EventCardsSkeleton count={3} />
               ) : (
-              <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {filteredEvents.map(evt => (
-                  <div
-                    key={evt.id}
-                    onClick={() => openEventWorkspace(evt)}
-                    className="p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 transition-all space-y-3 shadow-lg flex flex-col justify-between cursor-pointer group"
-                  >
-                    <div className="space-y-2.5">
-                      {/* Top Header Bar (Code, Status, Quick Edit & Delete) */}
-                      <div className="flex justify-between items-center gap-2">
-                        <span className="px-2.5 py-1 rounded-lg bg-cyan-950/60 border border-cyan-800/60 text-cyan-400 font-mono text-xs font-bold">
-                          {evt.public_event_code}
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold capitalize ${evt.status === 'published' ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800' :
-                            evt.status === 'awaiting_payment' ? 'bg-amber-950/80 text-amber-400 border border-amber-800' :
-                              'bg-slate-800 text-slate-300 border border-slate-700'
-                            }`}>
-                            {evt.status.replace('_', ' ')}
+                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {filteredEvents.map(evt => (
+                    <div
+                      key={evt.id}
+                      onClick={() => openEventWorkspace(evt)}
+                      className="p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 transition-all space-y-3 shadow-lg flex flex-col justify-between cursor-pointer group"
+                    >
+                      <div className="space-y-2.5">
+                        {/* Top Header Bar (Code, Status, Quick Edit & Delete) */}
+                        <div className="flex justify-between items-center gap-2">
+                          <span className="px-2.5 py-1 rounded-lg bg-cyan-950/60 border border-cyan-800/60 text-cyan-400 font-mono text-xs font-bold">
+                            {evt.public_event_code}
                           </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold capitalize ${evt.status === 'published' ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800' :
+                              evt.status === 'awaiting_payment' ? 'bg-amber-950/80 text-amber-400 border border-amber-800' :
+                                'bg-slate-800 text-slate-300 border border-slate-700'
+                              }`}>
+                              {evt.status.replace('_', ' ')}
+                            </span>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEventWorkspace(evt, true);
+                              }}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
+                              title="Edit Event Details"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteEvent(evt);
+                              }}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-400 border border-transparent hover:border-rose-800/60 transition-colors"
+                              title="Delete Event"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Passport-Size Cover Photo + Event Title & Details */}
+                        <div className="flex items-center gap-3">
+                          <div className="relative w-16 h-20 sm:w-[72px] sm:h-[88px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5 group/thumb">
+                            {evt.coverUrl || evt.cover_thumbnail_key ? (
+                              <img
+                                src={evt.coverUrl || `/api/v1/storage/thumbnails/${evt.cover_thumbnail_key}`}
+                                alt={evt.title}
+                                loading="lazy"
+                                className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-300"
+                              />
+                            ) : (
+                              <div className="w-full h-full bg-gradient-to-br from-slate-900 via-cyan-950/30 to-slate-950 flex flex-col items-center justify-center text-slate-600 gap-1 p-2 text-center">
+                                <Camera className="w-5 h-5 text-slate-700" />
+                                <span className="text-[9px] leading-tight font-medium text-slate-500">No photo</span>
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); openEditModal(evt); }}
+                              title="Edit Event Thumbnail"
+                              className="absolute bottom-1 right-1 z-10 px-1.5 py-0.5 rounded-md bg-black/75 hover:bg-cyan-500 text-slate-200 hover:text-slate-950 border border-white/15 text-[9px] font-bold flex items-center gap-1 backdrop-blur-sm sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
+                            >
+                              <Camera className="w-2.5 h-2.5" /> Edit
+                            </button>
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <h3 className="text-base sm:text-lg font-bold text-white tracking-tight group-hover:text-cyan-400 transition-colors flex items-start justify-between gap-2">
+                              <span className="leading-tight truncate">{evt.title}</span>
+                              <FolderOpen className="w-3.5 h-3.5 shrink-0 mt-0.5 text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+                            </h3>
+                            <p className="text-[11px] text-slate-400 flex items-center gap-1 truncate">
+                              <span>📍</span>
+                              <span className="truncate">{evt.venue || 'No venue'}</span>
+                            </p>
+                            <p className="text-[11px] text-slate-400 flex items-center gap-1">
+                              <span>📅</span>
+                              <span>{evt.event_date}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-slate-500 block text-[9px] uppercase font-bold">
+                                Package ({evt.package_storage_gb || 50} GB • {evt.retention_days || evt.package_retention_days || 180} days)
+                              </span>
+                              <span className="text-slate-300 font-semibold text-[11px] block truncate">{evt.package_name || 'Standard'}</span>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="text-slate-500 block text-[9px] uppercase font-bold">Media</span>
+                              <span className="text-cyan-400 font-semibold text-[11px] whitespace-nowrap">
+                                {evt.media_count} / {evt.package_file_limit || 2000} ({evt.video_count || 0} vid)
+                              </span>
+                            </div>
+                          </div>
+
+                          {(() => {
+                            const usedBytes = Number(evt.storage_bytes || 0);
+                            const quotaGB = Number(evt.package_storage_gb || 50);
+                            const usedMB = usedBytes / (1024 * 1024);
+                            const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
+                            const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
+                            const pctLabel = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
+                            const retDays = Number(evt.retention_days ?? evt.package_retention_days ?? 180);
+                            const remDays = evt.remaining_days !== undefined
+                              ? Number(evt.remaining_days)
+                              : Math.max(0, Math.ceil((((evt.created_at ? new Date(evt.created_at).getTime() : Date.now()) + retDays * 86400000) - Date.now()) / 86400000));
+                            return (
+                              <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="text-slate-400">
+                                    Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB ({pctLabel}%)
+                                  </span>
+                                  <span className={`font-mono font-bold ${remDays === 0 ? 'text-rose-400' : remDays <= 3 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                    {remDays === 0 ? 'Expired' : `${remDays} ${remDays === 1 ? 'day' : 'days'} left`}
+                                  </span>
+                                </div>
+                                <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                                  <div
+                                    className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-gradient-to-r from-cyan-500 to-emerald-400'}`}
+                                    style={{ width: `${usedBytes > 0 ? Math.max(2, pct) : 0}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </div>
+
+                      {/* Event Action Toolbar (SRS 4.3) */}
+                      <div className="pt-2.5 border-t border-slate-800 space-y-1.5">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openEventWorkspace(evt);
+                          }}
+                          className="w-full py-1.5 px-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-slate-950 font-bold text-xs transition-all flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" /> Open Event & Manage Media
+                        </button>
+
+                        <div className="grid grid-cols-2 gap-1.5">
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
                               openEventWorkspace(evt, true);
                             }}
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
-                            title="Edit Event Details"
+                            className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
+                            <Edit3 className="w-3 h-3 text-slate-400" /> Edit Details
                           </button>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleDeleteEvent(evt);
+                              setCredentialModalEvent(evt);
                             }}
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-400 border border-transparent hover:border-rose-800/60 transition-colors"
-                            title="Delete Event"
+                            className="py-1.5 px-2.5 rounded-xl bg-slate-800 text-cyan-300 hover:bg-cyan-950/60 border border-cyan-800/40 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
+                            title="Customer Delivery Credentials"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <KeyRound className="w-3 h-3" /> Credentials
                           </button>
                         </div>
-                      </div>
 
-                      {/* Passport-Size Cover Photo + Event Title & Details */}
-                      <div className="flex items-center gap-3">
-                        <div className="relative w-16 h-20 sm:w-[72px] sm:h-[88px] shrink-0 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-md ring-1 ring-white/5 group/thumb">
-                          {evt.coverUrl || evt.cover_thumbnail_key ? (
-                            <img
-                              src={evt.coverUrl || `/api/v1/storage/thumbnails/${evt.cover_thumbnail_key}`}
-                              alt={evt.title}
-                              loading="lazy"
-                              className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-300"
-                            />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openAssignModal(evt);
+                            }}
+                            className="py-1.5 px-2 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 whitespace-nowrap"
+                          >
+                            <Users className="w-3 h-3 shrink-0" /> Assign Cameraman
+                          </button>
+
+                          {evt.status !== 'published' ? (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePublish(evt.id);
+                              }}
+                              className="py-1.5 px-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-[11px] hover:brightness-110 shadow-md shadow-cyan-500/20 whitespace-nowrap"
+                            >
+                              Deliver & Publish
+                            </button>
                           ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-slate-900 via-cyan-950/30 to-slate-950 flex flex-col items-center justify-center text-slate-600 gap-1 p-2 text-center">
-                              <Camera className="w-5 h-5 text-slate-700" />
-                              <span className="text-[9px] leading-tight font-medium text-slate-500">No photo</span>
+                            <div
+                              className="py-1.5 px-2 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-300 text-[11px] font-semibold text-center flex items-center justify-center gap-1 whitespace-nowrap"
+                              title="Active Master Customer Access"
+                            >
+                              <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" /> Active Access
                             </div>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); openEditModal(evt); }}
-                            title="Edit Event Thumbnail"
-                            className="absolute bottom-1 right-1 z-10 px-1.5 py-0.5 rounded-md bg-black/75 hover:bg-cyan-500 text-slate-200 hover:text-slate-950 border border-white/15 text-[9px] font-bold flex items-center gap-1 backdrop-blur-sm sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
-                          >
-                            <Camera className="w-2.5 h-2.5" /> Edit
-                          </button>
                         </div>
-
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <h3 className="text-base sm:text-lg font-bold text-white tracking-tight group-hover:text-cyan-400 transition-colors flex items-start justify-between gap-2">
-                            <span className="leading-tight truncate">{evt.title}</span>
-                            <FolderOpen className="w-3.5 h-3.5 shrink-0 mt-0.5 text-cyan-400 opacity-0 group-hover:opacity-100 transition-opacity" />
-                          </h3>
-                          <p className="text-[11px] text-slate-400 flex items-center gap-1 truncate">
-                            <span>📍</span>
-                            <span className="truncate">{evt.venue || 'No venue'}</span>
-                          </p>
-                          <p className="text-[11px] text-slate-400 flex items-center gap-1">
-                            <span>📅</span>
-                            <span>{evt.event_date}</span>
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <span className="text-slate-500 block text-[9px] uppercase font-bold">
-                              Package ({evt.package_storage_gb || 50} GB • {evt.retention_days || evt.package_retention_days || 180} days)
-                            </span>
-                            <span className="text-slate-300 font-semibold text-[11px] block truncate">{evt.package_name || 'Standard'}</span>
-                          </div>
-                          <div className="text-right shrink-0">
-                            <span className="text-slate-500 block text-[9px] uppercase font-bold">Media</span>
-                            <span className="text-cyan-400 font-semibold text-[11px] whitespace-nowrap">
-                              {evt.media_count} / {evt.package_file_limit || 2000} ({evt.video_count || 0} vid)
-                            </span>
-                          </div>
-                        </div>
-
-                        {(() => {
-                          const usedBytes = Number(evt.storage_bytes || 0);
-                          const quotaGB = Number(evt.package_storage_gb || 50);
-                          const usedMB = usedBytes / (1024 * 1024);
-                          const usedFormatted = usedMB >= 1024 ? `${(usedMB / 1024).toFixed(2)} GB` : `${usedMB.toFixed(1)} MB`;
-                          const pct = Math.min(100, (usedBytes / (quotaGB * 1024 * 1024 * 1024)) * 100);
-                          const pctLabel = pct > 0 && pct < 0.1 ? '<0.1' : pct.toFixed(1);
-                          const retDays = Number(evt.retention_days ?? evt.package_retention_days ?? 180);
-                          const remDays = evt.remaining_days !== undefined
-                            ? Number(evt.remaining_days)
-                            : Math.max(0, Math.ceil((((evt.created_at ? new Date(evt.created_at).getTime() : Date.now()) + retDays * 86400000) - Date.now()) / 86400000));
-                          return (
-                            <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
-                              <div className="flex items-center justify-between text-[11px]">
-                                <span className="text-slate-400">
-                                  Space: <strong className="text-slate-200">{usedFormatted}</strong> / {quotaGB} GB ({pctLabel}%)
-                                </span>
-                                <span className={`font-mono font-bold ${remDays === 0 ? 'text-rose-400' : remDays <= 3 ? 'text-amber-400' : 'text-emerald-400'}`}>
-                                  {remDays === 0 ? 'Expired' : `${remDays} ${remDays === 1 ? 'day' : 'days'} left`}
-                                </span>
-                              </div>
-                              <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
-                                <div
-                                  className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-gradient-to-r from-cyan-500 to-emerald-400'}`}
-                                  style={{ width: `${usedBytes > 0 ? Math.max(2, pct) : 0}%` }}
-                                />
-                              </div>
-                            </div>
-                          );
-                        })()}
                       </div>
                     </div>
-
-                    {/* Event Action Toolbar (SRS 4.3) */}
-                    <div className="pt-2.5 border-t border-slate-800 space-y-1.5">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openEventWorkspace(evt);
-                        }}
-                        className="w-full py-1.5 px-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-slate-950 font-bold text-xs transition-all flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" /> Open Event & Manage Media
-                      </button>
-
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openEventWorkspace(evt, true);
-                          }}
-                          className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
-                        >
-                          <Edit3 className="w-3 h-3 text-slate-400" /> Edit Details
-                        </button>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCredentialModalEvent(evt);
-                          }}
-                          className="py-1.5 px-2.5 rounded-xl bg-slate-800 text-cyan-300 hover:bg-cyan-950/60 border border-cyan-800/40 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
-                          title="Customer Delivery Credentials"
-                        >
-                          <KeyRound className="w-3 h-3" /> Credentials
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openAssignModal(evt);
-                          }}
-                          className="py-1.5 px-2 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 whitespace-nowrap"
-                        >
-                          <Users className="w-3 h-3 shrink-0" /> Assign Cameraman
-                        </button>
-
-                        {evt.status !== 'published' ? (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePublish(evt.id);
-                            }}
-                            className="py-1.5 px-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-[11px] hover:brightness-110 shadow-md shadow-cyan-500/20 whitespace-nowrap"
-                          >
-                            Deliver & Publish
-                          </button>
-                        ) : (
-                          <div
-                            className="py-1.5 px-2 rounded-xl bg-emerald-950/40 border border-emerald-800/50 text-emerald-300 text-[11px] font-semibold text-center flex items-center justify-center gap-1 whitespace-nowrap"
-                            title="Active Master Customer Access"
-                          >
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" /> Active Access
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
               )}
             </div>
           )}
@@ -1952,163 +1957,173 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               </div>
             ) : (
               <>
-              <div className={`grid ${workspaceGridDensity === 'compact'
-                ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3'
-                : workspaceGridDensity === 'large'
-                  ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 sm:gap-5'
-                  : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-4'
-                }`}>
-                {filteredWorkspaceMedia.slice(0, visibleWorkspaceCount).map(m => {
-                  const isSelected = selectedMediaIds.includes(m.id);
-                  const isVid = m.type === 'video';
-                  const thumbSrc = m.thumbnailUrl || (m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : '');
-                  return (
-                    <div
-                      key={m.id}
-                      className={`group relative rounded-2xl overflow-hidden border transition-all bg-slate-950 flex flex-col justify-between ${isSelected ? 'border-cyan-500 ring-2 ring-cyan-500/50' : 'border-slate-800 hover:border-cyan-500/40'
-                        }`}
-                    >
-                      {/* Clean Uncropped Media Frame */}
+                <div className={`grid ${workspaceGridDensity === 'compact'
+                  ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3'
+                  : workspaceGridDensity === 'large'
+                    ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 sm:gap-5'
+                    : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-4'
+                  }`}>
+                  {filteredWorkspaceMedia.slice(0, visibleWorkspaceCount).map(m => {
+                    const isSelected = selectedMediaIds.includes(m.id);
+                    const isVid = m.type === 'video';
+                    const thumbSrc = m.thumbnailUrl || (m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : '');
+                    return (
                       <div
-                        className="relative aspect-[4/3] bg-slate-950 cursor-pointer overflow-hidden"
-                        onClick={() => setLightboxMedia(m)}
+                        key={m.id}
+                        className={`group relative rounded-2xl overflow-hidden border transition-all bg-slate-950 flex flex-col justify-between ${isSelected ? 'border-cyan-500 ring-2 ring-cyan-500/50' : 'border-slate-800 hover:border-cyan-500/40'
+                          }`}
                       >
-                        {thumbSrc ? (
-                          <img
-                            src={thumbSrc}
-                            alt={m.original_filename}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-300"
-                            onError={(e) => {
-                              const target = e.currentTarget;
-                              if (target.src.includes('/storage/thumbnails/')) {
-                                target.src = target.src.replace('/storage/thumbnails/', '/api/v1/storage/thumbnails/');
-                              } else if (m.previewUrl && target.src !== m.previewUrl) {
-                                target.src = m.previewUrl;
-                              }
-                            }}
-                          />
-                        ) : isVid ? (
-                          <video
-                            src={`${m.streamUrl || `/api/v1/media/${m.id}/stream`}?token=${encodeURIComponent(token)}#t=0.5`}
-                            muted
-                            playsInline
-                            preload="metadata"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-600">
-                            <Camera className="w-8 h-8" />
-                          </div>
-                        )}
-
-                        {/* Selection checkbox */}
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (selectedMediaIds.includes(m.id)) {
-                              setSelectedMediaIds(selectedMediaIds.filter(item => item !== m.id));
-                            } else {
-                              setSelectedMediaIds([...selectedMediaIds, m.id]);
-                            }
-                          }}
-                          className={`absolute top-2 left-2 z-20 p-2 sm:p-1.5 rounded-lg backdrop-blur-md transition-all ${isSelected ? 'bg-cyan-500 text-slate-950 shadow-md' : 'bg-black/65 text-slate-200 opacity-90 sm:opacity-0 sm:group-hover:opacity-100'
-                            }`}
-                          title={isSelected ? 'Deselect' : 'Select'}
+                        {/* Clean Uncropped Media Frame */}
+                        <div
+                          className="relative aspect-[4/3] bg-slate-950 cursor-pointer overflow-hidden"
+                          onClick={() => setLightboxMedia(m)}
                         >
-                          {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
-                        </button>
+                          {thumbSrc ? (
+                            <img
+                              src={thumbSrc}
+                              alt={m.original_filename}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-300"
+                              onError={(e) => {
+                                const target = e.currentTarget;
+                                if (target.src.includes('/storage/thumbnails/')) {
+                                  target.src = target.src.replace('/storage/thumbnails/', '/api/v1/storage/thumbnails/');
+                                } else if (m.previewUrl && target.src !== m.previewUrl) {
+                                  target.src = m.previewUrl;
+                                }
+                              }}
+                            />
+                          ) : isVid ? (
+                            <video
+                              src={`${m.streamUrl || `/api/v1/media/${m.id}/stream`}?token=${encodeURIComponent(token)}#t=0.5`}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-slate-600">
+                              <Camera className="w-8 h-8" />
+                            </div>
+                          )}
 
-                        {/* Folder Tag */}
-                        <span className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded-md bg-black/70 backdrop-blur-md text-[10px] font-semibold text-cyan-300 border border-white/10">
-                          {m.folder_name || 'All'}
-                        </span>
-
-                        {/* Video Duration & Play Pill */}
-                        {isVid && (
-                          <span className="absolute bottom-2 left-2 z-20 px-2 py-0.5 rounded-md bg-black/80 text-white text-[10px] font-mono font-bold flex items-center gap-1 border border-cyan-500/40">
-                            <Film className="w-3 h-3 text-cyan-400" />
-                            {m.duration > 0 ? formatDuration(m.duration) : 'VIDEO'}
-                          </span>
-                        )}
-
-                        {/* 1-Click Set as Event Cover Thumbnail */}
-                        {m.thumbnail_key && selectedEventWorkspace && (
+                          {/* Selection checkbox */}
                           <button
-                            type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleSetEventCover(selectedEventWorkspace.id, { mediaId: m.id });
+                              if (selectedMediaIds.includes(m.id)) {
+                                setSelectedMediaIds(selectedMediaIds.filter(item => item !== m.id));
+                              } else {
+                                setSelectedMediaIds([...selectedMediaIds, m.id]);
+                              }
                             }}
-                            disabled={isUpdatingCover}
-                            title="Set as Event Cover Thumbnail"
-                            className={`absolute bottom-2 right-2 z-20 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-md border transition-all flex items-center gap-1 ${selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key
-                              ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow'
-                              : 'bg-black/75 text-slate-200 hover:bg-cyan-500 hover:text-slate-950 border-white/15 opacity-0 group-hover:opacity-100'
+                            className={`absolute top-2 left-2 z-20 p-2 sm:p-1.5 rounded-lg backdrop-blur-md transition-all ${isSelected ? 'bg-cyan-500 text-slate-950 shadow-md' : 'bg-black/65 text-slate-200 opacity-90 sm:opacity-0 sm:group-hover:opacity-100'
                               }`}
+                            title={isSelected ? 'Deselect' : 'Select'}
                           >
-                            <Camera className="w-3 h-3" />
-                            {selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key ? 'Cover' : 'Set Cover'}
+                            {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
                           </button>
-                        )}
 
-                        {/* Zoom / Play overlay hint */}
-                        <div className="absolute inset-0 z-10 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-                          <span className="px-3 py-1.5 rounded-full bg-black/75 text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/15">
-                            {isVid ? <><Play className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400" /> Play Video</> : <><Maximize2 className="w-3.5 h-3.5" /> Preview</>}
+                          {/* Folder Tag */}
+                          <span className="absolute top-2 right-2 z-20 px-2 py-0.5 rounded-md bg-black/70 backdrop-blur-md text-[10px] font-semibold text-cyan-300 border border-white/10">
+                            {m.folder_name || 'All'}
                           </span>
-                        </div>
-                      </div>
 
-                      {/* Meta info & actions */}
-                      <div className="p-1.5 sm:p-2.5 text-xs space-y-0.5 sm:space-y-1 border-t border-slate-900 bg-slate-950">
-                        <p className="font-semibold text-white truncate text-[10px] sm:text-[11px]" title={m.original_filename}>
-                          {m.original_filename}
-                        </p>
-                        <div className="flex items-center justify-between text-[9px] sm:text-[10px] text-slate-400">
-                          <span className="truncate">
-                            {m.previewSize && m.previewSize > 0 && m.previewSize < m.size ? (
-                              <>
-                                <span className="text-emerald-400 font-semibold" title="Compressed streaming/preview size">{formatFileSize(m.previewSize)}</span>
-                                <span className="text-slate-500" title="Full lossless original download size"> • Orig {formatFileSize(m.size)}</span>
-                              </>
-                            ) : (
-                              formatFileSize(m.size)
-                            )}
-                          </span>
-                          <div className="flex items-center gap-0.5 sm:gap-1">
-                            <a
-                              href={`/api/v1/customer/media/${m.id}/original?token=${encodeURIComponent(token)}`}
-                              download={m.original_filename}
-                              onClick={e => e.stopPropagation()}
-                              className="p-1.5 sm:p-1 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-900 transition-colors"
-                              title="Download Original"
-                            >
-                              <Download className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                            </a>
+                          {/* Video Duration & Play Pill */}
+                          {isVid && (
+                            <span className="absolute bottom-2 left-2 z-20 px-2 py-0.5 rounded-md bg-black/80 text-white text-[10px] font-mono font-bold flex items-center gap-1 border border-cyan-500/40">
+                              <Film className="w-3 h-3 text-cyan-400" />
+                              {m.duration > 0 ? formatDuration(m.duration) : 'VIDEO'}
+                            </span>
+                          )}
+
+                          {/* 1-Click Set as Event Cover Thumbnail */}
+                          {m.thumbnail_key && selectedEventWorkspace && (
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleDeleteMedia(m.id, selectedEventWorkspace.id);
+                                handleSetEventCover(selectedEventWorkspace.id, { mediaId: m.id });
                               }}
-                              className="p-1.5 sm:p-1 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-900 transition-colors"
-                              title="Delete Media"
+                              disabled={isUpdatingCover}
+                              title="Set as Event Cover Thumbnail"
+                              className={`absolute bottom-2 right-2 z-20 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-md border transition-all flex items-center gap-1 ${selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key
+                                ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow'
+                                : 'bg-black/75 text-slate-200 hover:bg-cyan-500 hover:text-slate-950 border-white/15 opacity-0 group-hover:opacity-100'
+                                }`}
                             >
-                              <Trash2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                              <Camera className="w-3 h-3" />
+                              {selectedEventWorkspace.cover_thumbnail_key === m.thumbnail_key ? 'Cover' : 'Set Cover'}
                             </button>
+                          )}
+
+                          {/* Zoom / Play overlay hint */}
+                          <div className="absolute inset-0 z-10 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
+                            <span className="px-3 py-1.5 rounded-full bg-black/75 text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/15">
+                              {isVid ? <><Play className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400" /> Play Video</> : <><Maximize2 className="w-3.5 h-3.5" /> Preview</>}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Meta info & actions */}
+                        <div className="p-1.5 sm:p-2.5 text-xs space-y-0.5 sm:space-y-1 border-t border-slate-900 bg-slate-950">
+                          <p className="font-semibold text-white truncate text-[10px] sm:text-[11px]" title={m.original_filename}>
+                            {m.original_filename}
+                          </p>
+                          <div className="flex items-center justify-between text-[9px] sm:text-[10px] text-slate-400">
+                            <span className="truncate">
+                              {m.previewSize && m.previewSize > 0 && m.previewSize < m.size ? (
+                                <>
+                                  <span className="text-emerald-400 font-semibold" title="Compressed streaming/preview size">{formatFileSize(m.previewSize)}</span>
+                                  <span className="text-slate-500" title="Full lossless original download size"> • Orig {formatFileSize(m.size)}</span>
+                                </>
+                              ) : (
+                                formatFileSize(m.size)
+                              )}
+                            </span>
+                            <div className="flex items-center gap-0.5 sm:gap-1">
+                              <button
+                                type="button"
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  try {
+                                    await downloadMediaFile(
+                                      `/api/v1/customer/media/${m.id}/original?token=${encodeURIComponent(token)}`,
+                                      m.original_filename || `PixLix_${m.id}`,
+                                      { expectedSize: m.size }
+                                    );
+                                  } catch (err: any) {
+                                    showToast?.(err?.message || 'Failed to download original file.', 'error');
+                                  }
+                                }}
+                                className="p-1.5 sm:p-1 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-900 transition-colors"
+                                title="Download Original"
+                              >
+                                <Download className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteMedia(m.id, selectedEventWorkspace.id);
+                                }}
+                                className="p-1.5 sm:p-1 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-900 transition-colors"
+                                title="Delete Media"
+                              >
+                                <Trash2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <LazyLoadSentinel
-                hasMore={filteredWorkspaceMedia.length > visibleWorkspaceCount}
-                onLoadMore={() => setVisibleWorkspaceCount(c => c + 36)}
-                label={`Load more media (${filteredWorkspaceMedia.length - visibleWorkspaceCount} remaining)`}
-              />
+                    );
+                  })}
+                </div>
+                <LazyLoadSentinel
+                  hasMore={filteredWorkspaceMedia.length > visibleWorkspaceCount}
+                  onLoadMore={() => setVisibleWorkspaceCount(c => c + 36)}
+                  label={`Load more media (${filteredWorkspaceMedia.length - visibleWorkspaceCount} remaining)`}
+                />
               </>
             )}
           </div>
@@ -2163,19 +2178,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
             <form onSubmit={handleAssignUploader} autoComplete="off" className="space-y-4">
               <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs text-slate-300 font-medium">Unique @Username or Email</label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUploaderEmail('cameraman@studio.com');
-                      handleVerifyUserToAssign('cameraman@studio.com');
-                    }}
-                    className="text-[11px] text-cyan-400 hover:underline font-semibold"
-                  >
-                    Demo Crew
-                  </button>
-                </div>
+                <label className="text-xs text-slate-300 font-medium">Unique @Username or Email</label>
                 <div className="flex items-center gap-2 mt-1.5">
                   <input
                     type="text"
@@ -2188,7 +2191,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                       setSelectedAssignUserId('');
                       setAssignVerifyError('');
                     }}
-                    placeholder="e.g. @manish or cameraman@studio.com"
+                    placeholder="e.g. @username or crew@studio.com"
                     className="flex-1 px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white font-mono focus:outline-none focus:border-cyan-500"
                     required
                   />
@@ -2272,10 +2275,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         const directLink = `${origin}/?event=${credentialModalEvent.public_event_code}`;
         const displayPwd = credentialModalEvent._visiblePassword
           ? credentialModalEvent._visiblePassword
-          : credentialModalEvent.custom_password_set
-            ? '(Custom password set — reset below if needed)'
-            : 'happywedding123';
-        const copyPwd = credentialModalEvent._visiblePassword || (!credentialModalEvent.custom_password_set ? 'happywedding123' : '[Your Event Password]');
+          : '(Set during creation — reset below if needed)';
+        const copyPwd = credentialModalEvent._visiblePassword || '[Use Master Event Password]';
 
         return (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
@@ -2435,11 +2436,10 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           key={p.id}
                           type="button"
                           onClick={() => setSelectedPkg(p.id)}
-                          className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5 ${
-                            isSelected
-                              ? 'bg-cyan-950/50 border-cyan-400 ring-1 ring-cyan-400/50 shadow-md shadow-cyan-500/10'
-                              : 'bg-slate-900 border-slate-800 hover:border-slate-600'
-                          }`}
+                          className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-1.5 ${isSelected
+                            ? 'bg-cyan-950/50 border-cyan-400 ring-1 ring-cyan-400/50 shadow-md shadow-cyan-500/10'
+                            : 'bg-slate-900 border-slate-800 hover:border-slate-600'
+                            }`}
                         >
                           <div className="flex items-start justify-between gap-1.5">
                             <span className="text-xs font-bold text-white leading-snug line-clamp-2">{p.name}</span>
@@ -2484,13 +2484,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                     />
                   </div>
                   <div>
-                    <label className="text-xs text-slate-300 font-medium">Master Password</label>
+                    <label className="text-xs text-slate-300 font-medium">Master Password *</label>
                     <input
                       type="text"
-                      placeholder="happywedding123"
+                      placeholder="Set event password (min 4 chars)"
                       value={newCustomerPassword}
                       onChange={e => setNewCustomerPassword(e.target.value)}
                       className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs sm:text-sm text-white font-mono focus:outline-none focus:border-cyan-500"
+                      required
                     />
                   </div>
                 </div>
@@ -3064,6 +3065,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
           previewUrlFor={(m) => m.previewUrl || m.thumbnailUrl || ''}
           downloadUrlFor={(m) => `/api/v1/customer/media/${m.id}/original?token=${encodeURIComponent(token)}`}
           downloadLabel="Download Original"
+          onDownloadError={(msg) => showToast?.(msg, 'error')}
         />
       )}
     </div>

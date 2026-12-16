@@ -875,6 +875,13 @@ export class MediaService {
     return { start: 0, end: totalSize - 1, isPartial: false, invalid: false };
   }
 
+  private static formatContentDispositionAttachment(filename: string): string {
+    const cleanName = String(filename || 'PixLix_Download').replace(/[\r\n]+/g, ' ').trim() || 'PixLix_Download';
+    const asciiFallback = cleanName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+    const utf8Encoded = encodeURIComponent(cleanName);
+    return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+  }
+
   /**
    * HTTP 206 Partial Content range streaming directly from MongoDB chunk documents (never buffers entire video in RAM).
    */
@@ -898,13 +905,14 @@ export class MediaService {
     const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
 
     if (downloadFilename) {
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
+      res.setHeader('Content-Disposition', this.formatContentDispositionAttachment(downloadFilename));
       res.setHeader('Cache-Control', 'private, no-transform');
     } else {
       res.setHeader('Content-Disposition', 'inline');
       res.setHeader('Cache-Control', preferredScope === 'social' ? 'public, max-age=86400' : 'private, max-age=3600');
     }
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Disposition');
     res.setHeader('Vary', 'Range');
 
     const { start, end, isPartial, invalid } = this.computeRangeWindow(
@@ -976,13 +984,14 @@ export class MediaService {
     const maxVercelStreamBytes = process.env.VERCEL && !downloadFilename ? Math.floor(2.4 * 1024 * 1024) : null;
 
     if (downloadFilename) {
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadFilename).replace(/%20/g, ' ')}"`);
+      res.setHeader('Content-Disposition', this.formatContentDispositionAttachment(downloadFilename));
       res.setHeader('Cache-Control', 'private, no-transform');
     } else {
       res.setHeader('Content-Disposition', 'inline');
       res.setHeader('Cache-Control', 'private, max-age=3600');
     }
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Disposition');
     res.setHeader('Vary', 'Range');
 
     const { start, end, isPartial, invalid } = this.computeRangeWindow(
