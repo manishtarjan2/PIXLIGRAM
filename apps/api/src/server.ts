@@ -7939,40 +7939,45 @@ function syncPingCallDocToSqlite(doc: any): any {
   const serializeIce = (val: any) => (Array.isArray(val) ? JSON.stringify(val) : typeof val === 'string' ? val : '[]');
   const serializeSdp = (val: any) => (!val ? null : typeof val === 'string' ? val : JSON.stringify(val));
   try {
-    db.prepare(`
-      INSERT INTO ping_calls (
-        id, caller_key, callee_key, call_type, status, offer_sdp, answer_sdp,
-        caller_ice, callee_ice, caller_name, callee_name, started_at, answered_at, ended_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        call_type = excluded.call_type,
-        status = excluded.status,
-        offer_sdp = COALESCE(excluded.offer_sdp, ping_calls.offer_sdp),
-        answer_sdp = COALESCE(excluded.answer_sdp, ping_calls.answer_sdp),
-        caller_ice = excluded.caller_ice,
-        callee_ice = excluded.callee_ice,
-        answered_at = COALESCE(excluded.answered_at, ping_calls.answered_at),
-        ended_at = COALESCE(excluded.ended_at, ping_calls.ended_at),
-        updated_at = excluded.updated_at
-    `).run(
-      doc.id,
-      doc.caller_key,
-      doc.callee_key,
-      doc.call_type === 'video' ? 'video' : 'audio',
-      doc.status || 'ringing',
-      serializeSdp(doc.offer_sdp),
-      serializeSdp(doc.answer_sdp),
-      serializeIce(doc.caller_ice),
-      serializeIce(doc.callee_ice),
-      doc.caller_name || 'PixLix Member',
-      doc.callee_name || 'PixLix Member',
-      doc.started_at || new Date().toISOString(),
-      doc.answered_at || null,
-      doc.ended_at || null,
-      doc.updated_at || new Date().toISOString()
-    );
+    // Write ephemeral call state directly via getDb().run so polling/signaling never triggers 590KB snapshot exports
+    const raw = getDb();
+    if (raw) {
+      raw.run(`
+        INSERT INTO ping_calls (
+          id, caller_key, callee_key, call_type, status, offer_sdp, answer_sdp,
+          caller_ice, callee_ice, caller_name, callee_name, started_at, answered_at, ended_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          call_type = excluded.call_type,
+          status = excluded.status,
+          offer_sdp = COALESCE(excluded.offer_sdp, ping_calls.offer_sdp),
+          answer_sdp = COALESCE(excluded.answer_sdp, ping_calls.answer_sdp),
+          caller_ice = excluded.caller_ice,
+          callee_ice = excluded.callee_ice,
+          answered_at = COALESCE(excluded.answered_at, ping_calls.answered_at),
+          ended_at = COALESCE(excluded.ended_at, ping_calls.ended_at),
+          updated_at = excluded.updated_at
+      `, [
+        doc.id,
+        doc.caller_key,
+        doc.callee_key,
+        doc.call_type === 'video' ? 'video' : 'audio',
+        doc.status || 'ringing',
+        serializeSdp(doc.offer_sdp),
+        serializeSdp(doc.answer_sdp),
+        serializeIce(doc.caller_ice),
+        serializeIce(doc.callee_ice),
+        doc.caller_name || 'PixLix Member',
+        doc.callee_name || 'PixLix Member',
+        doc.started_at || new Date().toISOString(),
+        doc.answered_at || null,
+        doc.ended_at || null,
+        doc.updated_at || new Date().toISOString()
+      ]);
+      return db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(doc.id) || doc;
+    }
   } catch { }
-  return db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(doc.id) || doc;
+  return doc;
 }
 
 async function resolvePingCallRow(callId: string): Promise<any | null> {
@@ -8061,7 +8066,7 @@ app.post('/api/v1/social/calls/initiate', authMiddleware, async (req: Request, r
   }
 
   const nowIso = new Date().toISOString();
-  db.prepare(`
+  getDb()?.run(`
     UPDATE ping_calls
     SET status = 'missed', ended_at = ?, updated_at = ?
     WHERE status = 'ringing' AND (
@@ -8069,7 +8074,7 @@ app.post('/api/v1/social/calls/initiate', authMiddleware, async (req: Request, r
       (caller_key = ? AND callee_key = ?) OR
       caller_key = ? OR callee_key = ?
     )
-  `).run(nowIso, nowIso, callerKey, calleeKey, calleeKey, callerKey, callerKey, calleeKey);
+  `, [nowIso, nowIso, callerKey, calleeKey, calleeKey, callerKey, callerKey, calleeKey]);
   await expireRingingPingCallsInMongo(callerKey, calleeKey);
 
   const callerSummary = resolveSocialProfileSummary(callerKey);
@@ -8077,10 +8082,10 @@ app.post('/api/v1/social/calls/initiate', authMiddleware, async (req: Request, r
   const callId = `call_${uuidv4().slice(0, 10)}`;
   const offerJson = JSON.stringify(offerSdp);
 
-  db.prepare(`
+  getDb()?.run(`
     INSERT INTO ping_calls(id, caller_key, callee_key, call_type, status, offer_sdp, caller_ice, callee_ice, caller_name, callee_name, started_at, updated_at)
     VALUES(?, ?, ?, ?, 'ringing', ?, '[]', '[]', ?, ?, ?, ?)
-  `).run(
+  `, [
     callId,
     callerKey,
     calleeKey,
@@ -8090,7 +8095,7 @@ app.post('/api/v1/social/calls/initiate', authMiddleware, async (req: Request, r
     calleeSummary.displayName,
     nowIso,
     nowIso
-  );
+  ]);
 
   await upsertPingCallToMongo({
     id: callId,
@@ -8201,18 +8206,18 @@ app.post('/api/v1/social/calls/:callId/signal', authMiddleware, async (req: Requ
 
   const nowIso = new Date().toISOString();
   if (requestedCallType) {
-    db.prepare(`UPDATE ping_calls SET call_type = ?, updated_at = ? WHERE id = ?`).run(requestedCallType, nowIso, row.id);
     await updatePingCallInMongo(row.id, { call_type: requestedCallType });
+    getDb()?.run(`UPDATE ping_calls SET call_type = ?, updated_at = ? WHERE id = ?`, [requestedCallType, nowIso, row.id]);
   }
   if (offerSdp && isCaller) {
     const offerStr = JSON.stringify(offerSdp);
-    db.prepare(`UPDATE ping_calls SET offer_sdp = ?, updated_at = ? WHERE id = ?`).run(offerStr, nowIso, row.id);
     await updatePingCallInMongo(row.id, { offer_sdp: offerStr });
+    getDb()?.run(`UPDATE ping_calls SET offer_sdp = ?, updated_at = ? WHERE id = ?`, [offerStr, nowIso, row.id]);
   }
   if (answerSdp && !isCaller) {
     const answerStr = JSON.stringify(answerSdp);
-    db.prepare(`UPDATE ping_calls SET answer_sdp = ?, updated_at = ? WHERE id = ?`).run(answerStr, nowIso, row.id);
     await updatePingCallInMongo(row.id, { answer_sdp: answerStr });
+    getDb()?.run(`UPDATE ping_calls SET answer_sdp = ?, updated_at = ? WHERE id = ?`, [answerStr, nowIso, row.id]);
   }
 
   if (incomingCandidates.length) {
@@ -8226,14 +8231,12 @@ app.post('/api/v1/social/calls/:callId/signal', authMiddleware, async (req: Requ
     for (const candidate of incomingCandidates) {
       list.push(candidate);
     }
-    db.prepare(`UPDATE ping_calls SET ${col} = ?, updated_at = ? WHERE id = ?`).run(
+    getDb()?.run(`UPDATE ping_calls SET ${col} = ?, updated_at = ? WHERE id = ?`, [
       JSON.stringify(list.slice(-60)),
       nowIso,
       row.id
-    );
-    for (const candidate of incomingCandidates) {
-      await appendPingCallIceInMongo(row.id, col, candidate);
-    }
+    ]);
+    await appendPingCallIceInMongo(row.id, col, incomingCandidates);
   }
 
   res.json({ success: true });
@@ -8253,17 +8256,16 @@ app.post('/api/v1/social/calls/:callId/answer', authMiddleware, async (req: Requ
 
   const nowIso = new Date().toISOString();
   const answerStr = JSON.stringify(answerSdp);
-  db.prepare(`
-    UPDATE ping_calls
-    SET status = 'active', answer_sdp = ?, answered_at = ?, updated_at = ?
-    WHERE id = ?
-  `).run(answerStr, nowIso, nowIso, row.id);
-
   await updatePingCallInMongo(row.id, {
     status: 'active',
     answer_sdp: answerStr,
     answered_at: nowIso
   });
+  getDb()?.run(`
+    UPDATE ping_calls
+    SET status = 'active', answer_sdp = ?, answered_at = ?, updated_at = ?
+    WHERE id = ?
+  `, [answerStr, nowIso, nowIso, row.id]);
 
   const updated = db.prepare('SELECT * FROM ping_calls WHERE id = ?').get(row.id) || {
     ...row,
@@ -8297,13 +8299,14 @@ app.post('/api/v1/social/calls/:callId/end', authMiddleware, async (req: Request
           : 'ended';
 
   const nowIso = new Date().toISOString();
+  await updatePingCallInMongo(row.id, { status: nextStatus, ended_at: nowIso });
+  getDb()?.run(`
+    UPDATE ping_calls
+    SET status = ?, ended_at = ?, updated_at = ?
+    WHERE id = ?
+  `, [nextStatus, nowIso, nowIso, row.id]);
+
   if (!alreadyFinal) {
-    db.prepare(`
-      UPDATE ping_calls
-      SET status = ?, ended_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(nextStatus, nowIso, nowIso, row.id);
-    await updatePingCallInMongo(row.id, { status: nextStatus, ended_at: nowIso });
 
     const durSec = Math.max(0, Math.round(Number(req.body.durationSeconds || 0)));
     const mm = String(Math.floor(durSec / 60)).padStart(2, '0');

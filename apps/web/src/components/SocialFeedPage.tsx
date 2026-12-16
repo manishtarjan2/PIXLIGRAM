@@ -433,6 +433,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const iceRestartedRef = useRef(false);
   const callDurationSecRef = useRef(0);
   callDurationSecRef.current = callDurationSec;
+  const callDataChannelRef = useRef<RTCDataChannel | null>(null);
+  const iceFlushTimerRef = useRef<any>(null);
+  const disconnectGraceTimerRef = useRef<any>(null);
 
   const [myPostIds, setMyPostIds] = useState<string[]>(() => {
     try {
@@ -1480,9 +1483,17 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     void applySpeakerOutput(isSpeakerOn);
   };
 
-  const stopCallResources = () => {
+  const stopCallResources = (deferPcClose = false) => {
     stopRingTone();
     incomingRingIdRef.current = null;
+    if (iceFlushTimerRef.current) {
+      clearTimeout(iceFlushTimerRef.current);
+      iceFlushTimerRef.current = null;
+    }
+    if (disconnectGraceTimerRef.current) {
+      clearTimeout(disconnectGraceTimerRef.current);
+      disconnectGraceTimerRef.current = null;
+    }
     if (callDurationTimerRef.current) {
       clearInterval(callDurationTimerRef.current);
       callDurationTimerRef.current = null;
@@ -1491,15 +1502,27 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       clearTimeout(callRingTimeoutRef.current);
       callRingTimeoutRef.current = null;
     }
+    const dc = callDataChannelRef.current;
+    callDataChannelRef.current = null;
     if (peerConnRef.current) {
-      try {
-        peerConnRef.current.onicecandidate = null;
-        peerConnRef.current.ontrack = null;
-        peerConnRef.current.oniceconnectionstatechange = null;
-        peerConnRef.current.onconnectionstatechange = null;
-        peerConnRef.current.close();
-      } catch { }
+      const pcToClose = peerConnRef.current;
       peerConnRef.current = null;
+      try {
+        pcToClose.onicecandidate = null;
+        pcToClose.ontrack = null;
+        pcToClose.oniceconnectionstatechange = null;
+        pcToClose.onconnectionstatechange = null;
+        pcToClose.ondatachannel = null;
+        if (deferPcClose && dc?.readyState === 'open') {
+          setTimeout(() => {
+            try { dc.close(); } catch { }
+            try { pcToClose.close(); } catch { }
+          }, 120);
+        } else {
+          try { dc?.close(); } catch { }
+          pcToClose.close();
+        }
+      } catch { }
     }
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach(t => {
@@ -1532,7 +1555,17 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     markCallDismissed(incomingRingIdRef.current);
     const pKey = partnerToRefresh || activeCallRef.current?.peer?.profileKey;
     const dur = callDurationSecRef.current;
-    stopCallResources();
+
+    // Notify peer immediately over P2P DataChannel (~15ms) before tearing down the socket
+    let sentP2pHangup = false;
+    try {
+      if (callDataChannelRef.current?.readyState === 'open') {
+        callDataChannelRef.current.send(JSON.stringify({ type: 'hangup', reason }));
+        sentP2pHangup = true;
+      }
+    } catch { }
+
+    stopCallResources(sentP2pHangup);
     setActiveCall(null);
     setIncomingCall(null);
 
@@ -1541,7 +1574,8 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         await fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/end`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ reason, durationSeconds: dur })
+          body: JSON.stringify({ reason, durationSeconds: dur }),
+          keepalive: true
         });
       } catch { }
     }
@@ -1574,21 +1608,57 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     } catch { }
   };
 
-  const buildPeerConnection = (getCallId: () => string) => {
+  const buildPeerConnection = (getCallId: () => string, isOfferer = false) => {
     const pc = new RTCPeerConnection({
       iceServers: [
         {
           urls: [
             'stun:stun.l.google.com:19302',
             'stun:stun1.l.google.com:19302',
-            'stun:stun2.l.google.com:19302'
+            'stun:stun.cloudflare.com:3478'
           ]
         }
       ],
-      iceCandidatePoolSize: 4
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 6
     });
     const rStream = new MediaStream();
     remoteStreamRef.current = rStream;
+
+    const attachCtrlChannel = (dc: RTCDataChannel) => {
+      callDataChannelRef.current = dc;
+      dc.onmessage = (msgEv) => {
+        try {
+          const payload = JSON.parse(String(msgEv.data || '{}'));
+          if (payload?.type === 'hangup') {
+            const cid = activeCallRef.current?.id || getCallId();
+            const pKey = activeCallRef.current?.peer?.profileKey;
+            markCallDismissed(cid);
+            stopCallResources(false);
+            setActiveCall(null);
+            setIncomingCall(null);
+            showToast(payload.reason === 'declined' ? 'Call declined.' : 'Call ended.');
+            if (pKey && activeChatPartnerKey === pKey) loadChatThread(pKey, true);
+            loadInbox(true);
+            loadNotifications(true);
+          } else if (payload?.type === 'callType' && payload.callType === 'video') {
+            setIsSpeakerOn(true);
+            setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
+          }
+        } catch { }
+      };
+    };
+
+    if (isOfferer) {
+      try {
+        attachCtrlChannel(pc.createDataChannel('call-ctrl', { ordered: true }));
+      } catch { }
+    } else {
+      pc.ondatachannel = (ev) => {
+        if (ev.channel?.label === 'call-ctrl') attachCtrlChannel(ev.channel);
+      };
+    }
 
     pc.ontrack = (ev) => {
       ev.streams?.[0]?.getTracks().forEach(tr => {
@@ -1608,58 +1678,109 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       attachCallMediaElements();
     };
 
+    const scheduleDisconnectCheck = () => {
+      if (disconnectGraceTimerRef.current) return;
+      disconnectGraceTimerRef.current = setTimeout(async () => {
+        disconnectGraceTimerRef.current = null;
+        const currCall = activeCallRef.current;
+        if (!currCall?.id) return;
+        const connSt = pc.connectionState;
+        const iceSt = pc.iceConnectionState;
+        if (connSt === 'closed' || connSt === 'failed' || iceSt === 'failed' || iceSt === 'closed' || iceSt === 'disconnected') {
+          try {
+            if (token) {
+              const checkRes = await fetch(`/api/v1/social/calls/${encodeURIComponent(currCall.id)}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                cache: 'no-store'
+              });
+              const checkData = await checkRes.json().catch(() => ({}));
+              const st = checkData?.call?.status;
+              if (st === 'ended' || st === 'declined' || st === 'missed' || connSt === 'closed' || connSt === 'failed' || iceSt === 'failed') {
+                markCallDismissed(currCall.id);
+                stopCallResources(false);
+                setActiveCall(null);
+                setIncomingCall(null);
+                showToast('Call ended.');
+                return;
+              }
+            }
+          } catch { }
+        }
+      }, 2500);
+    };
+
     pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
       setCallConnState(state);
       if (state === 'connected' || state === 'completed') {
+        if (disconnectGraceTimerRef.current) {
+          clearTimeout(disconnectGraceTimerRef.current);
+          disconnectGraceTimerRef.current = null;
+        }
         stopRingTone();
         iceRestartedRef.current = false;
         attachCallMediaElements();
-      } else if (state === 'disconnected' && !iceRestartedRef.current && typeof pc.restartIce === 'function') {
-        iceRestartedRef.current = true;
-        try {
-          pc.restartIce();
-          if (activeCallRef.current?.direction === 'outgoing' && getCallId() && token) {
-            pc.createOffer({ iceRestart: true })
-              .then(offer => pc.setLocalDescription(offer))
-              .then(() => {
-                const cid = getCallId();
-                if (!cid || !pc.localDescription) return;
-                return fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-                  body: JSON.stringify({ offerSdp: pc.localDescription })
-                });
-              })
-              .catch(() => {});
-          }
-        } catch { }
+      } else if (state === 'disconnected') {
+        scheduleDisconnectCheck();
+        if (!iceRestartedRef.current && typeof pc.restartIce === 'function') {
+          iceRestartedRef.current = true;
+          try {
+            pc.restartIce();
+            if (activeCallRef.current?.direction === 'outgoing' && getCallId() && token) {
+              pc.createOffer({ iceRestart: true })
+                .then(offer => pc.setLocalDescription(offer))
+                .then(() => {
+                  const cid = getCallId();
+                  if (!cid || !pc.localDescription) return;
+                  return fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                    body: JSON.stringify({ offerSdp: pc.localDescription })
+                  });
+                })
+                .catch(() => {});
+            }
+          } catch { }
+        }
+      } else if (state === 'failed' || state === 'closed') {
+        scheduleDisconnectCheck();
       }
     };
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
+        if (disconnectGraceTimerRef.current) {
+          clearTimeout(disconnectGraceTimerRef.current);
+          disconnectGraceTimerRef.current = null;
+        }
         setCallConnState('connected');
         stopRingTone();
         attachCallMediaElements();
-      } else if (pc.connectionState === 'failed') {
-        setCallConnState('failed');
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+        if (pc.connectionState === 'failed') setCallConnState('failed');
+        scheduleDisconnectCheck();
       }
     };
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || !token) return;
       const cand = ev.candidate.toJSON();
+      pendingLocalIceRef.current.push(cand);
       const cid = getCallId();
-      if (!cid) {
-        pendingLocalIceRef.current.push(cand);
-        return;
+      if (!cid) return;
+      if (!iceFlushTimerRef.current) {
+        iceFlushTimerRef.current = setTimeout(() => {
+          iceFlushTimerRef.current = null;
+          const batchId = getCallId();
+          if (!batchId || pendingLocalIceRef.current.length === 0) return;
+          const batch = pendingLocalIceRef.current.splice(0, 60);
+          fetch(`/api/v1/social/calls/${encodeURIComponent(batchId)}/signal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ candidates: batch })
+          }).catch(() => { });
+        }, 65);
       }
-      fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ candidate: cand })
-      }).catch(() => { });
     };
 
     return pc;
@@ -1741,7 +1862,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       localStreamRef.current = stream;
 
-      const pc = buildPeerConnection(() => callIdBox);
+      const pc = buildPeerConnection(() => callIdBox, true);
       peerConnRef.current = pc;
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
       // Pre-allocate video transceiver on voice calls so either side can turn on video mid-call via replaceTrack
@@ -1838,20 +1959,22 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       localStreamRef.current = stream;
 
-      const pc = buildPeerConnection(() => inc.id);
+      const pc = buildPeerConnection(() => inc.id, false);
       peerConnRef.current = pc;
       stream.getTracks().forEach(track => pc.addTrack(track, stream));
       attachCallMediaElements();
 
       let latestCall = inc;
-      try {
-        const freshRes = await fetch(`/api/v1/social/calls/${encodeURIComponent(inc.id)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store'
-        });
-        const freshData = await freshRes.json();
-        if (freshRes.ok && freshData.call) latestCall = freshData.call;
-      } catch { }
+      if (!latestCall.offerSdp) {
+        try {
+          const freshRes = await fetch(`/api/v1/social/calls/${encodeURIComponent(inc.id)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store'
+          });
+          const freshData = await freshRes.json();
+          if (freshRes.ok && freshData.call) latestCall = freshData.call;
+        } catch { }
+      }
 
       if (latestCall.status && latestCall.status !== 'ringing') {
         throw new Error('Call ended before answering');
@@ -1968,6 +2091,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
         attachCallMediaElements();
 
+        try {
+          if (callDataChannelRef.current?.readyState === 'open') {
+            callDataChannelRef.current.send(JSON.stringify({ type: 'callType', callType: 'video' }));
+          }
+        } catch { }
         const cid = activeCallRef.current?.id;
         if (cid && token) {
           fetch(`/api/v1/social/calls/${encodeURIComponent(cid)}/signal`, {
@@ -2092,7 +2220,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       } catch { }
     };
     pollIncoming();
-    const t = setInterval(pollIncoming, 3500);
+    const t = setInterval(pollIncoming, 2200);
     document.addEventListener('visibilitychange', pollIncoming);
     return () => {
       cancelled = true;
@@ -2192,11 +2320,19 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       } catch { }
     };
 
-    pollCallSignal();
-    const t = setInterval(pollCallSignal, 900);
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const isConnected = peerConnRef.current?.connectionState === 'connected' || peerConnRef.current?.iceConnectionState === 'connected' || peerConnRef.current?.iceConnectionState === 'completed';
+      timerId = setTimeout(async () => {
+        await pollCallSignal();
+        scheduleNext();
+      }, isConnected ? 1100 : 450);
+    };
+    pollCallSignal().then(() => scheduleNext());
     return () => {
       cancelled = true;
-      clearInterval(t);
+      if (timerId) clearTimeout(timerId);
     };
   }, [activeCall?.id, token]);
 

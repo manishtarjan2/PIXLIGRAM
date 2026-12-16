@@ -7,6 +7,7 @@ export default async function handler(req: any, res: any) {
     const url = String(req?.url || '');
     const method = String(req?.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+    const isCallSignalingRoute = url.startsWith('/api/v1/social/calls/');
     const isFastMediaAsset =
       isReadOnly &&
       (url.startsWith('/storage/thumbnails/') ||
@@ -16,7 +17,7 @@ export default async function handler(req: any, res: any) {
         url.startsWith('/api/v1/social/qr') ||
         url.includes('/stream'));
 
-    if (!isFastMediaAsset) {
+    if (!isFastMediaAsset && !isCallSignalingRoute) {
       await ensureAppReady();
       if (!isReadOnly) {
         if (!isMongoConnected()) {
@@ -31,7 +32,7 @@ export default async function handler(req: any, res: any) {
       res.once('close', resolve);
       app(req, res);
     });
-    if (!isReadOnly) {
+    if (!isReadOnly && !isCallSignalingRoute) {
       await flushDbSync();
     }
   } catch (err: any) {

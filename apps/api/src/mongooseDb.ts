@@ -1759,12 +1759,14 @@ export async function appendPingCallIceInMongo(
   candidate: any
 ): Promise<void> {
   if (!isMongoConnected() || !callId || !candidate) return;
+  const list = Array.isArray(candidate) ? candidate.filter(Boolean) : [candidate];
+  if (list.length === 0) return;
   try {
     const nowIso = new Date().toISOString();
     await PingCallModel.updateOne(
       { id: callId },
       {
-        $push: { [field]: { $each: [candidate], $slice: -60 } },
+        $push: { [field]: { $each: list, $slice: -60 } },
         $set: { updated_at: nowIso, updated_at_ms: Date.now() }
       }
     );
