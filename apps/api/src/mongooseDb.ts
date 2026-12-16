@@ -176,6 +176,34 @@ const AppSettingSchema = new Schema({
   updatedAt: { type: Date, default: Date.now }
 });
 
+const SocialPostSchema = new Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  author_id: { type: String, default: null },
+  owner_key: { type: String, default: null },
+  author_name: { type: String, required: true },
+  author_role: { type: String, default: 'member' },
+  location: { type: String, default: null },
+  event_tag: { type: String, default: null },
+  caption: { type: String, default: null },
+  fit_check_meta: { type: String, default: null },
+  media_type: { type: String, required: true },
+  object_key: { type: String, required: true },
+  thumbnail_key: { type: String, default: null },
+  preview_key: { type: String, default: null },
+  stream_preview_key: { type: String, default: null },
+  media_items: { type: String, default: null },
+  audio_meta: { type: String, default: null },
+  visual_meta: { type: String, default: null },
+  mime_type: { type: String, default: 'image/jpeg' },
+  size: { type: Number, default: 0 },
+  width: { type: Number, default: 1080 },
+  height: { type: Number, default: 1080 },
+  duration: { type: Number, default: 0 },
+  likes_count: { type: Number, default: 0 },
+  created_at: { type: String, required: true },
+  deleted: { type: Boolean, default: false, index: true }
+});
+
 const SocialMomentSchema = new Schema({
   id: { type: String, required: true, unique: true, index: true },
   author_id: { type: String, default: null },
@@ -318,6 +346,7 @@ export const MediaBlobModel = mongoose.models.MediaBlob || mongoose.model('Media
 export const MediaChunkModel = mongoose.models.MediaChunk || mongoose.model('MediaChunk', MediaChunkSchema, 'app_media_chunks');
 export const SocialTombstoneModel = mongoose.models.SocialTombstone || mongoose.model('SocialTombstone', SocialTombstoneSchema, 'app_social_tombstones');
 export const AppSettingModel = mongoose.models.AppSetting || mongoose.model('AppSetting', AppSettingSchema, 'app_settings');
+export const SocialPostModel = mongoose.models.SocialPost || mongoose.model('SocialPost', SocialPostSchema, 'app_social_posts');
 export const SocialMomentModel = mongoose.models.SocialMoment || mongoose.model('SocialMoment', SocialMomentSchema, 'app_social_moments');
 export const SocialMessageModel = mongoose.models.SocialMessage || mongoose.model('SocialMessage', SocialMessageSchema, 'app_social_messages');
 export const SocialChatThreadModel = mongoose.models.SocialChatThread || mongoose.model('SocialChatThread', SocialChatThreadSchema, 'app_social_chat_threads');
@@ -875,6 +904,82 @@ export async function loadMediaBlobFromMongo(
   } catch (err: any) {
     console.warn('MongoDB media blob load warning:', err?.message || err);
     return null;
+  }
+}
+
+export async function upsertSocialPostsToMongo(rows: any[]): Promise<void> {
+  if (!isMongoConnected() || !rows.length) return;
+  const ops = rows
+    .filter(r => Boolean(r?.id))
+    .map(r => ({
+      updateOne: {
+        filter: { id: r.id },
+        update: {
+          $set: {
+            id: r.id,
+            author_id: r.author_id || null,
+            owner_key: r.owner_key || null,
+            author_name: r.author_name || 'PixLix Member',
+            author_role: r.author_role || 'member',
+            location: r.location || null,
+            event_tag: r.event_tag || null,
+            caption: r.caption || null,
+            fit_check_meta: r.fit_check_meta || null,
+            media_type: r.media_type || 'photo',
+            object_key: r.object_key,
+            thumbnail_key: r.thumbnail_key || null,
+            preview_key: r.preview_key || null,
+            stream_preview_key: r.stream_preview_key || null,
+            media_items: r.media_items || null,
+            audio_meta: r.audio_meta || null,
+            visual_meta: r.visual_meta || null,
+            mime_type: r.mime_type || 'image/jpeg',
+            size: Number(r.size) || 0,
+            width: Number(r.width) || 1080,
+            height: Number(r.height) || 1080,
+            duration: Number(r.duration) || 0,
+            likes_count: Number(r.likes_count) || 0,
+            created_at: r.created_at || new Date().toISOString(),
+            deleted: false
+          }
+        },
+        upsert: true
+      }
+    }));
+  if (!ops.length) return;
+  try {
+    await SocialPostModel.bulkWrite(ops, { ordered: false });
+  } catch (err: any) {
+    console.warn('MongoDB SocialPost upsert warning:', err?.message || err);
+  }
+}
+
+export async function fetchSocialPostsFromMongo(): Promise<any[]> {
+  if (!isMongoConnected()) return [];
+  try {
+    return await SocialPostModel.find({ deleted: { $ne: true } }).sort({ created_at: -1 }).limit(120).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialPost fetch warning:', err?.message || err);
+    return [];
+  }
+}
+
+export async function fetchSocialPostByIdFromMongo(id: string): Promise<any | null> {
+  if (!isMongoConnected() || !id) return null;
+  try {
+    return await SocialPostModel.findOne({ id, deleted: { $ne: true } }).lean();
+  } catch (err: any) {
+    console.warn('MongoDB SocialPost single fetch warning:', err?.message || err);
+    return null;
+  }
+}
+
+export async function markSocialPostDeletedInMongo(id: string): Promise<void> {
+  if (!isMongoConnected() || !id) return;
+  try {
+    await SocialPostModel.updateOne({ id }, { $set: { deleted: true } });
+  } catch (err: any) {
+    console.warn('MongoDB SocialPost delete warning:', err?.message || err);
   }
 }
 

@@ -37,6 +37,10 @@ import {
   fetchSocialTombstonesFromMongo,
   upsertAppSettingsToMongo,
   fetchAppSettingsFromMongo,
+  upsertSocialPostsToMongo,
+  fetchSocialPostsFromMongo,
+  fetchSocialPostByIdFromMongo,
+  markSocialPostDeletedInMongo,
   upsertSocialMomentsToMongo,
   fetchActiveSocialMomentsFromMongo,
   fetchSocialMomentByIdFromMongo,
@@ -4683,6 +4687,7 @@ app.delete('/api/v1/admin/social/posts/:id', authMiddleware, requireRole('admin'
   feedPostsCache.clear();
   momentsCache.clear();
   await bumpNamespaceVersion('social');
+  await markSocialPostDeletedInMongo(post.id);
   await recordSocialDeletionInMongo('post', post.id);
   const socialRemovals = collectSocialBlobRemovals(post);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -6022,8 +6027,98 @@ function getSocialFeedPostsCached(feedTab: string, voterKey: string, viewerKey: 
   return entry;
 }
 
+let lastPostsReconcileAt = 0;
+let postsReconcilePromise: Promise<void> | null = null;
+let seededPostsToMongo = false;
+
+async function reconcileSocialPostsFromMongo(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastPostsReconcileAt < 1500) return;
+  if (postsReconcilePromise) return postsReconcilePromise;
+
+  postsReconcilePromise = (async () => {
+    try {
+      if (!isMongoConnected()) await connectMongoDB();
+      if (!isMongoConnected()) return;
+      const [cloudPosts, tombstones] = await Promise.all([
+        fetchSocialPostsFromMongo(),
+        fetchSocialTombstonesFromMongo()
+      ]);
+      const deletedSet = new Set<string>(tombstones?.postIds || []);
+      const cloudIds = new Set<string>();
+      const upsertStmt = db.prepare(`
+        INSERT INTO social_posts (
+          id, author_id, owner_key, author_name, author_role, location, event_tag, caption, fit_check_meta,
+          media_type, object_key, thumbnail_key, preview_key, stream_preview_key, media_items, audio_meta, visual_meta,
+          mime_type, size, width, height, duration, likes_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          author_name = excluded.author_name,
+          caption = excluded.caption,
+          stream_preview_key = COALESCE(excluded.stream_preview_key, social_posts.stream_preview_key),
+          media_items = COALESCE(excluded.media_items, social_posts.media_items)
+      `);
+      let changed = false;
+      db.transaction(() => {
+        for (const p of cloudPosts) {
+          if (!p?.id || deletedSet.has(p.id)) continue;
+          cloudIds.add(p.id);
+          const existing = db.prepare('SELECT id, stream_preview_key, media_items FROM social_posts WHERE id = ?').get(p.id) as any;
+          if (!existing || existing.stream_preview_key !== (p.stream_preview_key || null) || existing.media_items !== (p.media_items || null)) {
+            upsertStmt.run(
+              p.id,
+              p.author_id || null,
+              p.owner_key || null,
+              p.author_name || 'PixLix Member',
+              p.author_role || 'member',
+              p.location || null,
+              p.event_tag || null,
+              p.caption || null,
+              p.fit_check_meta || null,
+              p.media_type || 'photo',
+              p.object_key,
+              p.thumbnail_key || null,
+              p.preview_key || null,
+              p.stream_preview_key || null,
+              p.media_items || null,
+              p.audio_meta || null,
+              p.visual_meta || null,
+              p.mime_type || 'image/jpeg',
+              Number(p.size) || 0,
+              Number(p.width) || 1080,
+              Number(p.height) || 1080,
+              Number(p.duration) || 0,
+              Number(p.likes_count) || 0,
+              p.created_at || new Date().toISOString()
+            );
+            changed = true;
+          }
+        }
+      })();
+
+      if (!seededPostsToMongo) {
+        seededPostsToMongo = true;
+        const missingLocal = (db.prepare('SELECT * FROM social_posts').all() as any[])
+          .filter(p => p?.id && !deletedSet.has(p.id) && !cloudIds.has(p.id) && Number(p.size) > 100);
+        if (missingLocal.length > 0) {
+          await upsertSocialPostsToMongo(missingLocal);
+        }
+      }
+      if (changed) feedPostsCache.clear();
+      lastPostsReconcileAt = Date.now();
+    } catch (err: any) {
+      console.warn('reconcileSocialPostsFromMongo warning:', err?.message || err);
+    } finally {
+      postsReconcilePromise = null;
+    }
+  })();
+
+  return postsReconcilePromise;
+}
+
 // List Social Moments Feed (Redis + L1 + Edge CDN accelerated)
 app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -6042,8 +6137,10 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
+  await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(),
+    reconcileSocialPostsFromMongo(),
     reconcileSocialFollowsFromMongo(),
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFusionsFromMongo()
@@ -6057,8 +6154,10 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
 // Get Single Social Post by ID (for Notifications, Deep Links, & Fusion Preview)
 app.get('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
   await ensureAppReady();
+  await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(),
+    reconcileSocialPostsFromMongo(true),
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFollowsFromMongo(),
     reconcileSocialFusionsFromMongo(true)
@@ -6079,6 +6178,7 @@ app.get('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
 
 // Single-roundtrip Feed + Moments bootstrap for fast initial paint (Redis + L1 + Edge CDN accelerated)
 app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const tokenUser = extractTokenUser(req);
   const voterKey = String(req.query.voterKey || tokenUser?.id || '').trim();
   const viewerKey = String(req.query.viewerKey || tokenUser?.id || voterKey || '').trim();
@@ -6097,8 +6197,11 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
+  await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(),
+    reconcileSocialPostsFromMongo(),
+    reconcileSocialMomentsFromMongo(),
     reconcileSocialFollowsFromMongo(),
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFusionsFromMongo()
@@ -6192,6 +6295,9 @@ app.post('/api/v1/social/stage-photo', authMiddleware, upload.single('file'), as
 
 // Upload a Photo/Video or Multi-Picture Collage Post to Social Feed
 app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  await syncLatestFromMongoIfNewer(true);
   const allFiles = (req.files as Express.Multer.File[]) || [];
   const mediaFiles = allFiles
     .filter(f => f.fieldname === 'file' || f.fieldname === 'files' || f.fieldname.startsWith('file_'))
@@ -6632,8 +6738,11 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
               if (parsedMedia.items[targetIdx]) parsedMedia.items[targetIdx].stream_variants = allVariants;
             }
             db.prepare('UPDATE social_posts SET media_items = ? WHERE id = ?').run(JSON.stringify(parsedMedia), postId);
+            const updatedRow = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
+            if (updatedRow) void upsertSocialPostsToMongo([updatedRow]);
             feedPostsCache.clear();
             void bumpNamespaceVersion('social');
+            void flushDbSync();
           } catch { }
         }, 'social', req.body?.videoCodec === 'h265' ? 'h265' : 'h264');
       }
@@ -6722,10 +6831,14 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
     if (createdFusions.length > 0) {
       await upsertSocialFusionsToMongo(createdFusions);
     }
+    const created = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
+    if (created) {
+      await upsertSocialPostsToMongo([created]);
+    }
     feedPostsCache.clear();
+    momentsCache.clear();
     await bumpNamespaceVersion('social');
     await flushDbSync();
-    const created = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postId);
     res.status(201).json(formatSocialPost(created, tokenUser?.id || ownerKey, tokenUser?.id || ownerKey));
   } catch (err: any) {
     cleanupTempUploads();
@@ -6743,6 +6856,9 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
     if (!isMongoConnected()) await connectMongoDB();
     await syncLatestFromMongoIfNewer(true);
     post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  }
+  if (!post) {
+    post = await fetchSocialPostByIdFromMongo(postIdParam);
   }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -6835,6 +6951,9 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
     await syncLatestFromMongoIfNewer(true);
     post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
   }
+  if (!post) {
+    post = await fetchSocialPostByIdFromMongo(postIdParam);
+  }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
   const idx = Math.max(0, Number(req.query.index || 0) || 0);
@@ -6877,6 +6996,9 @@ app.get('/api/v1/social/posts/:id/audio', async (req: Request, res: Response) =>
     if (!isMongoConnected()) await connectMongoDB();
     await syncLatestFromMongoIfNewer(true);
     post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  }
+  if (!post) {
+    post = await fetchSocialPostByIdFromMongo(postIdParam);
   }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -7214,6 +7336,7 @@ app.delete('/api/v1/social/posts/:id', async (req: Request, res: Response) => {
   feedPostsCache.clear();
   momentsCache.clear();
   await bumpNamespaceVersion('social');
+  await markSocialPostDeletedInMongo(post.id);
   await recordSocialDeletionInMongo('post', post.id);
   const socialRemovals = collectSocialBlobRemovals(post);
   await markMediaAssetsDeletedInMongo({ id: '__none__' }, socialRemovals);
@@ -7371,8 +7494,10 @@ app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
 // Get Full Profile (Details, Posts, Followers, Following)
 app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Response) => {
   await ensureAppReady();
+  await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(true),
+    reconcileSocialPostsFromMongo(true),
     reconcileUsersAndProfilesFromMongo(true),
     reconcileSocialFollowsFromMongo(true),
     reconcileEventsAndInvitesFromMongo(),
@@ -7608,6 +7733,8 @@ app.get('/api/v1/social/username-check', async (req: Request, res: Response) => 
 // Create / Update Own Social Profile (Enforces Unique @Username)
 app.put('/api/v1/social/profile', async (req: Request, res: Response) => {
   await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  await syncLatestFromMongoIfNewer(true);
   await reconcileUsersAndProfilesFromMongo(true);
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
   if (resolved.unauthorized) return res.status(401).json({ error: 'You can only edit your own profile' });
@@ -7699,6 +7826,11 @@ app.post('/api/v1/social/profile/avatar', upload.single('avatar'), async (req: R
   const file = req.file;
   if (!file) return res.status(400).json({ error: 'Please select an avatar image' });
 
+  await ensureAppReady();
+  if (!isMongoConnected()) await connectMongoDB();
+  await syncLatestFromMongoIfNewer(true);
+  await reconcileUsersAndProfilesFromMongo(true);
+
   const resolved = resolveAuthenticatedOrGuestKey(req, req.body.profileKey);
   if (resolved.unauthorized || !resolved.key) {
     fs.unlink(file.path, () => { });
@@ -7714,19 +7846,21 @@ app.post('/api/v1/social/profile/avatar', upload.single('avatar'), async (req: R
 
     const avatarKey = processed.thumbnailKey || processed.previewKey;
     const displayName = String(tokenUser?.name || req.body.displayName || 'PixLix Member').trim().slice(0, 60);
+    const nowIso = new Date().toISOString();
     db.prepare(`
       INSERT INTO social_profiles (profile_key, display_name, username, role, avatar_key, updated_at)
-      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(profile_key) DO UPDATE SET
         avatar_key = excluded.avatar_key,
-        updated_at = CURRENT_TIMESTAMP
-    `).run(profileKey, displayName, buildUniqueHandleFromName(displayName, profileKey), tokenUser?.role || 'member', avatarKey);
+        updated_at = excluded.updated_at
+    `).run(profileKey, displayName, buildUniqueHandleFromName(displayName, profileKey), tokenUser?.role || 'member', avatarKey, nowIso);
 
     const savedAvatarProfile = db.prepare('SELECT * FROM social_profiles WHERE profile_key = ?').get(profileKey);
     if (savedAvatarProfile && !profileKey.startsWith('own_') && !profileKey.startsWith('voter_')) {
       await upsertSocialProfilesToMongo([savedAvatarProfile]);
     }
     feedPostsCache.clear();
+    momentsCache.clear();
     await bumpNamespaceVersion('social');
     await flushDbSync();
 
@@ -9018,8 +9152,11 @@ async function reconcileSocialMomentsFromMongo(): Promise<void> {
 app.get('/api/v1/social/moments', async (req: Request, res: Response) => {
   await ensureAppReady();
   await syncLatestFromMongoIfNewer(false);
-  await reconcileSocialTombstonesFromMongo();
-  await reconcileSocialMomentsFromMongo();
+  await Promise.all([
+    reconcileSocialTombstonesFromMongo(),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileSocialMomentsFromMongo()
+  ]);
   const tokenUser = extractTokenUser(req);
   const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
   const result = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
