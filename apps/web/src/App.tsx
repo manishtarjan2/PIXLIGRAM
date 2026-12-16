@@ -34,7 +34,7 @@ function isJwtActive(tok: string | null): boolean {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'home' | 'feed' | 'admin' | 'photographer' | 'uploader' | 'customer' | 'guest'>('home');
+  const [activeTab, setActiveTab] = useState<'home' | 'feed' | 'admin' | 'photographer' | 'uploader' | 'customer' | 'guest'>('feed');
   const [authToken, setAuthToken] = useState<string | null>(() => {
     const t = localStorage.getItem('pixnex_token');
     if (t && isJwtActive(t)) return t;
@@ -133,14 +133,8 @@ export default function App() {
     } else if (eventParam) {
       setInitialEventCode(eventParam);
       setActiveTab('customer');
-    } else if (currentUser?.role === 'photographer') {
-      setActiveTab('photographer');
-    } else if (currentUser?.role === 'uploader') {
-      setActiveTab('uploader');
-    } else if (currentUser?.role === 'customer') {
-      setActiveTab('customer');
-    } else if (currentUser?.role === 'admin') {
-      setActiveTab('admin');
+    } else if (tabParam === 'home' && !currentUser) {
+      setActiveTab('home');
     }
   }, []);
 
@@ -230,7 +224,7 @@ export default function App() {
     localStorage.removeItem('pixnex_user');
     showToast('Logged out successfully.');
     if (stayOnCurrentTab !== true) {
-      setActiveTab('home');
+      setActiveTab('feed');
     }
   };
 
