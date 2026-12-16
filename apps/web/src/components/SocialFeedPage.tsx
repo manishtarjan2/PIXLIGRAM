@@ -6286,19 +6286,17 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                           ) : isMulti && post.collageLayout === 'carousel' ? (
                             <div className="relative w-full group">
                               {activeFeedItem.type === 'video' ? (
-                                <div className="w-full bg-black flex items-center justify-center">
-                                  <video
-                                    key={activeFeedItem.id}
-                                    src={activeFeedItem.streamUrl}
-                                    poster={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || undefined}
-                                    autoPlay
-                                    loop
-                                    muted
-                                    playsInline
-                                    style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                                    className="w-full max-w-[360px] sm:max-w-[380px] aspect-[9/16] object-cover bg-black"
-                                  />
-                                </div>
+                                <video
+                                  key={activeFeedItem.id}
+                                  src={activeFeedItem.streamUrl}
+                                  poster={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || undefined}
+                                  autoPlay
+                                  loop
+                                  muted
+                                  playsInline
+                                  style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
+                                  className="w-full max-h-[540px] object-cover bg-black"
+                                />
                               ) : (
                                 <img
                                   key={activeFeedItem.id}
@@ -6358,7 +6356,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                               </button>
                             </div>
                           ) : isVid ? (
-                            <div className="relative w-full max-w-[360px] sm:max-w-[380px] aspect-[9/16] mx-auto bg-black overflow-hidden group cursor-pointer">
+                            <div className="relative w-full group cursor-pointer">
                               <video
                                 src={post.streamUrl}
                                 poster={post.previewUrl || post.thumbnailUrl || undefined}
@@ -6368,7 +6366,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                 playsInline
                                 preload="metadata"
                                 style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                                className="w-full h-full object-cover bg-black"
+                                className="w-full max-h-[540px] object-cover bg-black"
                               />
                               <div className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[11px] font-extrabold text-amber-300 shadow">
                                 <VybeIcon className="w-3.5 h-3.5" />
