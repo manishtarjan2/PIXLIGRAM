@@ -252,7 +252,8 @@ async function start() {
           email LIKE 'insta_%@example.com' OR
           email LIKE 'mom_%@example.com' OR
           email IN ('vikram@royalvision.com', 'karan@mehra.org', 'sameer@example.com', 'raj@studio.com', 'cameraman@studio.com') OR
-          email LIKE 'studio_%@pixlix.in'
+          email LIKE 'studio_%@pixlix.in' OR
+          email LIKE '%@test.local'
       `).all() as { id: string }[];
       const dummyIds = dummyUsers
         .map(u => u.id)
@@ -6735,7 +6736,14 @@ app.post('/api/v1/social/posts', upload.any(), async (req: Request, res: Respons
 
 // Stream Social Post Media (HTTP 206 Range, supports ?index=N and adaptive ?quality=auto|1080p|720p|480p|orig)
 app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) => {
-  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  await ensureAppReady();
+  const postIdParam = String(req.params.id || '').trim();
+  let post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  if (!post) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
   const idx = Math.max(0, Number(req.query.index || 0) || 0);
@@ -6819,7 +6827,14 @@ app.get('/api/v1/social/posts/:id/stream', async (req: Request, res: Response) =
 
 // Download Original Quality Social Post Media (Lossless Original, supports ?index=N)
 app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response) => {
-  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  await ensureAppReady();
+  const postIdParam = String(req.params.id || '').trim();
+  let post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  if (!post) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
   const idx = Math.max(0, Number(req.query.index || 0) || 0);
@@ -6827,8 +6842,8 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
   const target = rawItems[idx] || rawItems[0] || post;
 
   const ext = path.extname(target.object_key) || (target.type === 'video' ? '.mp4' : '.jpg');
-  const suffix = idx > 0 ? `_${idx + 1} ` : '';
-  let filename = `PixLix_${post.id}${suffix}${ext} `;
+  const suffix = idx > 0 ? `_${idx + 1}` : '';
+  let filename = `PixLix_${post.id}${suffix}${ext}`;
   let filePath = (await ensureStorageFile('originals', target.object_key, 'social')) || resolveStorageFileOrDefault('originals', target.object_key, 'social');
   let mimeType = target.mime_type || post.mime_type;
   if (!fs.existsSync(filePath) && (target.type === 'video' || post.media_type === 'video')) {
@@ -6847,7 +6862,7 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
     if (fallbackPreview) {
       filePath = fallbackPreview;
       mimeType = 'image/webp';
-      filename = `PixLix_${post.id}${suffix} _HD.webp`;
+      filename = `PixLix_${post.id}${suffix}_HD.webp`;
     }
   }
   return MediaService.streamFileWithRange(req, res, filePath, mimeType, filename);
@@ -6855,9 +6870,20 @@ app.get('/api/v1/social/posts/:id/download', async (req: Request, res: Response)
 
 // Stream Extracted Audio Track (.m4a) for "Use Audio" & Sound Preview
 app.get('/api/v1/social/posts/:id/audio', async (req: Request, res: Response) => {
-  const post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(req.params.id) as any;
+  await ensureAppReady();
+  const postIdParam = String(req.params.id || '').trim();
+  let post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  if (!post) {
+    if (!isMongoConnected()) await connectMongoDB();
+    await syncLatestFromMongoIfNewer(true);
+    post = db.prepare('SELECT * FROM social_posts WHERE id = ?').get(postIdParam) as any;
+  }
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
+  await ensureStorageFile('originals', post.object_key, 'social');
+  if (post.stream_preview_key) {
+    await ensureStorageFile('previews', post.stream_preview_key, 'social');
+  }
   const { filePath, mimeType } = resolveStreamFile({
     type: post.media_type,
     object_key: post.object_key,
@@ -6868,8 +6894,8 @@ app.get('/api/v1/social/posts/:id/audio', async (req: Request, res: Response) =>
     return res.status(404).json({ error: 'Audio source media missing' });
   }
 
-  const cachedAudioPath = resolveStorageFile('previews', `${post.id} _audio.m4a`, 'social')
-    || path.join(MEDIA_SCOPE_DIRS.social.previews, `${post.id} _audio.m4a`);
+  const cachedAudioPath = resolveStorageFile('previews', `${post.id}_audio.m4a`, 'social')
+    || path.join(MEDIA_SCOPE_DIRS.social.previews, `${post.id}_audio.m4a`);
   if (fs.existsSync(cachedAudioPath) && fs.statSync(cachedAudioPath).size > 0) {
     return MediaService.streamFileWithRange(req, res, cachedAudioPath, 'audio/mp4');
   }
@@ -8797,7 +8823,7 @@ function formatMomentItem(m: any, viewerKey?: string, isAdmin = false) {
     author_id: m.author_id,
     author_name: savedProfile?.display_name || m.author_name,
     author_username: savedProfile?.username || buildUniqueHandleFromName(savedProfile?.display_name || m.author_name, profileKey),
-    author_avatar: savedProfile?.avatar_key ? `/ api / v1 / storage / thumbnails / ${savedProfile.avatar_key} ` : null,
+    author_avatar: savedProfile?.avatar_key ? `/api/v1/storage/thumbnails/${savedProfile.avatar_key}` : null,
     author_role: m.author_role,
     caption: m.caption,
     storyMeta: parsedStoryMeta,
@@ -8807,9 +8833,9 @@ function formatMomentItem(m: any, viewerKey?: string, isAdmin = false) {
     viewsCount: viewsRow?.cnt || 0,
     viewedByMe: Boolean(viewedRow),
     isOwn,
-    thumbnailUrl: m.thumbnail_key ? `/ api / v1 / storage / thumbnails / ${m.thumbnail_key} ` : null,
-    previewUrl: m.preview_key ? `/ api / v1 / storage / previews / ${m.preview_key} ` : null,
-    streamUrl: `/ api / v1 / social / moments / ${m.id}/stream`,
+    thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}` : null,
+    previewUrl: m.preview_key ? `/api/v1/storage/previews/${m.preview_key}` : null,
+    streamUrl: `/api/v1/social/moments/${m.id}/stream`,
     expires_at: m.expires_at,
     created_at: m.created_at
   };
@@ -9156,6 +9182,11 @@ app.post('/api/v1/social/moments', upload.any(), async (req: Request, res: Respo
           if (insertedRow) {
             try {
               db.prepare('UPDATE social_moments SET stream_preview_key = ? WHERE id = ?').run(compressedKey, momentId);
+              const updatedMoment = db.prepare('SELECT * FROM social_moments WHERE id = ?').get(momentId);
+              if (updatedMoment) void upsertSocialMomentsToMongo([updatedMoment]);
+              momentsCache.clear();
+              void bumpNamespaceVersion('social');
+              void flushDbSync();
             } catch { }
           }
         }, 'social')

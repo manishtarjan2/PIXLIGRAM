@@ -225,7 +225,21 @@ export async function initDatabase() {
       sqlDb = new SQL.Database();
     }
   } else {
-    if (fs.existsSync(dbPath)) {
+    const localStat = fs.existsSync(dbPath) ? fs.statSync(dbPath) : null;
+    const cloudIsNewer = Boolean(
+      mongoSnapshot?.data &&
+      mongoSnapshot.data.length > 0 &&
+      (!localStat || (mongoSnapshot.updatedAt && mongoSnapshot.updatedAt > localStat.mtimeMs + 1500))
+    );
+
+    if (cloudIsNewer && mongoSnapshot?.data) {
+      sqlDb = new SQL.Database(mongoSnapshot.data);
+      fs.writeFileSync(dbPath, mongoSnapshot.data);
+      loadedFromMongo = true;
+      loadedCloudUpdatedAt = mongoSnapshot.updatedAt || Date.now();
+      lastFreshnessCheckAt = Date.now();
+      console.log(`🍃 Synced newer SQLite database from MongoDB Atlas (${mongoSnapshot.data.length} bytes)`);
+    } else if (fs.existsSync(dbPath)) {
       const fileBuffer = fs.readFileSync(dbPath);
       sqlDb = new SQL.Database(fileBuffer);
       loadedCloudUpdatedAt = mongoSnapshot?.updatedAt || 0;

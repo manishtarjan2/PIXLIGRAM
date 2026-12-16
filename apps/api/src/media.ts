@@ -246,7 +246,14 @@ export async function syncFileToMongo(scope: MediaScope, bucket: StorageBucket, 
   const blob = await collectMongoBlob(scope, bucket, key, filePath, mime);
   if (blob) {
     await saveMediaBlobToMongo(blob.scope, blob.bucket, blob.key, blob.buffer, blob.contentType);
+    return;
   }
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size > 4.5 * 1024 * 1024 && (mime === 'video/mp4' || key.toLowerCase().endsWith('.mp4'))) {
+      await MediaService.syncVideoVariantToMongo(scope, bucket, key, filePath);
+    }
+  } catch { }
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -472,7 +479,7 @@ export class MediaService {
   /**
    * Persist a generated video file to MongoDB (media_blobs if <=4.5MB, else chunked media_chunks)
    */
-  private static async syncVideoVariantToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string): Promise<void> {
+  static async syncVideoVariantToMongo(scope: MediaScope, bucket: StorageBucket, key: string, filePath: string): Promise<void> {
     try {
       if (!isMongoConnected()) await connectMongoDB();
       if (!isMongoConnected() || !fs.existsSync(filePath)) return;
