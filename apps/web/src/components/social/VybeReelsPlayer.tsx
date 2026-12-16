@@ -296,7 +296,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
               ref={el => { slideRefs.current[idx] = el; }}
               className="w-full h-full snap-start snap-always flex items-center justify-center p-0 md:py-1"
             >
-              <div className="relative w-full h-full md:max-w-[420px] rounded-none md:rounded-3xl bg-black border-0 md:border md:border-slate-800/90 shadow-2xl overflow-hidden select-none">
+              <div className="relative w-full h-full md:h-auto md:max-h-full md:aspect-[9/16] md:max-w-[430px] rounded-none md:rounded-3xl bg-black border-0 md:border md:border-slate-800/90 shadow-2xl overflow-hidden select-none">
                 {/* Video Stage (Tap = Play/Pause, Double-Tap = Like) */}
                 {shouldAttachMedia ? (
                   <video
