@@ -13,9 +13,11 @@ const MAX_L1_ENTRIES = 350;
 const MAX_L1_BYTES = 32 * 1024 * 1024; // 32 MB L1 RAM budget per container
 const MAX_MEDIA_CACHE_BYTES = 512 * 1024; // Cache thumbnails & small previews up to 512 KB
 const REDIS_TIMEOUT_MS = 1200;
+const NAMESPACE_L1_TTL_MS = 3000;
 
 const l1Store = new Map<string, L1Entry>();
 const namespaceVersions = new Map<string, number>();
+const namespaceFetchedAt = new Map<string, number>();
 let l1TotalBytes = 0;
 
 let stats = {
@@ -206,8 +208,14 @@ function l1Get(key: string): L1Entry | null {
 export async function getNamespaceVersion(namespace: string): Promise<number> {
   const nsKey = `pix:ns:${namespace}`;
   const localVer = namespaceVersions.get(namespace) || 1;
+  const now = Date.now();
+  const lastFetched = namespaceFetchedAt.get(namespace) || 0;
+  if (now - lastFetched < NAMESPACE_L1_TTL_MS) {
+    return localVer;
+  }
   const mode = getRedisMode();
   if (mode !== 'l1-memory') {
+    namespaceFetchedAt.set(namespace, now);
     const remoteRaw = await redisGetRaw(nsKey);
     const remoteNum = Number(remoteRaw);
     if (Number.isFinite(remoteNum) && remoteNum >= 1) {
@@ -221,6 +229,7 @@ export async function getNamespaceVersion(namespace: string): Promise<number> {
 export async function bumpNamespaceVersion(namespace: string): Promise<number> {
   const nextLocal = (namespaceVersions.get(namespace) || 1) + 1;
   namespaceVersions.set(namespace, nextLocal);
+  namespaceFetchedAt.set(namespace, Date.now());
   const nsKey = `pix:ns:${namespace}`;
   const remoteNext = await redisIncr(nsKey);
   const effective = remoteNext && remoteNext > nextLocal ? remoteNext : nextLocal;

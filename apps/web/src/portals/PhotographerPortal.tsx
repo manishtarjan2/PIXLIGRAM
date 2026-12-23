@@ -756,7 +756,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
             setFaceIndexProgress({ done, total: pending.length });
           }
         };
-        await Promise.all([worker(), worker()]);
+        await Promise.all([worker(), worker(), worker(), worker()]);
 
         if (newEntries.length > 0) {
           await fetch(`/api/v1/events/${eventId}/face-index`, {

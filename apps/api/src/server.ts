@@ -108,7 +108,7 @@ const PORT = process.env.PORT || 5055;
 
 app.use(cors());
 app.use(compression());
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // Ultra-fast Edge CDN + Redis/L1 media serving (1-year immutable edge cache for thumbnails & previews)
 function setEdgeAssetCacheHeaders(res: Response, cacheSource?: string) {
@@ -902,24 +902,62 @@ app.get('/api/v1/packages', async (_req: Request, res: Response) => {
 
 // Reconcile atomic media_assets rows from MongoDB Atlas so parallel serverless uploads never overwrite each other
 const lastMediaReconcileAt = new Map<string, number>();
+const mediaReconcilePromises = new Map<string, Promise<void>>();
 let seededMediaToMongo = false;
+
+const initialReadSyncedScopes = new Set<string>();
+const backgroundReconcileActive = new Map<string, Promise<void>>();
+
+/**
+ * Serves SQLite immediately after initial sync on a scope while refreshing MongoDB asynchronously.
+ * Eliminates multi-hundred-ms MongoDB waterfalls from every read request.
+ */
+async function runReadReconcile(
+  scopeKey: string,
+  forceFresh: boolean,
+  syncFn: () => Promise<void>,
+  onChangedNamespaces?: Array<'social' | 'events' | 'guest'>
+): Promise<void> {
+  if (forceFresh || !initialReadSyncedScopes.has(scopeKey)) {
+    initialReadSyncedScopes.add(scopeKey);
+    await syncFn();
+    return;
+  }
+  if (backgroundReconcileActive.has(scopeKey)) return;
+  const beforeVer = getDbVersion();
+  const job = syncFn()
+    .then(async () => {
+      if (getDbVersion() !== beforeVer && onChangedNamespaces?.length) {
+        await Promise.all(onChangedNamespaces.map(ns => bumpNamespaceVersion(ns)));
+      }
+    })
+    .catch(() => { })
+    .finally(() => {
+      backgroundReconcileActive.delete(scopeKey);
+    });
+  backgroundReconcileActive.set(scopeKey, job);
+}
 
 async function reconcileEventMediaFromMongo(eventId?: string, force = false): Promise<void> {
   const scopeKey = eventId || '__all__';
   const now = Date.now();
   const prev = lastMediaReconcileAt.get(scopeKey) || 0;
   if (!force && now - prev < 30_000) return;
+  const existing = mediaReconcilePromises.get(scopeKey);
+  if (existing) return existing;
+
   lastMediaReconcileAt.set(scopeKey, now);
+  const run = (async () => {
+    try {
+      if (!isMongoConnected()) {
+        await connectMongoDB();
+      }
+      if (!isMongoConnected()) return;
 
-  if (!isMongoConnected()) {
-    await connectMongoDB();
-  }
-  if (!isMongoConnected()) return;
-
-  const [cloudDocs, cloudCovers] = await Promise.all([
-    fetchMediaAssetsFromMongo(eventId),
-    fetchEventCoversFromMongo()
-  ]);
+      const [cloudDocs, cloudCovers] = await Promise.all([
+        fetchMediaAssetsFromMongo(eventId),
+        fetchEventCoversFromMongo()
+      ]);
 
   if (cloudCovers.length > 0) {
     const localEvs = (eventId
@@ -1016,6 +1054,12 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
       deleteStmt.run(id);
     }
   })();
+    } finally {
+      mediaReconcilePromises.delete(scopeKey);
+    }
+  })();
+  mediaReconcilePromises.set(scopeKey, run);
+  return run;
 }
 
 async function invalidateEventMediaState(eventId: string, deletedThumbKeys: Array<string | null | undefined> = []): Promise<void> {
@@ -1053,11 +1097,18 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
     }
   }
 
-  await Promise.all([
-    reconcileEventMediaFromMongo(undefined, forceFresh),
-    reconcileEventsAndInvitesFromMongo(forceFresh),
-    reconcileUsersAndProfilesFromMongo()
-  ]);
+  await runReadReconcile(
+    'pstats',
+    forceFresh,
+    async () => {
+      await Promise.all([
+        reconcileEventMediaFromMongo(undefined, forceFresh),
+        reconcileEventsAndInvitesFromMongo(forceFresh),
+        reconcileUsersAndProfilesFromMongo()
+      ]);
+    },
+    ['events']
+  );
   const profile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(photographerId) as any;
   const events = db.prepare('SELECT id, status FROM events WHERE photographer_id = ?').all(photographerId);
   const totalEvents = events.length;
@@ -1681,11 +1732,18 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
     }
   }
 
-  await Promise.all([
-    reconcileEventMediaFromMongo(undefined, forceFresh),
-    reconcileEventsAndInvitesFromMongo(forceFresh),
-    reconcileUsersAndProfilesFromMongo()
-  ]);
+  await runReadReconcile(
+    'pevents',
+    forceFresh,
+    async () => {
+      await Promise.all([
+        reconcileEventMediaFromMongo(undefined, forceFresh),
+        reconcileEventsAndInvitesFromMongo(forceFresh),
+        reconcileUsersAndProfilesFromMongo()
+      ]);
+    },
+    ['events']
+  );
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       p.storage_quota_gb as package_storage_gb, p.file_limit as package_file_limit, p.retention_days as package_retention_days,
@@ -3287,7 +3345,12 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
     }
   }
 
-  await reconcileEventMediaFromMongo(eventId, forceFresh);
+  await runReadReconcile(
+    `evtmedia:${eventId}`,
+    forceFresh,
+    () => reconcileEventMediaFromMongo(eventId, forceFresh),
+    ['events', 'guest']
+  );
   const media = db.prepare(`
     SELECT id, event_id, original_filename, type, mime_type, size, width, height,
            COALESCE(duration, 0) as duration,
@@ -3459,10 +3522,17 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
     }
   }
 
-  await Promise.all([
-    reconcileEventMediaFromMongo(undefined, forceFresh),
-    reconcileEventsAndInvitesFromMongo(forceFresh)
-  ]);
+  await runReadReconcile(
+    'cmyev',
+    forceFresh,
+    async () => {
+      await Promise.all([
+        reconcileEventMediaFromMongo(undefined, forceFresh),
+        reconcileEventsAndInvitesFromMongo(forceFresh)
+      ]);
+    },
+    ['events']
+  );
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.retention_days as package_retention_days, p.storage_quota_gb as package_storage_gb,
       COALESCE(cel.linked_at, e.created_at) as linked_at,
@@ -4052,7 +4122,12 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'This event gallery has been suspended.' });
   }
 
-  await reconcileEventMediaFromMongo(share.event_id);
+  await runReadReconcile(
+    `guest:${share.event_id}`,
+    false,
+    () => reconcileEventMediaFromMongo(share.event_id),
+    ['guest', 'events']
+  );
 
   const canViewPhotos = Boolean(share.can_view_photos);
   const canViewVideos = Boolean(share.can_view_videos);
@@ -4149,7 +4224,12 @@ app.get('/api/v1/guest/access/:token/face-index', async (req: Request, res: Resp
   if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(403).json({ error: 'This guest link has expired' });
   if (share.event_status === 'suspended') return res.status(403).json({ error: 'This event gallery has been suspended.' });
 
-  await reconcileEventMediaFromMongo(share.event_id);
+  await runReadReconcile(
+    `guest:${share.event_id}`,
+    false,
+    () => reconcileEventMediaFromMongo(share.event_id),
+    ['guest', 'events']
+  );
   const rows = db.prepare(`
     SELECT id, face_descriptors
     FROM media_assets
@@ -4195,7 +4275,12 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
   if (Array.isArray(req.body?.newDescriptors) && req.body.newDescriptors.length > 0) {
     await persistMediaFaceDescriptors(share.event_id, req.body.newDescriptors);
   } else {
-    await reconcileEventMediaFromMongo(share.event_id);
+    await runReadReconcile(
+    `guest:${share.event_id}`,
+    false,
+    () => reconcileEventMediaFromMongo(share.event_id),
+    ['guest', 'events']
+  );
   }
 
   const thresholdRaw = Number(req.body?.threshold);
@@ -6538,14 +6623,21 @@ app.get('/api/v1/social/posts', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
-  await syncLatestFromMongoIfNewer(false);
-  await Promise.all([
-    reconcileSocialTombstonesFromMongo(),
-    reconcileSocialPostsFromMongo(),
-    reconcileSocialFollowsFromMongo(),
-    reconcileUsersAndProfilesFromMongo(),
-    reconcileSocialFusionsFromMongo()
-  ]);
+  await runReadReconcile(
+    'social:posts',
+    false,
+    async () => {
+      await syncLatestFromMongoIfNewer(false);
+      await Promise.all([
+        reconcileSocialTombstonesFromMongo(),
+        reconcileSocialPostsFromMongo(),
+        reconcileSocialFollowsFromMongo(),
+        reconcileUsersAndProfilesFromMongo(),
+        reconcileSocialFusionsFromMongo()
+      ]);
+    },
+    ['social']
+  );
   const result = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   await cacheSetString(redisKey, result.json, 60);
   res.setHeader('X-Pixlix-Cache', 'MISS');
@@ -6598,15 +6690,22 @@ app.get('/api/v1/social/bootstrap', async (req: Request, res: Response) => {
     return res.send(hit.value);
   }
 
-  await syncLatestFromMongoIfNewer(false);
-  await Promise.all([
-    reconcileSocialTombstonesFromMongo(),
-    reconcileSocialPostsFromMongo(),
-    reconcileSocialMomentsFromMongo(),
-    reconcileSocialFollowsFromMongo(),
-    reconcileUsersAndProfilesFromMongo(),
-    reconcileSocialFusionsFromMongo()
-  ]);
+  await runReadReconcile(
+    'social:bootstrap',
+    false,
+    async () => {
+      await syncLatestFromMongoIfNewer(false);
+      await Promise.all([
+        reconcileSocialTombstonesFromMongo(),
+        reconcileSocialPostsFromMongo(),
+        reconcileSocialMomentsFromMongo(),
+        reconcileSocialFollowsFromMongo(),
+        reconcileUsersAndProfilesFromMongo(),
+        reconcileSocialFusionsFromMongo()
+      ]);
+    },
+    ['social']
+  );
   const postsResult = getSocialFeedPostsCached(feedTab, voterKey, viewerKey, limit, offset);
   const momentsResult = getSocialMomentsCached(viewerKey, tokenUser?.role === 'admin');
   const payload = `{"posts":${postsResult.json},"moments":${momentsResult.json}}`;
@@ -7882,10 +7981,17 @@ app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
     return res.send(cached.value);
   }
 
-  await Promise.all([
-    reconcileUsersAndProfilesFromMongo(),
-    reconcileSocialFollowsFromMongo()
-  ]);
+  await runReadReconcile(
+    'social:profiles',
+    false,
+    async () => {
+      await Promise.all([
+        reconcileUsersAndProfilesFromMongo(),
+        reconcileSocialFollowsFromMongo()
+      ]);
+    },
+    ['social']
+  );
 
   const keys = new Set<string>();
   const savedProfiles = db.prepare('SELECT profile_key FROM social_profiles').all() as { profile_key: string }[];
@@ -7971,15 +8077,22 @@ app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Respons
     }
   }
 
-  await syncLatestFromMongoIfNewer(false);
-  await Promise.all([
-    reconcileSocialTombstonesFromMongo(),
-    reconcileSocialPostsFromMongo(),
-    reconcileUsersAndProfilesFromMongo(),
-    reconcileSocialFollowsFromMongo(),
-    reconcileEventsAndInvitesFromMongo(),
-    reconcileSocialFusionsFromMongo()
-  ]);
+  await runReadReconcile(
+    'social:profile',
+    forceFresh,
+    async () => {
+      await syncLatestFromMongoIfNewer(false);
+      await Promise.all([
+        reconcileSocialTombstonesFromMongo(),
+        reconcileSocialPostsFromMongo(),
+        reconcileUsersAndProfilesFromMongo(),
+        reconcileSocialFollowsFromMongo(),
+        reconcileEventsAndInvitesFromMongo(),
+        reconcileSocialFusionsFromMongo()
+      ]);
+    },
+    ['social']
+  );
   let targetKey = rawProfileParam;
   if (targetKey.startsWith('@')) {
     const byHandle = findUserByUsernameHandle(targetKey);

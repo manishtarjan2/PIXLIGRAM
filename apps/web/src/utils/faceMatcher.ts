@@ -2,6 +2,8 @@ export type FaceApiModule = typeof import('@vladmandic/face-api');
 
 let faceApiPromise: Promise<FaceApiModule> | null = null;
 let modelsLoadedPromise: Promise<FaceApiModule> | null = null;
+let ssdLoadedPromise: Promise<void> | null = null;
+let activeModelUri = '/face-models';
 
 const LOCAL_MODEL_URI = '/face-models';
 const CDN_MODEL_URI = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
@@ -18,9 +20,8 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
 
   modelsLoadedPromise = (async () => {
     const faceapi = await getFaceApi();
-    const loadFrom = async (uri: string) => {
+    const loadCore = async (uri: string) => {
       await Promise.all([
-        faceapi.nets.ssdMobilenetv1.loadFromUri(uri),
         faceapi.nets.tinyFaceDetector.loadFromUri(uri),
         faceapi.nets.faceLandmark68TinyNet.loadFromUri(uri),
         faceapi.nets.faceRecognitionNet.loadFromUri(uri)
@@ -28,9 +29,11 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
     };
 
     try {
-      await loadFrom(LOCAL_MODEL_URI);
+      await loadCore(LOCAL_MODEL_URI);
+      activeModelUri = LOCAL_MODEL_URI;
     } catch {
-      await loadFrom(CDN_MODEL_URI);
+      await loadCore(CDN_MODEL_URI);
+      activeModelUri = CDN_MODEL_URI;
     }
     return faceapi;
   })();
@@ -41,6 +44,16 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
     modelsLoadedPromise = null;
     throw err;
   }
+}
+
+async function ensureSsdDetector(faceapi: FaceApiModule): Promise<void> {
+  if (!ssdLoadedPromise) {
+    ssdLoadedPromise = faceapi.nets.ssdMobilenetv1
+      .loadFromUri(activeModelUri)
+      .catch(() => faceapi.nets.ssdMobilenetv1.loadFromUri(CDN_MODEL_URI))
+      .then(() => undefined);
+  }
+  return ssdLoadedPromise;
 }
 
 function roundDescriptor(vec: Float32Array | number[]): number[] {
@@ -118,19 +131,12 @@ export async function extractAllFaceDescriptors(
 ): Promise<number[][]> {
   const faceapi = await loadFaceModels();
   const el = typeof source === 'string' ? await loadImageElement(source) : source;
-  const canvas = normalizeToCanvas(el, 960);
+  const canvas = normalizeToCanvas(el, 512);
 
-  let detections = await faceapi
-    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.42, maxResults: 35 }))
+  const detections = await faceapi
+    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.36 }))
     .withFaceLandmarks(true)
     .withFaceDescriptors();
-
-  if (detections.length === 0) {
-    detections = await faceapi
-      .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.35 }))
-      .withFaceLandmarks(true)
-      .withFaceDescriptors();
-  }
 
   return detections.map(d => roundDescriptor(d.descriptor));
 }
@@ -140,16 +146,17 @@ export async function extractSingleFaceDescriptor(
 ): Promise<number[] | null> {
   const faceapi = await loadFaceModels();
   const el = typeof source === 'string' ? await loadImageElement(source) : source;
-  const canvas = normalizeToCanvas(el, 800);
+  const canvas = normalizeToCanvas(el, 640);
 
   let detections = await faceapi
-    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.4, maxResults: 10 }))
+    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.3 }))
     .withFaceLandmarks(true)
     .withFaceDescriptors();
 
   if (detections.length === 0) {
+    await ensureSsdDetector(faceapi);
     detections = await faceapi
-      .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.3 }))
+      .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.38, maxResults: 10 }))
       .withFaceLandmarks(true)
       .withFaceDescriptors();
   }

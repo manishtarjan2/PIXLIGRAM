@@ -29,6 +29,7 @@ let needsCloudSync = false;
 let dbVersion = 1;
 let loadedCloudUpdatedAt = 0;
 let lastFreshnessCheckAt = 0;
+let freshnessCheckPromise: Promise<boolean> | null = null;
 
 export function getDbVersion(): number {
   return dbVersion;
@@ -90,30 +91,38 @@ export async function flushDbSync(): Promise<void> {
 export async function syncLatestFromMongoIfNewer(force = false): Promise<boolean> {
   if (!sqlDb || !cachedSqlConstructor || needsCloudSync || syncInFlight) return false;
   const now = Date.now();
-  if (!force && now - lastFreshnessCheckAt < (isVercel ? 8000 : 5000)) return false;
+  if (!force && now - lastFreshnessCheckAt < 15_000) return false;
+  if (freshnessCheckPromise) return freshnessCheckPromise;
+
   lastFreshnessCheckAt = now;
+  freshnessCheckPromise = (async () => {
+    try {
+      if (!isMongoConnected()) {
+        await connectMongoDB();
+      }
+      if (!isMongoConnected()) return false;
 
-  if (!isMongoConnected()) {
-    await connectMongoDB();
-  }
-  if (!isMongoConnected()) return false;
+      const remoteUpdatedAt = await getSqliteSnapshotUpdatedAt();
+      if (!remoteUpdatedAt || remoteUpdatedAt <= loadedCloudUpdatedAt) {
+        return false;
+      }
 
-  const remoteUpdatedAt = await getSqliteSnapshotUpdatedAt();
-  if (!remoteUpdatedAt || remoteUpdatedAt <= loadedCloudUpdatedAt) {
-    return false;
-  }
+      const snapshot = await loadSqliteSnapshotWithMeta();
+      if (!snapshot?.data || snapshot.data.length === 0) return false;
+      if (needsCloudSync || syncInFlight) return false;
 
-  const snapshot = await loadSqliteSnapshotWithMeta();
-  if (!snapshot?.data || snapshot.data.length === 0) return false;
-  if (needsCloudSync || syncInFlight) return false;
-
-  sqlDb = new cachedSqlConstructor.Database(snapshot.data);
-  try {
-    fs.writeFileSync(dbPath, snapshot.data);
-  } catch { }
-  loadedCloudUpdatedAt = snapshot.updatedAt || remoteUpdatedAt;
-  dbVersion += 1;
-  return true;
+      sqlDb = new cachedSqlConstructor.Database(snapshot.data);
+      try {
+        fs.writeFileSync(dbPath, snapshot.data);
+      } catch { }
+      loadedCloudUpdatedAt = snapshot.updatedAt || remoteUpdatedAt;
+      dbVersion += 1;
+      return true;
+    } finally {
+      freshnessCheckPromise = null;
+    }
+  })();
+  return freshnessCheckPromise;
 }
 
 export function getDb() {

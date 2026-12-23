@@ -662,7 +662,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           }
         };
 
-        await Promise.all([worker(), worker()]);
+        await Promise.all([worker(), worker(), worker(), worker()]);
       }
 
       setFaceScanStage('matching');
@@ -967,6 +967,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
               setFaceScanError('');
               if (faceScanStage === 'done') setFaceScanStage('idle');
               setShowFaceModal(true);
+              void loadFaceModels().catch(() => { });
             }}
             className={`px-4 py-2.5 rounded-2xl text-xs font-extrabold inline-flex items-center gap-2 transition-all shadow-lg ${
               hasFaceVerification
@@ -1037,6 +1038,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   setFaceScanError('');
                   setFaceScanStage('idle');
                   setShowFaceModal(true);
+                  void loadFaceModels().catch(() => { });
                 }}
                 className="px-4 py-2 rounded-xl bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-xs shrink-0 inline-flex items-center justify-center gap-1.5"
               >
