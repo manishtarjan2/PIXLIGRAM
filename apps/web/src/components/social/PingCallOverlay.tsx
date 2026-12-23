@@ -6,6 +6,7 @@ interface PingCallOverlayProps {
   activeCall: any;
   callDurationSec: number;
   callConnState?: string;
+  remoteCamOff?: boolean;
   isMicMuted: boolean;
   isSpeakerOn: boolean;
   isCamOff: boolean;
@@ -27,6 +28,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
   activeCall,
   callDurationSec,
   callConnState = 'new',
+  remoteCamOff = false,
   isMicMuted,
   isSpeakerOn,
   isCamOff,
@@ -142,7 +144,7 @@ export const PingCallOverlay: React.FC<PingCallOverlayProps> = ({
                 }}
                 className="w-full h-full object-cover"
               />
-              {(activeCall.status !== 'active' || !hasRemoteVideoFrame) && (
+              {(activeCall.status !== 'active' || !hasRemoteVideoFrame || remoteCamOff) && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 space-y-3">
                   <div className={`p-[3px] rounded-full pixligram-ring ${activeCall.status !== 'active' ? 'animate-pulse' : ''}`}>
                     <div className="w-24 h-24 rounded-full overflow-hidden bg-slate-900 flex items-center justify-center text-2xl font-black text-white uppercase">

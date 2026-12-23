@@ -1078,7 +1078,7 @@ let seededUsersProfilesToMongo = false;
 
 async function reconcileUsersAndProfilesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastUsersProfilesReconcileAt < 10_000) return;
+  if (!force && now - lastUsersProfilesReconcileAt < 30_000) return;
   if (usersProfilesReconcilePromise) return usersProfilesReconcilePromise;
 
   usersProfilesReconcilePromise = (async () => {
@@ -1186,7 +1186,7 @@ let seededFollowsToMongo = false;
 
 async function reconcileSocialFollowsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastFollowsReconcileAt < 10_000) return;
+  if (!force && now - lastFollowsReconcileAt < 30_000) return;
   if (followsReconcilePromise) return followsReconcilePromise;
 
   followsReconcilePromise = (async () => {
@@ -3410,7 +3410,8 @@ app.post('/api/v1/customer/event-invites/:eventId/respond', authMiddleware, asyn
     updatedInvite ? upsertCustomerEventInvitesToMongo([updatedInvite]) : Promise.resolve(),
     updatedLink ? upsertCustomerEventLinksToMongo([updatedLink]) : Promise.resolve(),
     updatedEventRow ? upsertEventsToMongo([updatedEventRow]) : Promise.resolve(),
-    bumpNamespaceVersion('events')
+    bumpNamespaceVersion('events'),
+    bumpNamespaceVersion('social')
   ]);
   await flushDbSync();
 
@@ -7579,6 +7580,27 @@ app.get('/api/v1/social/profiles', async (req: Request, res: Response) => {
 // Get Full Profile (Details, Posts, Followers, Following)
 app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Response) => {
   await ensureAppReady();
+  const tokenUser = extractTokenUser(req);
+  const viewerKey = String(tokenUser?.id || req.query.viewerKey || '').trim();
+  const rawProfileParam = decodeURIComponent(String(req.params.profileKey || '')).trim();
+  if (!rawProfileParam) return res.status(400).json({ error: 'profileKey required' });
+  if (rawProfileParam.startsWith('own_') || rawProfileParam.startsWith('voter_') || rawProfileParam === '__login_required__') {
+    return res.status(404).json({ error: 'Profile not found. Please log in with an active account.' });
+  }
+
+  const forceFresh = req.query.fresh === '1';
+  const socVer = await getNamespaceVersion('social');
+  const cacheKey = `pix:prof:v${socVer}:${rawProfileParam}:${viewerKey || 'anon'}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!forceFresh) {
+    const cached = await cacheGetString(cacheKey);
+    if (cached) {
+      res.setHeader('X-Pixlix-Cache', cached.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(cached.value);
+    }
+  }
+
   await syncLatestFromMongoIfNewer(false);
   await Promise.all([
     reconcileSocialTombstonesFromMongo(),
@@ -7586,18 +7608,12 @@ app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Respons
     reconcileUsersAndProfilesFromMongo(),
     reconcileSocialFollowsFromMongo(),
     reconcileEventsAndInvitesFromMongo(),
-    reconcileSocialFusionsFromMongo(true)
+    reconcileSocialFusionsFromMongo()
   ]);
-  const tokenUser = extractTokenUser(req);
-  const viewerKey = String(tokenUser?.id || '').trim();
-  let targetKey = decodeURIComponent(String(req.params.profileKey || '')).trim();
-  if (!targetKey) return res.status(400).json({ error: 'profileKey required' });
+  let targetKey = rawProfileParam;
   if (targetKey.startsWith('@')) {
     const byHandle = findUserByUsernameHandle(targetKey);
     if (byHandle?.id) targetKey = byHandle.id;
-  }
-  if (targetKey.startsWith('own_') || targetKey.startsWith('voter_') || targetKey === '__login_required__') {
-    return res.status(404).json({ error: 'Profile not found. Please log in with an active account.' });
   }
 
   const summary = resolveSocialProfileSummary(targetKey, viewerKey || undefined);
@@ -7695,8 +7711,7 @@ app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Respons
     }))
     : [];
 
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({
+  const profilePayloadJson = JSON.stringify({
     ...summary,
     posts: formatSocialPostsBatch(summary.posts, viewerKey || undefined, viewerKey || undefined),
     repostedPosts: formatSocialPostsBatch(repostRows, viewerKey || undefined, viewerKey || undefined),
@@ -7706,6 +7721,9 @@ app.get('/api/v1/social/profiles/:profileKey', async (req: Request, res: Respons
     followers: followerRows.map(r => hydrateMiniProfile(r.follower_key)),
     following: followingRows.map(r => hydrateMiniProfile(r.following_key))
   });
+  await cacheSetString(cacheKey, profilePayloadJson, 45);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.send(profilePayloadJson);
 });
 
 // Save Custom Profile Grid Arrangement & Page Theme (Order, Pinned Posts, Collage Layout, Gap, Page Theme)

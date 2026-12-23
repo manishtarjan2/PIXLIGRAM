@@ -396,12 +396,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const [incomingCall, setIncomingCall] = useState<any>(null);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isCamOff, setIsCamOff] = useState(false);
+  const [remoteCamOff, setRemoteCamOff] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
   const [callConnState, setCallConnState] = useState<string>('new');
   const [inlineFusionInput, setInlineFusionInput] = useState('');
   const [savingInlineFusion, setSavingInlineFusion] = useState(false);
+
+  const profileCacheRef = useRef<Map<string, any>>(new Map());
+  const prefetchedVybeUrlsRef = useRef<Set<string>>(new Set());
 
   const activeCallRef = useRef<typeof activeCall>(null);
   activeCallRef.current = activeCall;
@@ -627,6 +631,97 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }
   };
 
+  const prefetchVybeReels = (candidatePosts: any[]) => {
+    if (!Array.isArray(candidatePosts) || candidatePosts.length === 0) return;
+    const conn = (navigator as any)?.connection;
+    if (conn?.saveData) return;
+    const vybes = candidatePosts.filter(p => p?.type === 'video').slice(0, 3);
+    vybes.forEach((post, idx) => {
+      const pUrl = post?.previewUrl || post?.thumbnailUrl;
+      if (pUrl && !prefetchedVybeUrlsRef.current.has(`img::${pUrl}`)) {
+        prefetchedVybeUrlsRef.current.add(`img::${pUrl}`);
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = pUrl;
+      }
+      if (idx < 2) {
+        const sUrl = post?.streamUrlsByQuality?.auto || post?.streamUrl;
+        if (sUrl && !prefetchedVybeUrlsRef.current.has(`vid::${sUrl}`)) {
+          prefetchedVybeUrlsRef.current.add(`vid::${sUrl}`);
+          setTimeout(() => {
+            fetch(sUrl, { headers: { Range: idx === 0 ? 'bytes=0-1835007' : 'bytes=0-786431' } }).catch(() => { });
+          }, idx === 0 ? 150 : 450);
+        }
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (posts.length > 0) {
+      prefetchVybeReels(posts);
+    }
+  }, []);
+
+  const cacheProfilePayload = (targetKey: string, data: any) => {
+    if (!targetKey || !data) return;
+    profileCacheRef.current.set(targetKey, data);
+    if (data?.profileKey) profileCacheRef.current.set(String(data.profileKey), data);
+    writeSocialCache(`pixligram_profile_v1_${targetKey}_${myProfileKey || 'anon'}`, data);
+  };
+
+  const buildOptimisticProfilePreview = (targetKey: string) => {
+    const knownSummary = profilesList.find(p => p?.profileKey === targetKey || p?.username === targetKey);
+    const matchingPosts = posts.filter(p => p?.profileKey === targetKey || (knownSummary && p?.profileKey === knownSummary.profileKey));
+    const firstPost = matchingPosts[0];
+    const isSelf = Boolean(isLoggedIn && myProfileKey && targetKey === myProfileKey);
+    if (!knownSummary && !firstPost && !isSelf) return null;
+    const displayName = knownSummary?.displayName || firstPost?.author_name || (isSelf ? (authorName || currentUser?.name || 'PixLix Member') : 'PixLix Creator');
+    const username = knownSummary?.username || firstPost?.author_username || (displayName ? `@${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '')}` : '');
+    return {
+      profileKey: knownSummary?.profileKey || targetKey,
+      displayName,
+      username,
+      role: knownSummary?.role || firstPost?.author_role || (isSelf ? (currentUser?.role || 'member') : 'member'),
+      bio: knownSummary?.bio || '',
+      location: knownSummary?.location || '',
+      avatarUrl: knownSummary?.avatarUrl || firstPost?.author_avatar || null,
+      postsCount: knownSummary?.postsCount ?? matchingPosts.length,
+      followersCount: knownSummary?.followersCount ?? firstPost?.authorFollowersCount ?? 0,
+      followingCount: knownSummary?.followingCount ?? 0,
+      isFollowing: Boolean(knownSummary?.isFollowing ?? firstPost?.isFollowingAuthor),
+      isOwnProfile: isSelf,
+      posts: matchingPosts,
+      repostedPosts: [],
+      savedPosts: [],
+      linkedEvents: isSelf ? myLinkedEvents : [],
+      pendingEventInvites: isSelf ? myPendingEventInvites : [],
+      followers: [],
+      following: []
+    };
+  };
+
+  const prefetchProfileQuiet = async (targetKey: string) => {
+    const cleanTarget = String(targetKey || '').trim();
+    if (!cleanTarget || cleanTarget === LOGIN_REQUIRED_PROFILE || !isLoggedIn) return;
+    if (profileCacheRef.current.has(cleanTarget)) return;
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(
+        `/api/v1/social/profiles/${encodeURIComponent(cleanTarget)}?viewerKey=${encodeURIComponent(myProfileKey)}`,
+        { headers, cache: 'no-store' }
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.profileKey) {
+        cacheProfilePayload(cleanTarget, {
+          ...data,
+          isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && data.profileKey === myProfileKey)))
+        });
+      }
+    } catch { }
+  };
+
   const loadFeedBootstrap = async (scope: 'all' | 'following' | 'fitcheck' | 'clips' | 'people' | 'notifications' | 'messages' = feedScope) => {
     if (scope === 'messages' || scope === 'notifications') return;
     const tabParam = scope === 'following' ? 'following' : scope === 'fitcheck' ? 'fitcheck' : 'all';
@@ -650,6 +745,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         if (tabParam === 'all') {
           writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, data.posts.slice(0, 30));
         }
+        prefetchVybeReels(data.posts);
         if (initialPostId) {
           const found = data.posts.find((p: any) => p.id === initialPostId);
           if (found) setLightboxPost(found);
@@ -667,6 +763,9 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         }
       }
       lastFeedSyncRef.current = { key: `${voterKey}|${myProfileKey}`, tab: tabParam, at: Date.now() };
+      if (isLoggedIn && myProfileKey) {
+        setTimeout(() => { void prefetchProfileQuiet(myProfileKey); }, 350);
+      }
     } catch {
       if (posts.length === 0) showToast('Failed to load Moments feed', 'error');
     } finally {
@@ -707,15 +806,25 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     setProfileTab(initialTab);
     setFollowModalMode(null);
     setDpLightboxData(null);
-    if (profileData?.profileKey !== cleanTarget) {
+    const cachedProf =
+      profileCacheRef.current.get(cleanTarget) ||
+      readSocialCache<any | null>(`pixligram_profile_v1_${cleanTarget}_${myProfileKey || 'anon'}`, null);
+    const instantProf =
+      profileData?.profileKey === cleanTarget
+        ? profileData
+        : cachedProf || buildOptimisticProfilePreview(cleanTarget);
+    if (instantProf) {
+      setProfileData(instantProf);
+      setLoadingProfile(false);
+    } else {
       setProfileData(null);
+      setLoadingProfile(true);
     }
     if ((!isLoggedIn || cleanTarget !== myProfileKey) && profileMediaFilter === 'saved') {
       setProfileMediaFilter('all');
     }
     setEditingProfile(false);
     setArrangingGrid(false);
-    setLoadingProfile(true);
     try {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -735,6 +844,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         ...data,
         isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && resolvedKey === myProfileKey)))
       };
+      cacheProfilePayload(cleanTarget, normalizedData);
       setProfileData(normalizedData);
       setEditDisplayName(normalizedData.displayName || '');
       setEditUsername(normalizedData.username || '');
@@ -770,12 +880,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       );
       const data = await res.json();
       if (!res.ok) return;
+      const nextNormalized = {
+        ...data,
+        isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && (data?.profileKey || cleanTarget) === myProfileKey)))
+      };
+      cacheProfilePayload(cleanTarget, nextNormalized);
       setProfileData((curr: any) => {
         if (!curr || curr.profileKey !== (data?.profileKey || cleanTarget)) return curr;
-        return {
-          ...data,
-          isOwnProfile: Boolean(isLoggedIn && (data?.isOwnProfile || (myProfileKey && (data?.profileKey || cleanTarget) === myProfileKey)))
-        };
+        return nextNormalized;
       });
     } catch { }
   };
@@ -915,10 +1027,134 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       return;
     }
     if (!targetKey || targetKey === myProfileKey) return;
+
+    const myName = (authorName || currentUser?.name || 'PixLix Member').trim();
+    const knownTarget =
+      profilesList.find(p => p?.profileKey === targetKey) ||
+      (profileData?.profileKey === targetKey ? profileData : null) ||
+      (chatPartner?.profileKey === targetKey ? chatPartner : null) ||
+      posts.find(p => p?.profileKey === targetKey);
+    const knownSelf =
+      profileCacheRef.current.get(myProfileKey) ||
+      profilesList.find(p => p?.profileKey === myProfileKey);
+    const currentlyFollowing = Boolean(
+      (profileData?.profileKey === targetKey ? profileData.isFollowing : undefined) ??
+      knownTarget?.isFollowing ??
+      knownTarget?.isFollowingAuthor ??
+      (profileData?.following || []).some((f: any) => f.profileKey === targetKey)
+    );
+    const optFollowing = !currentlyFollowing;
+    const baseFollowersCount = Number(
+      (profileData?.profileKey === targetKey ? profileData.followersCount : undefined) ??
+      knownTarget?.followersCount ??
+      knownTarget?.authorFollowersCount ??
+      0
+    );
+    const optFollowersCount = Math.max(0, baseFollowersCount + (optFollowing ? 1 : -1));
+    const optMyFollowingCount = Math.max(0, Number(knownSelf?.followingCount ?? profileData?.followingCount ?? 0) + (optFollowing ? 1 : -1));
+
+    const myMini = {
+      profileKey: myProfileKey,
+      displayName: knownSelf?.displayName || myName,
+      username: knownSelf?.username || `@${myName.toLowerCase().replace(/[^a-z0-9]+/g, '')}`,
+      role: currentUser?.role || 'member',
+      avatarUrl: knownSelf?.avatarUrl || null,
+      followersCount: knownSelf?.followersCount || 0,
+      postsCount: knownSelf?.postsCount || 0,
+      isFollowing: false,
+      isOwnProfile: true
+    };
+    const targetMini = {
+      profileKey: targetKey,
+      displayName: knownTarget?.displayName || knownTarget?.author_name || targetName || 'PixLix Member',
+      username: knownTarget?.username || knownTarget?.author_username || '',
+      role: knownTarget?.role || knownTarget?.author_role || 'member',
+      avatarUrl: knownTarget?.avatarUrl || knownTarget?.author_avatar || null,
+      followersCount: optFollowersCount,
+      postsCount: knownTarget?.postsCount || 0,
+      isFollowing: optFollowing,
+      isOwnProfile: false
+    };
+
+    const applyFollowState = (isFol: boolean, tFollowersCount: number, selfFollowingCount?: number) => {
+      setPosts(prev => {
+        const nextPosts = prev.map(p =>
+          p.profileKey === targetKey
+            ? { ...p, isFollowingAuthor: isFol, authorFollowersCount: tFollowersCount }
+            : p
+        );
+        if (feedScope !== 'following' && feedScope !== 'fitcheck') {
+          writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
+        }
+        return nextPosts;
+      });
+      setLightboxPost((curr: any) =>
+        curr && curr.profileKey === targetKey
+          ? { ...curr, isFollowingAuthor: isFol, authorFollowersCount: tFollowersCount }
+          : curr
+      );
+      setChatPartner((curr: any) =>
+        curr && curr.profileKey === targetKey
+          ? { ...curr, isFollowing: isFol, followersCount: tFollowersCount }
+          : curr
+      );
+      setNotifications(prev =>
+        prev.map(n => (n.actorKey === targetKey ? { ...n, isFollowingActor: isFol } : n))
+      );
+      setProfilesList(prev =>
+        prev.map(pr =>
+          pr.profileKey === targetKey
+            ? { ...pr, isFollowing: isFol, followersCount: tFollowersCount }
+            : pr.profileKey === myProfileKey && selfFollowingCount !== undefined
+              ? { ...pr, followingCount: selfFollowingCount }
+              : pr
+        )
+      );
+      setProfileData((curr: any) => {
+        if (!curr) return curr;
+        let nextCurr = { ...curr };
+        if (curr.profileKey === targetKey) {
+          const existingFollowers = Array.isArray(curr.followers) ? curr.followers : [];
+          const nextFollowers = isFol
+            ? [myMini, ...existingFollowers.filter((f: any) => f.profileKey !== myProfileKey)]
+            : existingFollowers.filter((f: any) => f.profileKey !== myProfileKey);
+          nextCurr = {
+            ...nextCurr,
+            isFollowing: isFol,
+            followersCount: tFollowersCount,
+            followers: nextFollowers
+          };
+        } else {
+          const existingFollowing = Array.isArray(curr.following) ? curr.following : [];
+          const nextFollowing = curr.profileKey === myProfileKey
+            ? isFol
+              ? existingFollowing.some((f: any) => f.profileKey === targetKey)
+                ? existingFollowing.map((f: any) => (f.profileKey === targetKey ? { ...f, isFollowing: true, followersCount: tFollowersCount } : f))
+                : [{ ...targetMini, isFollowing: true }, ...existingFollowing]
+              : existingFollowing.filter((f: any) => f.profileKey !== targetKey)
+            : existingFollowing.map((f: any) =>
+              f.profileKey === targetKey ? { ...f, isFollowing: isFol, followersCount: tFollowersCount } : f
+            );
+          nextCurr = {
+            ...nextCurr,
+            ...(curr.profileKey === myProfileKey && selfFollowingCount !== undefined ? { followingCount: selfFollowingCount } : {}),
+            followers: (curr.followers || []).map((f: any) =>
+              f.profileKey === targetKey ? { ...f, isFollowing: isFol, followersCount: tFollowersCount } : f
+            ),
+            following: nextFollowing
+          };
+        }
+        cacheProfilePayload(nextCurr.profileKey, nextCurr);
+        return nextCurr;
+      });
+    };
+
+    // Optimistic instant feedback before server roundtrip completes
+    applyFollowState(optFollowing, optFollowersCount, optMyFollowingCount);
+
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const myName = (authorName || currentUser?.name || 'PixLix Member').trim();
       const res = await fetch('/api/v1/social/follow', {
         method: 'POST',
         headers,
@@ -932,70 +1168,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not update follow');
 
-      setPosts(prev => {
-        const nextPosts = prev.map(p =>
-          p.profileKey === targetKey
-            ? { ...p, isFollowingAuthor: data.following, authorFollowersCount: data.followersCount }
-            : p
-        );
-        if (feedScope !== 'following' && feedScope !== 'fitcheck') {
-          writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
-        }
-        return nextPosts;
-      });
-      setLightboxPost((curr: any) =>
-        curr && curr.profileKey === targetKey
-          ? { ...curr, isFollowingAuthor: data.following, authorFollowersCount: data.followersCount }
-          : curr
-      );
-      setChatPartner((curr: any) =>
-        curr && curr.profileKey === targetKey
-          ? { ...curr, isFollowing: data.following, followersCount: data.followersCount }
-          : curr
-      );
-      setNotifications(prev =>
-        prev.map(n => (n.actorKey === targetKey ? { ...n, isFollowingActor: data.following } : n))
-      );
-      setProfilesList(prev =>
-        prev.map(pr =>
-          pr.profileKey === targetKey
-            ? { ...pr, isFollowing: data.following, followersCount: data.followersCount }
-            : pr.profileKey === myProfileKey
-              ? { ...pr, followingCount: data.myFollowingCount }
-              : pr
-        )
-      );
-      if (profileData) {
-        if (profileData.profileKey === targetKey) {
-          setProfileData((curr: any) =>
-            curr
-              ? {
-                ...curr,
-                isFollowing: data.following,
-                followersCount: data.followersCount
-              }
-              : curr
-          );
-          refreshProfileSilently(targetKey);
-        } else {
-          setProfileData((curr: any) =>
-            curr
-              ? {
-                ...curr,
-                ...(curr.profileKey === myProfileKey ? { followingCount: data.myFollowingCount } : {}),
-                followers: (curr.followers || []).map((f: any) =>
-                  f.profileKey === targetKey ? { ...f, isFollowing: data.following, followersCount: data.followersCount } : f
-                ),
-                following: (curr.following || []).map((f: any) =>
-                  f.profileKey === targetKey ? { ...f, isFollowing: data.following, followersCount: data.followersCount } : f
-                )
-              }
-              : curr
-          );
-          if (profileData.profileKey === myProfileKey) {
-            refreshProfileSilently(myProfileKey);
-          }
-        }
+      profileCacheRef.current.delete(targetKey);
+      if (myProfileKey) profileCacheRef.current.delete(myProfileKey);
+      applyFollowState(Boolean(data.following), Number(data.followersCount ?? optFollowersCount), Number(data.myFollowingCount ?? optMyFollowingCount));
+
+      if (profileData?.profileKey === targetKey) {
+        refreshProfileSilently(targetKey);
+      } else if (profileData?.profileKey === myProfileKey) {
+        refreshProfileSilently(myProfileKey);
       }
 
       loadProfilesList();
@@ -1004,6 +1184,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       showToast(data.following ? `Following ${targetName || 'creator'}!` : `Unfollowed ${targetName || 'creator'}`);
     } catch (err: any) {
+      applyFollowState(currentlyFollowing, baseFollowersCount, Number(knownSelf?.followingCount ?? profileData?.followingCount ?? 0));
       showToast(err.message, 'error');
     }
   };
@@ -1463,12 +1644,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
   const attachCallMediaElements = () => {
     if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.muted = true;
       if (localVideoRef.current.srcObject !== localStreamRef.current) {
         localVideoRef.current.srcObject = localStreamRef.current;
       }
       localVideoRef.current.play?.().catch(() => {});
     }
     if (remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.muted = false;
       if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
         remoteVideoRef.current.srcObject = remoteStreamRef.current;
       }
@@ -1543,6 +1726,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     iceRestartedRef.current = false;
     setIsMicMuted(false);
     setIsCamOff(false);
+    setRemoteCamOff(false);
     setIsSpeakerOn(false);
     setCallDurationSec(0);
     setCallConnState('new');
@@ -1628,6 +1812,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
 
     const attachCtrlChannel = (dc: RTCDataChannel) => {
       callDataChannelRef.current = dc;
+      dc.onopen = () => {
+        try {
+          dc.send(JSON.stringify({ type: 'mediaState', camOff: !(localStreamRef.current?.getVideoTracks()?.some(t => t.enabled)) }));
+        } catch { }
+      };
       dc.onmessage = (msgEv) => {
         try {
           const payload = JSON.parse(String(msgEv.data || '{}'));
@@ -1644,7 +1833,10 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
             loadNotifications(true);
           } else if (payload?.type === 'callType' && payload.callType === 'video') {
             setIsSpeakerOn(true);
+            setRemoteCamOff(false);
             setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
+          } else if (payload?.type === 'mediaState' && typeof payload.camOff === 'boolean') {
+            setRemoteCamOff(payload.camOff);
           }
         } catch { }
       };
@@ -1709,7 +1901,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }, 2500);
     };
 
-    pc.oniceconnectionstatechange = () => {
+        pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
       setCallConnState(state);
       if (state === 'connected' || state === 'completed') {
@@ -1719,6 +1911,16 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         }
         stopRingTone();
         iceRestartedRef.current = false;
+        // Favor smooth fluid motion over frame drops under varying mobile bandwidth
+        try {
+          pc.getSenders().forEach(sender => {
+            if (sender.track?.kind === 'video' && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
+              const params = sender.getParameters();
+              (params as any).degradationPreference = 'balanced';
+              sender.setParameters(params).catch(() => {});
+            }
+          });
+        } catch { }
         attachCallMediaElements();
       } else if (state === 'disconnected') {
         scheduleDisconnectCheck();
@@ -1779,7 +1981,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
             body: JSON.stringify({ candidates: batch })
           }).catch(() => { });
-        }, 65);
+        }, 25);
       }
     };
 
@@ -1803,7 +2005,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     try {
       return await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: callType === 'video' ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } : false
+        video: callType === 'video' ? { facingMode: 'user', width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 30, max: 30 } } : false
       });
     } catch (mediaErr: any) {
       if (
@@ -2057,7 +2259,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       }
       try {
         const camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: callFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: callFacingMode, width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 30, max: 30 } },
           audio: false
         });
         const newTrack = camStream.getVideoTracks()[0];
@@ -2094,6 +2296,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         try {
           if (callDataChannelRef.current?.readyState === 'open') {
             callDataChannelRef.current.send(JSON.stringify({ type: 'callType', callType: 'video' }));
+            callDataChannelRef.current.send(JSON.stringify({ type: 'mediaState', camOff: false }));
           }
         } catch { }
         const cid = activeCallRef.current?.id;
@@ -2120,6 +2323,11 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       t.enabled = !nextOff;
     });
     setIsCamOff(nextOff);
+    try {
+      if (callDataChannelRef.current?.readyState === 'open') {
+        callDataChannelRef.current.send(JSON.stringify({ type: 'mediaState', camOff: nextOff }));
+      }
+    } catch { }
     if (!nextOff && activeCallRef.current?.callType !== 'video') {
       setIsSpeakerOn(true);
       setActiveCall(curr => (curr ? { ...curr, callType: 'video' } : curr));
@@ -2327,7 +2535,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       timerId = setTimeout(async () => {
         await pollCallSignal();
         scheduleNext();
-      }, isConnected ? 1100 : 450);
+      }, isConnected ? 1000 : 220);
     };
     pollCallSignal().then(() => scheduleNext());
     return () => {
@@ -9240,6 +9448,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         activeCall={activeCall}
         callDurationSec={callDurationSec}
         callConnState={callConnState}
+        remoteCamOff={remoteCamOff}
         isMicMuted={isMicMuted}
         isSpeakerOn={isSpeakerOn}
         isCamOff={isCamOff}

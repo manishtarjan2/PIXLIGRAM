@@ -131,7 +131,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
 
   const safeActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, reels.length - 1)));
 
-  // Reset readiness flag when swiping to a new reel; fallback timer ensures pre-fetching starts even on slow connections
+  // Reset readiness flag when swiping to a new reel; fast 150ms fallback ensures pre-fetching starts immediately
   useEffect(() => {
     const active = reels[safeActiveIndex];
     const vid = active ? videoRefs.current[active.id] : null;
@@ -140,11 +140,11 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
       return;
     }
     setActiveReelReady(false);
-    const t = setTimeout(() => setActiveReelReady(true), 450);
+    const t = setTimeout(() => setActiveReelReady(true), 150);
     return () => clearTimeout(t);
   }, [safeActiveIndex, reels.length]);
 
-  // Pre-buffer upcoming reels (N+1, N+2) & posters (N+1..N+3) in advance so swiping plays instantly without lag
+  // Pre-buffer upcoming reels (N+1..N+3) & posters in advance so swiping plays instantly like Instagram
   useEffect(() => {
     if (!activeReelReady || reels.length === 0) return;
     const conn = (navigator as any)?.connection;
@@ -154,7 +154,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
       if (!url) return;
       const cacheKey = `${url}::${bytesEnd}`;
       if (prefetchedRangesRef.current.has(cacheKey)) return;
-      if (prefetchedRangesRef.current.size > 60) {
+      if (prefetchedRangesRef.current.size > 90) {
         const first = prefetchedRangesRef.current.values().next().value;
         if (first) prefetchedRangesRef.current.delete(first);
       }
@@ -177,15 +177,18 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
     const next3 = reels[safeActiveIndex + 3];
     if (next1) {
       preloadPoster(next1);
-      prefetchRange(resolveStreamForPost(next1).src, 2457599); // First ~2.4MB chunk into browser cache & server RAM
+      prefetchRange(resolveStreamForPost(next1).src, 3145727); // First ~3MB chunk into browser & CDN cache
     }
     const timer2 = setTimeout(() => {
       if (next2) {
         preloadPoster(next2);
-        prefetchRange(resolveStreamForPost(next2).src, 524287); // Warm header + moov + first keyframes (512KB)
+        prefetchRange(resolveStreamForPost(next2).src, 1572863); // First ~1.5MB chunk for N+2
       }
-      if (next3) preloadPoster(next3);
-    }, 220);
+      if (next3) {
+        preloadPoster(next3);
+        prefetchRange(resolveStreamForPost(next3).src, 524287); // Warm 512KB header + moov + keyframes for N+3
+      }
+    }, 100);
 
     return () => clearTimeout(timer2);
   }, [activeReelReady, safeActiveIndex, reels.length, selectedQuality]);
@@ -381,13 +384,13 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
           const isBuffering = Boolean(bufferingMap[post.id]) && idx === safeActiveIndex && !isPaused;
           const hasError = Boolean(errorMap[post.id]);
           const retryNonce = retryNonceMap[post.id] || 0;
-          const shouldAttachMedia = idx >= safeActiveIndex - 1 && idx <= safeActiveIndex + 2;
+          const shouldAttachMedia = idx >= safeActiveIndex - 1 && idx <= safeActiveIndex + 3;
           const preloadMode: 'auto' | 'metadata' | 'none' =
-            idx === safeActiveIndex
+            idx === safeActiveIndex || idx === safeActiveIndex + 1
               ? 'auto'
-              : idx === safeActiveIndex + 1 && activeReelReady
+              : idx === safeActiveIndex + 2 && activeReelReady
                 ? 'auto'
-                : idx === safeActiveIndex + 1 || idx === safeActiveIndex + 2 || idx === safeActiveIndex - 1
+                : idx === safeActiveIndex + 2 || idx === safeActiveIndex + 3 || idx === safeActiveIndex - 1
                   ? 'metadata'
                   : 'none';
           const filterCss = getStoryLookCss(post.visualMeta?.look);
