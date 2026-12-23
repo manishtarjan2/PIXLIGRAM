@@ -900,6 +900,7 @@ app.get('/api/v1/packages', async (_req: Request, res: Response) => {
 
 // Reconcile atomic media_assets rows from MongoDB Atlas so parallel serverless uploads never overwrite each other
 const lastMediaReconcileAt = new Map<string, number>();
+let seededMediaToMongo = false;
 
 async function reconcileEventMediaFromMongo(eventId?: string, force = false): Promise<void> {
   const scopeKey = eventId || '__all__';
@@ -936,19 +937,19 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
     })();
   }
 
-  if (!cloudDocs.length) return;
-
-  const localRows = (eventId
-    ? db.prepare('SELECT id, folder_name, original_filename, stream_preview_key FROM media_assets WHERE event_id = ?').all(eventId)
-    : db.prepare('SELECT id, folder_name, original_filename, stream_preview_key FROM media_assets').all()) as any[];
+  const localFullRows = (eventId
+    ? db.prepare('SELECT * FROM media_assets WHERE event_id = ?').all(eventId)
+    : db.prepare('SELECT * FROM media_assets').all()) as any[];
   const localMap = new Map<string, any>();
-  for (const r of localRows) localMap.set(r.id, r);
+  for (const r of localFullRows) localMap.set(r.id, r);
 
+  const cloudIdSet = new Set<string>();
   const toUpsert: any[] = [];
   const toDeleteIds: string[] = [];
 
   for (const doc of cloudDocs) {
     if (!doc?.id) continue;
+    cloudIdSet.add(doc.id);
     const local = localMap.get(doc.id);
     if (doc.deleted) {
       if (local) toDeleteIds.push(doc.id);
@@ -961,6 +962,15 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
       (local.stream_preview_key || null) !== (doc.stream_preview_key || null)
     ) {
       toUpsert.push(doc);
+    }
+  }
+
+  // Ensure any pre-existing SQLite media assets not yet in MongoDB are backfilled cleanly so old data stays visible alongside new uploads
+  if (!eventId && !seededMediaToMongo) {
+    seededMediaToMongo = true;
+    const missingInCloud = localFullRows.filter(r => r?.id && !cloudIdSet.has(r.id));
+    if (missingInCloud.length > 0) {
+      await upsertMediaAssetsToMongo(missingInCloud);
     }
   }
 

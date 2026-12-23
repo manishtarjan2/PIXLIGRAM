@@ -46,7 +46,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [downloadProgressText, setDownloadProgressText] = useState('');
   const [showPaymentModal, setShowPaymentModal] = useState<any>(null);
   const [showBatchPaymentItems, setShowBatchPaymentItems] = useState<any[] | null>(null);
-  const [visibleGuestCount, setVisibleGuestCount] = useState(36);
+  const [visibleGuestCount, setVisibleGuestCount] = useState(120);
 
   const stopCameraScanner = () => {
     if (qrStreamRef.current) {

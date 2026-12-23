@@ -145,7 +145,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [skipDuplicatesOnUpload, setSkipDuplicatesOnUpload] = useState<boolean>(true);
   const [compressVideosOnUpload, setCompressVideosOnUpload] = useState<boolean>(true);
   const [isBatchOperating, setIsBatchOperating] = useState<boolean>(false);
-  const [visibleWorkspaceCount, setVisibleWorkspaceCount] = useState(36);
+  const [visibleWorkspaceCount, setVisibleWorkspaceCount] = useState(120);
 
   const isPhotographer = user?.role === 'photographer';
 
@@ -523,16 +523,17 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         },
         signal: controller.signal
       });
-      const skipNote = result.skippedCount > 0 ? ` • Skipped ${result.skippedCount} already uploaded` : '';
+      const skipNote = result.skippedCount > 0 ? ` • Skipped ${result.skippedCount} duplicate(s)` : '';
       if (result.failedCount > 0) {
         const errHint = result.errors?.[0] ? ` (${result.errors[0]})` : '';
-        showToast(`Uploaded ${result.uploadedCount} file(s)${skipNote}; ${result.failedCount} failed${errHint}`, 'error');
+        showToast(`Uploaded ${result.uploadedCount} new file(s)${skipNote}; ${result.failedCount} failed${errHint} • All existing & new media kept`, 'error');
       } else if (result.uploadedCount === 0 && result.skippedCount > 0) {
-        showToast(`All ${result.skippedCount} file(s) are already uploaded in "${folder}"!`);
+        showToast(`Skipped ${result.skippedCount} duplicate file(s) already in "${folder}" — switch to "Upload Anyway (Keep Both)" to upload duplicates too.`);
       } else {
-        showToast(`Successfully uploaded ${result.uploadedCount} file(s) to "${folder}"${skipNote}!`);
+        showToast(`Uploaded ${result.uploadedCount} file(s) to "${folder}"${skipNote} — showing all old & new media!`);
       }
       setUploadFiles([]);
+      setVisibleWorkspaceCount(c => Math.max(c, eventMediaList.length + (result.uploadedCount || 0) + 40));
       await Promise.all([
         fetchMediaForEvent(eventId),
         fetchEvents(),
@@ -693,7 +694,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
   const openEventWorkspace = (evt: any, openEditDirectly = false) => {
     setSelectedEventWorkspace(evt);
-    setVisibleWorkspaceCount(60);
+    setVisibleWorkspaceCount(120);
     setWorkspaceFolder('All');
     setWorkspaceUploadFolder('All');
     setSelectedMediaIds([]);
@@ -1710,15 +1711,30 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                           />
                           <span>Compress videos</span>
                         </label>
-                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={skipDuplicatesOnUpload}
-                            onChange={e => setSkipDuplicatesOnUpload(e.target.checked)}
-                            className="accent-cyan-400 rounded"
-                          />
-                          <span>Skip existing (Resume)</span>
-                        </label>
+                        <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setSkipDuplicatesOnUpload(true)}
+                            className={`px-2.5 py-1 rounded-lg font-bold transition-all ${skipDuplicatesOnUpload
+                              ? 'bg-cyan-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                              }`}
+                            title="Skip files whose filename already exists in this folder (keeps all existing files)"
+                          >
+                            Skip Same Files
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSkipDuplicatesOnUpload(false)}
+                            className={`px-2.5 py-1 rounded-lg font-bold transition-all ${!skipDuplicatesOnUpload
+                              ? 'bg-emerald-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                              }`}
+                            title="Upload even if filename matches — keeps both old and new files in gallery"
+                          >
+                            Upload Anyway (Keep Both)
+                          </button>
+                        </div>
                       </>
                     )}
                     {!isUploading && (
@@ -1747,6 +1763,12 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                     </button>
                   </div>
                 </div>
+
+                <p className="text-[11px] text-slate-300">
+                  {skipDuplicatesOnUpload
+                    ? 'Skip Same Files active: existing files stay in your gallery & duplicates are skipped; new files append alongside old media.'
+                    : 'Upload Anyway active: all selected files upload and both old & new photos remain visible together in your gallery.'}
+                </p>
 
                 {/* Queued File Preview Pills */}
                 {!isUploading && (
@@ -2652,27 +2674,58 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
               </div>
 
               {uploadFiles.length > 0 && (
-                <div className="p-3 rounded-xl bg-cyan-950/40 border border-cyan-800/60 space-y-2">
-                  <div className="flex items-center justify-between">
+                <div className="p-3 rounded-xl bg-cyan-950/40 border border-cyan-800/60 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs text-cyan-300 font-semibold">
                       📎 {uploadFiles.length} file(s) queued ({formatFileSize(uploadFiles.reduce((s, f) => s + f.size, 0))})
                     </span>
-                    <button
-                      type="submit"
-                      disabled={isUploading}
-                      className="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-xs hover:brightness-110 disabled:opacity-50 transition-all flex items-center gap-2"
-                    >
-                      {isUploading ? (
-                        <>
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Uploading ({uploadProgress?.percent || 0}%)...
-                        </>
-                      ) : (
-                        <>
-                          <UploadCloud className="w-3.5 h-3.5" /> Start Instant Upload
-                        </>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!isUploading && (
+                        <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setSkipDuplicatesOnUpload(true)}
+                            className={`px-2.5 py-1 rounded-lg font-bold transition-all ${skipDuplicatesOnUpload
+                              ? 'bg-cyan-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                              }`}
+                          >
+                            Skip Same Files
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSkipDuplicatesOnUpload(false)}
+                            className={`px-2.5 py-1 rounded-lg font-bold transition-all ${!skipDuplicatesOnUpload
+                              ? 'bg-emerald-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                              }`}
+                          >
+                            Upload Anyway (Keep Both)
+                          </button>
+                        </div>
                       )}
-                    </button>
+                      <button
+                        type="submit"
+                        disabled={isUploading}
+                        className="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold text-xs hover:brightness-110 disabled:opacity-50 transition-all flex items-center gap-2"
+                      >
+                        {isUploading ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Uploading ({uploadProgress?.percent || 0}%)...
+                          </>
+                        ) : (
+                          <>
+                            <UploadCloud className="w-3.5 h-3.5" /> Start Instant Upload
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
+                  <p className="text-[11px] text-slate-300">
+                    {skipDuplicatesOnUpload
+                      ? 'Skip Same Files active: existing files are kept & skipped; new files are added alongside all old media.'
+                      : 'Upload Anyway active: all selected files upload and both old & new photos remain visible together.'}
+                  </p>
                   {isUploading && uploadProgress && (
                     <div className="space-y-1">
                       <div className="flex justify-between text-[11px] text-slate-300">

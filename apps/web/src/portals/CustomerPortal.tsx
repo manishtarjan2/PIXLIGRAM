@@ -64,7 +64,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [respondingInviteId, setRespondingInviteId] = useState<string | null>(null);
   const [loadingLinkedEvents, setLoadingLinkedEvents] = useState(false);
   const [loadingGalleryMedia, setLoadingGalleryMedia] = useState(false);
-  const [visibleGalleryCount, setVisibleGalleryCount] = useState(36);
+  const [visibleGalleryCount, setVisibleGalleryCount] = useState(120);
   const [linkingEvent, setLinkingEvent] = useState(false);
   const [media, setMedia] = useState<any[]>([]);
   const [shares, setShares] = useState<any[]>([]);
