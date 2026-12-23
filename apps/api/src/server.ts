@@ -3388,12 +3388,28 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   res.json(items);
 });
 
+const FACE_INDEX_VERSION = 2;
+
+function isCurrentFaceIndex(raw?: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && !Array.isArray(parsed) && Number(parsed.v) === FACE_INDEX_VERSION);
+  } catch {
+    return false;
+  }
+}
+
 function parseFaceDescriptors(raw?: string | null): number[][] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).faces)
+        ? (parsed as any).faces
+        : [];
+    return list.filter(
       (vec: unknown): vec is number[] =>
         Array.isArray(vec) && vec.length >= 64 && vec.every(v => typeof v === 'number' && Number.isFinite(v))
     );
@@ -3445,7 +3461,7 @@ async function persistMediaFaceDescriptors(
     if (!mediaId) continue;
     if (!checkStmt.get(mediaId, eventId)) continue;
     const descriptors = sanitizeFaceDescriptors((item as any)?.descriptors);
-    normalized.push({ mediaId, json: JSON.stringify(descriptors) });
+    normalized.push({ mediaId, json: JSON.stringify({ v: FACE_INDEX_VERSION, faces: descriptors }) });
   }
   if (normalized.length === 0) return 0;
 
@@ -3483,10 +3499,10 @@ app.get('/api/v1/events/:id/face-index', authMiddleware, requireRole('photograph
 
   res.json({
     totalPhotos: rows.length,
-    indexedCount: rows.filter(r => r.face_descriptors !== null && r.face_descriptors !== undefined).length,
+    indexedCount: rows.filter(r => isCurrentFaceIndex(r.face_descriptors)).length,
     items: rows.map(r => ({
       mediaId: r.id,
-      hasFaceIndex: r.face_descriptors !== null && r.face_descriptors !== undefined,
+      hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
       descriptors: parseFaceDescriptors(r.face_descriptors)
     }))
   });
@@ -4241,10 +4257,10 @@ app.get('/api/v1/guest/access/:token/face-index', async (req: Request, res: Resp
     samePersonPrice: PaymentService.getDefaultDownloadPrice(),
     otherPersonPrice: PaymentService.getOtherPersonDownloadPrice(),
     totalPhotos: rows.length,
-    indexedCount: rows.filter(r => r.face_descriptors !== null && r.face_descriptors !== undefined).length,
+    indexedCount: rows.filter(r => isCurrentFaceIndex(r.face_descriptors)).length,
     items: rows.map(r => ({
       id: r.id,
-      hasFaceIndex: r.face_descriptors !== null && r.face_descriptors !== undefined,
+      hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
       descriptors: parseFaceDescriptors(r.face_descriptors)
     }))
   });
@@ -4267,8 +4283,13 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
   if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(403).json({ error: 'This guest link has expired' });
   if (share.event_status === 'suspended') return res.status(403).json({ error: 'This event gallery has been suspended.' });
 
-  const cleanSelfie = sanitizeFaceDescriptors([req.body?.selfieDescriptor])[0];
-  if (!cleanSelfie) {
+  const rawSelfieList = Array.isArray(req.body?.selfieDescriptors) && req.body.selfieDescriptors.length > 0
+    ? req.body.selfieDescriptors
+    : req.body?.selfieDescriptor
+      ? [req.body.selfieDescriptor]
+      : [];
+  const selfieVectors = sanitizeFaceDescriptors(rawSelfieList).slice(0, 3);
+  if (selfieVectors.length === 0) {
     return res.status(400).json({ error: 'A valid face selfie descriptor is required to scan your photos.' });
   }
 
@@ -4284,7 +4305,7 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
   }
 
   const thresholdRaw = Number(req.body?.threshold);
-  const threshold = Number.isFinite(thresholdRaw) ? Math.min(0.62, Math.max(0.42, thresholdRaw)) : 0.56;
+  const threshold = Number.isFinite(thresholdRaw) ? Math.min(0.54, Math.max(0.38, thresholdRaw)) : 0.46;
 
   const photos = db.prepare(`
     SELECT id, face_descriptors
@@ -4292,7 +4313,7 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
     WHERE event_id = ? AND processing_status = 'ready' AND type = 'photo'
   `).all(share.event_id) as Array<{ id: string; face_descriptors?: string | null }>;
 
-  const matchedMediaIds: string[] = [];
+  const matchedPairs: Array<{ id: string; dist: number }> = [];
   const matchDistances: Record<string, number> = {};
 
   for (const photo of photos) {
@@ -4300,14 +4321,20 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
     if (faceVecs.length === 0) continue;
     let bestDist = Number.POSITIVE_INFINITY;
     for (const faceVec of faceVecs) {
-      const d = computeEuclideanDistance(cleanSelfie, faceVec);
-      if (d < bestDist) bestDist = d;
+      for (const selfieVec of selfieVectors) {
+        const d = computeEuclideanDistance(selfieVec, faceVec);
+        if (d < bestDist) bestDist = d;
+      }
     }
     if (bestDist <= threshold) {
-      matchedMediaIds.push(photo.id);
-      matchDistances[photo.id] = Math.round(bestDist * 1000) / 1000;
+      const roundedDist = Math.round(bestDist * 1000) / 1000;
+      matchedPairs.push({ id: photo.id, dist: roundedDist });
+      matchDistances[photo.id] = roundedDist;
     }
   }
+
+  matchedPairs.sort((a, b) => a.dist - b.dist);
+  const matchedMediaIds = matchedPairs.map(p => p.id);
 
   const faceMatchToken = generateFaceMatchToken({
     guestToken: tokenParam,

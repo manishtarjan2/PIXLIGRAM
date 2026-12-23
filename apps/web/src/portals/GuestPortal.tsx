@@ -21,7 +21,7 @@ import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { LazyLoadSentinel } from '../components/SkeletonLoaders';
-import { extractAllFaceDescriptors, extractSingleFaceDescriptor, loadFaceModels } from '../utils/faceMatcher';
+import { extractAllFaceDescriptors, extractSingleFaceDescriptors, loadFaceModels } from '../utils/faceMatcher';
 
 export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenEventCode, onOpenSocialTarget }: any) {
   const [tokenInput, setTokenInput] = useState(initialToken);
@@ -53,6 +53,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [activeGuestToken, setActiveGuestToken] = useState<string>('');
   const [faceMatchToken, setFaceMatchToken] = useState<string | null>(null);
   const [matchedMediaIds, setMatchedMediaIds] = useState<string[]>([]);
+  const [matchDistances, setMatchDistances] = useState<Record<string, number>>({});
   const [faceFilterTab, setFaceFilterTab] = useState<'all' | 'mine' | 'others'>('all');
   const [showFaceModal, setShowFaceModal] = useState(false);
   const [faceScanTab, setFaceScanTab] = useState<'camera' | 'upload'>('camera');
@@ -295,11 +296,13 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           if (parsedFace?.faceMatchToken && Array.isArray(parsedFace?.matchedMediaIds)) {
             setFaceMatchToken(parsedFace.faceMatchToken);
             setMatchedMediaIds(parsedFace.matchedMediaIds);
+            setMatchDistances(parsedFace.matchDistances && typeof parsedFace.matchDistances === 'object' ? parsedFace.matchDistances : {});
             setSelfiePreviewUrl(parsedFace.selfiePreviewUrl || null);
-            setFaceFilterTab(parsedFace.matchedMediaIds.length > 0 ? 'mine' : 'all');
+            setFaceFilterTab('mine');
           } else {
             setFaceMatchToken(null);
             setMatchedMediaIds([]);
+            setMatchDistances({});
             setFaceFilterTab('all');
           }
         } else {
@@ -566,18 +569,25 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const myPhotosCount = enrichedGuestItems.filter((i: any) => i.isMyPhoto).length;
   const otherPhotosCount = enrichedGuestItems.length - myPhotosCount;
 
-  const filteredItems = enrichedGuestItems.filter((item: any) => {
-    if (hasFaceVerification) {
-      if (faceFilterTab === 'mine' && !item.isMyPhoto) return false;
-      if (faceFilterTab === 'others' && item.isMyPhoto) return false;
-    }
-    const matchesSearch = item.name.toLowerCase().includes(guestSearch.toLowerCase());
-    if (!matchesSearch) return false;
-    const matchesFolder = guestCategory === 'all' || (item.folder_name || 'All') === guestCategory;
-    if (!matchesFolder) return false;
-    if (guestMediaType !== 'all' && item.type !== guestMediaType) return false;
-    return true;
-  });
+  const filteredItems = enrichedGuestItems
+    .filter((item: any) => {
+      if (hasFaceVerification) {
+        if (faceFilterTab === 'mine' && !item.isMyPhoto) return false;
+        if (faceFilterTab === 'others' && item.isMyPhoto) return false;
+      }
+      const matchesSearch = item.name.toLowerCase().includes(guestSearch.toLowerCase());
+      if (!matchesSearch) return false;
+      const matchesFolder = guestCategory === 'all' || (item.folder_name || 'All') === guestCategory;
+      if (!matchesFolder) return false;
+      if (guestMediaType !== 'all' && item.type !== guestMediaType) return false;
+      return true;
+    })
+    .sort((a: any, b: any) => {
+      if (hasFaceVerification && faceFilterTab === 'mine') {
+        return (matchDistances[a.id] ?? 9) - (matchDistances[b.id] ?? 9);
+      }
+      return 0;
+    });
 
   useEffect(() => {
     if (!faceCameraOpen) return;
@@ -621,8 +631,8 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       await loadFaceModels();
 
       setFaceScanStage('selfie');
-      const selfieDescriptor = await extractSingleFaceDescriptor(source);
-      if (!selfieDescriptor) {
+      const selfieDescriptors = await extractSingleFaceDescriptors(source);
+      if (!selfieDescriptors.length) {
         throw new Error('Could not detect a clear face in your selfie. Try better lighting or a front-facing photo.');
       }
 
@@ -633,16 +643,18 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
 
       const pendingItems = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
-      const urlById = new Map<string, string>();
+      const itemById = new Map<string, any>();
       for (const gi of guestData?.items || []) {
-        const u = gi.thumbnailUrl || gi.previewUrl || gi.directThumbnailUrl;
-        if (u) urlById.set(gi.id, u);
+        itemById.set(gi.id, gi);
       }
 
       const newDescriptors: Array<{ mediaId: string; descriptors: number[][] }> = [];
       if (pendingItems.length > 0) {
         setFaceScanStage('indexing');
-        const queue = pendingItems.filter((it: any) => urlById.has(it.id));
+        const queue = pendingItems.filter((it: any) => {
+          const gi = itemById.get(it.id);
+          return Boolean(gi?.thumbnailUrl || gi?.previewUrl || gi?.directThumbnailUrl);
+        });
         let done = 0;
         setFaceScanProgress({ done: 0, total: queue.length });
 
@@ -650,9 +662,14 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           while (queue.length > 0) {
             const next = queue.shift();
             if (!next) break;
-            const imgUrl = urlById.get(next.id)!;
+            const gi = itemById.get(next.id);
+            const thumbUrl = gi?.thumbnailUrl || gi?.directThumbnailUrl || gi?.previewUrl;
+            const previewFallback = gi?.previewUrl || gi?.directPreviewUrl;
             try {
-              const descriptors = await extractAllFaceDescriptors(imgUrl);
+              let descriptors = await extractAllFaceDescriptors(thumbUrl);
+              if (descriptors.length === 0 && previewFallback && previewFallback !== thumbUrl) {
+                descriptors = await extractAllFaceDescriptors(previewFallback);
+              }
               newDescriptors.push({ mediaId: next.id, descriptors });
             } catch {
               // Skip unreadable image so we don't mark it permanently empty
@@ -670,7 +687,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          selfieDescriptor,
+          selfieDescriptors,
           newDescriptors
         })
       });
@@ -678,10 +695,13 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       if (!matchRes.ok) throw new Error(matchData.error || 'Face matching failed');
 
       const matchedIds: string[] = Array.isArray(matchData.matchedMediaIds) ? matchData.matchedMediaIds : [];
+      const distancesMap: Record<string, number> =
+        matchData.matchDistances && typeof matchData.matchDistances === 'object' ? matchData.matchDistances : {};
       setFaceMatchToken(matchData.faceMatchToken || null);
       setMatchedMediaIds(matchedIds);
+      setMatchDistances(distancesMap);
       setFaceScanStage('done');
-      setFaceFilterTab(matchedIds.length > 0 ? 'mine' : 'all');
+      setFaceFilterTab('mine');
 
       try {
         sessionStorage.setItem(
@@ -689,6 +709,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           JSON.stringify({
             faceMatchToken: matchData.faceMatchToken,
             matchedMediaIds: matchedIds,
+            matchDistances: distancesMap,
             selfiePreviewUrl: previewDataUrl || selfiePreviewUrl || null
           })
         );
@@ -1218,10 +1239,41 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
 
       {/* 3. Guest Media Grid */}
       {filteredItems.length === 0 ? (
-        <div className="p-12 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-2">
+        <div className="p-12 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-3">
           <Camera className="w-10 h-10 text-slate-600 mx-auto" />
-          <p className="text-sm font-bold text-white">No permitted media items found</p>
-          <p className="text-xs text-slate-400">Try selecting another category or check permissions with the event host.</p>
+          <p className="text-sm font-bold text-white">
+            {hasFaceVerification && faceFilterTab === 'mine'
+              ? 'No photos matched your selfie'
+              : 'No permitted media items found'}
+          </p>
+          <p className="text-xs text-slate-400">
+            {hasFaceVerification && faceFilterTab === 'mine'
+              ? 'Try scanning a clearer front-facing selfie, or switch tabs to browse other people\'s photos.'
+              : 'Try selecting another category or check permissions with the event host.'}
+          </p>
+          {hasFaceVerification && faceFilterTab === 'mine' && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setFaceScanError('');
+                  setFaceScanStage('idle');
+                  setShowFaceModal(true);
+                  void loadFaceModels().catch(() => { });
+                }}
+                className="px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 text-xs font-bold"
+              >
+                Rescan Face
+              </button>
+              <button
+                type="button"
+                onClick={() => setFaceFilterTab('all')}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-200 text-xs font-bold"
+              >
+                Show All Event Media
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <>

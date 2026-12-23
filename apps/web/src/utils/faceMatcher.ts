@@ -22,8 +22,8 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
     const faceapi = await getFaceApi();
     const loadCore = async (uri: string) => {
       await Promise.all([
-        faceapi.nets.tinyFaceDetector.loadFromUri(uri),
-        faceapi.nets.faceLandmark68TinyNet.loadFromUri(uri),
+        faceapi.nets.ssdMobilenetv1.loadFromUri(uri),
+        faceapi.nets.faceLandmark68Net.loadFromUri(uri),
         faceapi.nets.faceRecognitionNet.loadFromUri(uri)
       ]);
     };
@@ -46,11 +46,11 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
   }
 }
 
-async function ensureSsdDetector(faceapi: FaceApiModule): Promise<void> {
+async function ensureTinyDetector(faceapi: FaceApiModule): Promise<void> {
   if (!ssdLoadedPromise) {
-    ssdLoadedPromise = faceapi.nets.ssdMobilenetv1
+    ssdLoadedPromise = faceapi.nets.tinyFaceDetector
       .loadFromUri(activeModelUri)
-      .catch(() => faceapi.nets.ssdMobilenetv1.loadFromUri(CDN_MODEL_URI))
+      .catch(() => faceapi.nets.tinyFaceDetector.loadFromUri(CDN_MODEL_URI))
       .then(() => undefined);
   }
   return ssdLoadedPromise;
@@ -126,54 +126,89 @@ function normalizeToCanvas(
   return canvas;
 }
 
+function flipCanvasHorizontally(src: HTMLCanvasElement): HTMLCanvasElement {
+  const out = document.createElement('canvas');
+  out.width = src.width;
+  out.height = src.height;
+  const ctx = out.getContext('2d');
+  if (ctx) {
+    ctx.translate(out.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(src, 0, 0);
+  }
+  return out;
+}
+
 export async function extractAllFaceDescriptors(
   source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
 ): Promise<number[][]> {
   const faceapi = await loadFaceModels();
   const el = typeof source === 'string' ? await loadImageElement(source) : source;
-  const canvas = normalizeToCanvas(el, 512);
+  const canvas = normalizeToCanvas(el, 900);
 
   const detections = await faceapi
-    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.36 }))
-    .withFaceLandmarks(true)
+    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.45, maxResults: 35 }))
+    .withFaceLandmarks(false)
     .withFaceDescriptors();
 
-  return detections.map(d => roundDescriptor(d.descriptor));
+  // Drop ultra-tiny/noisy bounding boxes that produce random false matches
+  const valid = detections.filter(
+    d => d.detection.score >= 0.46 && d.detection.box.width >= 26 && d.detection.box.height >= 26
+  );
+
+  return valid.map(d => roundDescriptor(d.descriptor));
+}
+
+export async function extractSingleFaceDescriptors(
+  source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+): Promise<number[][]> {
+  const faceapi = await loadFaceModels();
+  const el = typeof source === 'string' ? await loadImageElement(source) : source;
+  const canvas = normalizeToCanvas(el, 720);
+
+  const detectBest = async (targetCanvas: HTMLCanvasElement) => {
+    let dets = await faceapi
+      .detectAllFaces(targetCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.42, maxResults: 10 }))
+      .withFaceLandmarks(false)
+      .withFaceDescriptors();
+
+    if (dets.length === 0) {
+      await ensureTinyDetector(faceapi);
+      dets = await faceapi
+        .detectAllFaces(targetCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.35 }))
+        .withFaceLandmarks(false)
+        .withFaceDescriptors();
+    }
+    if (dets.length === 0) return null;
+
+    let best = dets[0];
+    let bestScore = best.detection.box.width * best.detection.box.height;
+    for (let i = 1; i < dets.length; i++) {
+      const area = dets[i].detection.box.width * dets[i].detection.box.height;
+      if (area > bestScore) {
+        best = dets[i];
+        bestScore = area;
+      }
+    }
+    return roundDescriptor(best.descriptor);
+  };
+
+  const primary = await detectBest(canvas);
+  if (!primary) return [];
+
+  const out: number[][] = [primary];
+  try {
+    const mirrored = await detectBest(flipCanvasHorizontally(canvas));
+    if (mirrored) out.push(mirrored);
+  } catch { }
+  return out;
 }
 
 export async function extractSingleFaceDescriptor(
   source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
 ): Promise<number[] | null> {
-  const faceapi = await loadFaceModels();
-  const el = typeof source === 'string' ? await loadImageElement(source) : source;
-  const canvas = normalizeToCanvas(el, 640);
-
-  let detections = await faceapi
-    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.3 }))
-    .withFaceLandmarks(true)
-    .withFaceDescriptors();
-
-  if (detections.length === 0) {
-    await ensureSsdDetector(faceapi);
-    detections = await faceapi
-      .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.38, maxResults: 10 }))
-      .withFaceLandmarks(true)
-      .withFaceDescriptors();
-  }
-
-  if (detections.length === 0) return null;
-
-  // Prefer the most prominent face in the frame
-  let best = detections[0];
-  let bestArea = best.detection.box.width * best.detection.box.height;
-  for (let i = 1; i < detections.length; i++) {
-    const area = detections[i].detection.box.width * detections[i].detection.box.height;
-    if (area > bestArea) {
-      best = detections[i];
-      bestArea = area;
-    }
-  }
-  return roundDescriptor(best.descriptor);
+  const list = await extractSingleFaceDescriptors(source);
+  return list[0] || null;
 }
 
 export interface PersonCluster {
@@ -187,7 +222,7 @@ export interface PersonCluster {
 
 export function clusterFacesByPerson(
   entries: Array<{ mediaId: string; descriptors: number[][] }>,
-  threshold = 0.54
+  threshold = 0.46
 ): PersonCluster[] {
   const clusters: Array<{
     centroid: number[];

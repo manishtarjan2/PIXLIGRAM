@@ -730,15 +730,17 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
 
       const pending = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
-      const urlById = new Map<string, string>();
+      const mediaById = new Map<string, any>();
       for (const m of eventMediaList) {
-        const u = m.thumbnailUrl || m.previewUrl || m.directThumbnailUrl;
-        if (u) urlById.set(m.id, u);
+        mediaById.set(m.id, m);
       }
 
       if (pending.length > 0) {
         await loadFaceModels();
-        const queue = pending.filter((it: any) => urlById.has(it.mediaId));
+        const queue = pending.filter((it: any) => {
+          const m = mediaById.get(it.mediaId);
+          return Boolean(m?.thumbnailUrl || m?.previewUrl || m?.directThumbnailUrl);
+        });
         const newEntries: Array<{ mediaId: string; descriptors: number[][] }> = [];
         let done = 0;
         setFaceIndexProgress({ done: 0, total: queue.length });
@@ -747,9 +749,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
           while (queue.length > 0) {
             const next = queue.shift();
             if (!next) break;
-            const imgUrl = urlById.get(next.mediaId)!;
+            const m = mediaById.get(next.mediaId);
+            const thumbUrl = m?.thumbnailUrl || m?.directThumbnailUrl || m?.previewUrl;
+            const previewFallback = m?.previewUrl || m?.directPreviewUrl;
             try {
-              const descriptors = await extractAllFaceDescriptors(imgUrl);
+              let descriptors = await extractAllFaceDescriptors(thumbUrl);
+              if (descriptors.length === 0 && previewFallback && previewFallback !== thumbUrl) {
+                descriptors = await extractAllFaceDescriptors(previewFallback);
+              }
               newEntries.push({ mediaId: next.mediaId, descriptors });
             } catch { }
             done += 1;
