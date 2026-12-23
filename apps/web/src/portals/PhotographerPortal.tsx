@@ -134,13 +134,16 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const fetchEvents = async () => {
     if (events.length === 0) setLoadingEvents(true);
     try {
-      const res = await fetch('/api/v1/photographer/events', {
+      const res = await fetch(`/api/v1/photographer/events?_t=${Date.now()}`, {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store'
       });
       if (res.ok) {
         const data = await res.json();
         setEvents(data);
+        if (Array.isArray(data)) {
+          setSelectedEventWorkspace((prev: any) => (prev ? data.find((e: any) => e.id === prev.id) || prev : null));
+        }
       }
     } catch (e) {
       console.error(e);
@@ -164,8 +167,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
   const fetchStats = async () => {
     try {
-      const res = await fetch('/api/v1/photographer/stats', {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await fetch(`/api/v1/photographer/stats?_t=${Date.now()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
       });
       if (res.ok) setStats(await res.json());
     } catch (e) { }
@@ -409,10 +413,15 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const fetchMediaForEvent = async (eventId: string) => {
     setLoadingMedia(true);
     try {
-      const res = await fetch(`/api/v1/events/${eventId}/media`);
+      const res = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media?fresh=1&_t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined
+      });
       if (res.ok) {
         const data = await res.json();
-        setEventMediaList(data);
+        if (Array.isArray(data)) {
+          setEventMediaList(data);
+        }
       }
     } catch (e) {
       console.error(e);
@@ -485,9 +494,11 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         showToast(`Successfully uploaded ${result.uploadedCount} file(s) to "${folder}"${skipNote}!`);
       }
       setUploadFiles([]);
-      fetchMediaForEvent(eventId);
-      fetchEvents();
-      fetchStats();
+      await Promise.all([
+        fetchMediaForEvent(eventId),
+        fetchEvents(),
+        fetchStats()
+      ]);
     } catch (err: any) {
       showToast(err.message || 'Upload failed', 'error');
     } finally {
@@ -514,11 +525,15 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to delete media');
+      setEventMediaList(prev => prev.filter(m => m.id !== mediaId));
+      setSelectedMediaIds(prev => prev.filter(id => id !== mediaId));
       showToast('Media removed successfully');
       if (lightboxMedia?.id === mediaId) setLightboxMedia(null);
-      fetchMediaForEvent(targetEventId);
-      fetchEvents();
-      fetchStats();
+      await Promise.all([
+        fetchMediaForEvent(targetEventId),
+        fetchEvents(),
+        fetchStats()
+      ]);
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -639,6 +654,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
   const openEventWorkspace = (evt: any, openEditDirectly = false) => {
     setSelectedEventWorkspace(evt);
+    setVisibleWorkspaceCount(60);
     setWorkspaceFolder('All');
     setWorkspaceUploadFolder('All');
     setSelectedMediaIds([]);
@@ -721,9 +737,11 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const handleBatchDelete = async () => {
     if (!selectedEventWorkspace || selectedMediaIds.length === 0) return;
     if (!window.confirm(`Are you sure you want to permanently delete ${selectedMediaIds.length} selected photos?`)) return;
+    const idsToDelete = new Set(selectedMediaIds);
+    const targetEventId = selectedEventWorkspace.id;
     setIsBatchOperating(true);
     try {
-      const res = await fetch(`/api/v1/photographer/events/${selectedEventWorkspace.id}/media/batch-delete`, {
+      const res = await fetch(`/api/v1/photographer/events/${targetEventId}/media/batch-delete`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -735,11 +753,14 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to delete photos');
-      showToast(`Permanently deleted ${data.deletedCount} photos`);
+      setEventMediaList(prev => prev.filter(m => !idsToDelete.has(m.id)));
       setSelectedMediaIds([]);
-      fetchMediaForEvent(selectedEventWorkspace.id);
-      fetchEvents();
-      fetchStats();
+      showToast(`Permanently deleted ${data.deletedCount} photos`);
+      await Promise.all([
+        fetchMediaForEvent(targetEventId),
+        fetchEvents(),
+        fetchStats()
+      ]);
     } catch (err: any) {
       showToast(err.message, 'error');
     } finally {
@@ -2677,8 +2698,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                         <p className="text-slate-500">{(m.size / (1024 * 1024)).toFixed(2)} MB • {m.type}</p>
                       </div>
                       <button
+                        type="button"
                         onClick={() => handleDeleteMedia(m.id)}
-                        className="absolute top-1.5 right-1.5 p-1 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-700/60 text-red-300 opacity-0 group-hover:opacity-100 transition-opacity"
+                        className="absolute top-1.5 right-1.5 p-1.5 sm:p-1 rounded-lg bg-red-950/85 hover:bg-red-900 border border-red-700/60 text-red-300 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                         title="Delete photo"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

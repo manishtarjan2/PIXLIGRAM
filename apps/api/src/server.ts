@@ -998,9 +998,33 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
   })();
 }
 
+async function invalidateEventMediaState(eventId: string, deletedThumbKeys: Array<string | null | undefined> = []): Promise<void> {
+  if (eventId && deletedThumbKeys.length > 0) {
+    const thumbSet = new Set(deletedThumbKeys.filter(Boolean).map(k => String(k)));
+    if (thumbSet.size > 0) {
+      const evRow = db.prepare('SELECT id, public_event_code, photographer_id, title, event_date, type, venue, status, cover_thumbnail_key FROM events WHERE id = ?').get(eventId) as any;
+      if (evRow?.cover_thumbnail_key && thumbSet.has(evRow.cover_thumbnail_key)) {
+        db.prepare('UPDATE events SET cover_thumbnail_key = NULL WHERE id = ?').run(eventId);
+        await saveEventCoverToMongo(evRow, null);
+      }
+    }
+  }
+  if (eventId) lastMediaReconcileAt.delete(eventId);
+  lastMediaReconcileAt.delete('__all__');
+  await bumpNamespaceVersion('events');
+  await bumpNamespaceVersion('guest');
+  await flushDbSync();
+}
+
 // Photographer dashboard stats & event management (SRS 4.3)
 app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
-  await reconcileEventMediaFromMongo();
+  await ensureAppReady();
+  await Promise.all([
+    reconcileEventMediaFromMongo(undefined, true),
+    reconcileEventsAndInvitesFromMongo(true),
+    reconcileUsersAndProfilesFromMongo()
+  ]);
+  res.setHeader('Cache-Control', 'no-store');
   const photographerId = req.user!.id;
   const profile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(photographerId) as any;
   const events = db.prepare('SELECT id, status FROM events WHERE photographer_id = ?').all(photographerId);
@@ -1610,7 +1634,7 @@ function computeEventValidity(evt: {
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
   await Promise.all([
-    reconcileEventMediaFromMongo(),
+    reconcileEventMediaFromMongo(undefined, true),
     reconcileEventsAndInvitesFromMongo(true),
     reconcileUsersAndProfilesFromMongo()
   ]);
@@ -2188,6 +2212,7 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
 
 // Update Single Media Item (Rename or Move Folder)
 app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const { eventId, mediaId } = req.params;
   const { folderName, originalFilename } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -2217,13 +2242,13 @@ app.patch('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware,
   params.push(mediaId, eventId);
   db.prepare(`UPDATE media_assets SET ${updates.join(', ')} WHERE id = ? AND event_id = ?`).run(...params);
   await updateMediaAssetsInMongo({ id: mediaId, event_id: eventId }, mongoSet);
-  await bumpNamespaceVersion('events');
-  await bumpNamespaceVersion('guest');
+  await invalidateEventMediaState(eventIdStr);
   res.json({ success: true });
 });
 
 // Delete Media Asset (Studio & Admin)
 app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const { eventId, mediaId } = req.params;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
   if (!event) return res.status(404).json({ error: 'Event not found' });
@@ -2246,14 +2271,14 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
     { scope: 'events', bucket: 'previews', key: media.preview_key },
     { scope: 'events', bucket: 'previews', key: media.stream_preview_key }
   ]);
-  await bumpNamespaceVersion('events');
-  await bumpNamespaceVersion('guest');
+  await invalidateEventMediaState(eventIdStr, [media.thumbnail_key]);
 
   res.json({ success: true, message: 'Media item deleted successfully' });
 });
 
 // Batch Move Media to Folder (Studio & Admin)
 app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const { eventId } = req.params;
   const { mediaIds, folderName } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -2274,12 +2299,14 @@ app.patch('/api/v1/photographer/events/:eventId/media/batch-move', authMiddlewar
     }
   })();
   await updateMediaAssetsInMongo({ id: { $in: mediaIds }, event_id: eventId }, { folder_name: cleanFolder });
+  await invalidateEventMediaState(eventIdStr);
 
   res.json({ success: true, count: mediaIds.length, folderName: cleanFolder });
 });
 
 // Batch Delete Media (Studio & Admin)
 app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const { eventId } = req.params;
   const { mediaIds } = req.body;
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
@@ -2294,12 +2321,14 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
   const eventIdStr = Array.isArray(eventId) ? eventId[0] : String(eventId || '');
   await reconcileEventMediaFromMongo(eventIdStr, true);
   let deletedCount = 0;
+  const deletedThumbKeys: string[] = [];
   const blobRemovals: Array<{ scope: string; bucket: string; key?: string | null }> = [];
   db.transaction(() => {
     for (const mid of mediaIds) {
       const media = db.prepare('SELECT * FROM media_assets WHERE id = ? AND event_id = ?').get(mid, eventId) as any;
       if (media) {
         cleanupMediaFiles(media);
+        if (media.thumbnail_key) deletedThumbKeys.push(String(media.thumbnail_key));
         db.prepare('DELETE FROM media_assets WHERE id = ?').run(mid);
         blobRemovals.push(
           { scope: 'events', bucket: 'originals', key: media.object_key },
@@ -2312,6 +2341,7 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
     }
   })();
   await markMediaAssetsDeletedInMongo({ id: { $in: mediaIds }, event_id: eventId }, blobRemovals);
+  await invalidateEventMediaState(eventIdStr, deletedThumbKeys);
 
   res.json({ success: true, deletedCount });
 });
@@ -2674,6 +2704,7 @@ async function streamEventMediaAsset(
 }
 
 app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
   const event = authorizeEventUpload(req, res, eventId);
   if (!event) return;
@@ -2703,11 +2734,10 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
   const skipDuplicates = req.body.skipDuplicates !== '0';
 
   if (skipDuplicates) {
-    await reconcileEventMediaFromMongo(String(eventId), false);
+    await reconcileEventMediaFromMongo(String(eventId), true);
   }
 
   const existingNameSet = new Set<string>();
-  const existingStemSet = new Set<string>();
   if (skipDuplicates) {
     const existingRows = db.prepare(
       `SELECT original_filename, COALESCE(folder_name, 'All') as folder_name FROM media_assets WHERE event_id = ?`
@@ -2715,9 +2745,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
     const normFolder = targetFolder.toLowerCase();
     for (const r of existingRows) {
       if (String(r.folder_name || 'All').toLowerCase() === normFolder && r.original_filename) {
-        const lower = r.original_filename.toLowerCase();
-        existingNameSet.add(lower);
-        existingStemSet.add(lower.replace(/\.[^.]+$/, ''));
+        existingNameSet.add(r.original_filename.trim().toLowerCase());
       }
     }
   }
@@ -2752,15 +2780,13 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
         const meta = metadataList[fileIndex] || {};
         const effectiveOrigName = String(meta.rawName || file.originalname).trim() || file.originalname;
         const lowerOrigName = effectiveOrigName.toLowerCase();
-        const stemOrigName = lowerOrigName.replace(/\.[^.]+$/, '');
 
-        if (skipDuplicates && (existingNameSet.has(lowerOrigName) || existingStemSet.has(stemOrigName))) {
+        if (skipDuplicates && existingNameSet.has(lowerOrigName)) {
           fs.unlink(file.path, () => { });
           if (posterFile?.path) fs.unlink(posterFile.path, () => { });
           return { original_filename: effectiveOrigName, status: 'skipped' };
         }
         existingNameSet.add(lowerOrigName);
-        existingStemSet.add(stemOrigName);
 
         try {
           const ext = path.extname(effectiveOrigName).toLowerCase() || path.extname(file.originalname).toLowerCase();
@@ -2890,8 +2916,7 @@ app.post('/api/v1/events/:id/upload', authMiddleware, upload.any(), async (req: 
       mongoAssetRows.length > 0 ? upsertMediaAssetsToMongo(mongoAssetRows) : Promise.resolve()
     ]);
   }
-  await bumpNamespaceVersion('events');
-  await bumpNamespaceVersion('guest');
+  await invalidateEventMediaState(eventId);
 
   res.json({
     uploadedCount: results.filter(r => r.status === 'ready').length,
@@ -2962,6 +2987,7 @@ app.post('/api/v1/events/:id/upload-chunk', authMiddleware, upload.single('chunk
 });
 
 app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.single('poster'), async (req: Request, res: Response) => {
+  await ensureAppReady();
   const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
   const event = authorizeEventUpload(req, res, eventId);
   if (!event) {
@@ -2986,11 +3012,10 @@ app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.sing
     }
 
     if (skipDuplicates) {
-      await reconcileEventMediaFromMongo(eventId, false);
-      const { names, stems } = loadExistingFolderNameSets(eventId, targetFolder);
+      await reconcileEventMediaFromMongo(eventId, true);
+      const { names } = loadExistingFolderNameSets(eventId, targetFolder);
       const lower = originalFilename.toLowerCase();
-      const stem = lower.replace(/\.[^.]+$/, '');
-      if (names.has(lower) || stems.has(stem)) {
+      if (names.has(lower)) {
         await deleteMediaChunksFromMongo([objectKey]);
         return res.json({
           uploadedCount: 0,
@@ -3063,6 +3088,7 @@ app.post('/api/v1/events/:id/upload-chunk/complete', authMiddleware, upload.sing
       pendingBlobs.length > 0 ? saveMediaBlobsBulk(pendingBlobs) : Promise.resolve(),
       upsertMediaAssetsToMongo([row])
     ]);
+    await invalidateEventMediaState(eventId);
 
     res.json({
       uploadedCount: 1,
@@ -3197,17 +3223,21 @@ app.get('/api/v1/customer/media/:mediaId/original', async (req: Request, res: Re
 
 // List media for an event (with Redis + L1 fast cache & scoped visibility)
 app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
+  await ensureAppReady();
   const eventId = String(req.params.id || '');
+  const forceFresh = req.query.fresh === '1' || String(req.headers['cache-control'] || '').includes('no-cache');
   const evVer = await getNamespaceVersion('events');
   const cacheKey = `pix:evtmedia:${eventId}:v${evVer}`;
-  const hit = await cacheGetJson(cacheKey);
-  if (hit) {
-    res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=20');
-    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
-    return res.json(hit.data);
+  if (!forceFresh) {
+    const hit = await cacheGetJson(cacheKey);
+    if (hit) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.json(hit.data);
+    }
   }
 
-  await reconcileEventMediaFromMongo(eventId);
+  await reconcileEventMediaFromMongo(eventId, forceFresh);
   const media = db.prepare(`
     SELECT id, event_id, original_filename, type, mime_type, size, width, height,
            COALESCE(duration, 0) as duration,
@@ -3236,9 +3266,9 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
     };
   });
 
-  await cacheSetJson(cacheKey, items, 30);
-  res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=20');
-  res.setHeader('X-Pixlix-Cache', 'MISS');
+  await cacheSetJson(cacheKey, items, 15);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
   res.json(items);
 });
 

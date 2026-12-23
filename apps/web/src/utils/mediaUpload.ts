@@ -556,7 +556,7 @@ export async function uploadMediaQueue(params: {
       phase: 'preparing'
     });
     try {
-      const existingRes = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media`, {
+      const existingRes = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media?fresh=1&_t=${Date.now()}`, {
         cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : undefined
       });
@@ -564,24 +564,22 @@ export async function uploadMediaQueue(params: {
         const existingItems = await existingRes.json();
         if (Array.isArray(existingItems) && existingItems.length > 0) {
           const existingNames = new Set<string>();
-          const existingStems = new Set<string>();
           for (const it of existingItems) {
             const itFolder = String(it.folder_name || 'All').trim().toLowerCase();
             if (itFolder !== normFolder) continue;
             const rawName = String(it.original_filename || '').trim().toLowerCase();
             if (!rawName) continue;
             existingNames.add(rawName);
-            existingStems.add(rawName.replace(/\.[^.]+$/, ''));
           }
           const filtered: File[] = [];
           const seenQueued = new Set<string>();
           for (const f of selectedFiles) {
             const lower = f.name.trim().toLowerCase();
-            const stem = lower.replace(/\.[^.]+$/, '');
-            if (existingNames.has(lower) || existingStems.has(stem) || seenQueued.has(lower)) {
+            const exactSignature = `${lower}::${f.size || 0}::${f.lastModified || 0}`;
+            if (existingNames.has(lower) || seenQueued.has(exactSignature)) {
               skippedCount++;
             } else {
-              seenQueued.add(lower);
+              seenQueued.add(exactSignature);
               filtered.push(f);
             }
           }
@@ -611,9 +609,9 @@ export async function uploadMediaQueue(params: {
   const rawNameMap = new WeakMap<File, string>();
 
   // Instant batch partitioning (zero upfront compression wait):
-  // On Vercel, 3 photos compressed on-the-fly (~1MB each) easily fit <3.5MB payload limit; locally, up to 6 photos/25MB per batch.
-  const maxBatchCount = isRemoteHost ? 3 : 6;
-  const maxRawBatchBytes = isRemoteHost ? 30 * 1024 * 1024 : 25 * 1024 * 1024;
+  // On Vercel, keep <= 2 photos and <= 2.6MB wire size per request to stay safely under 4.5MB body & 10s CPU limits
+  const maxBatchCount = isRemoteHost ? 2 : 6;
+  const maxRawBatchBytes = isRemoteHost ? 20 * 1024 * 1024 : 25 * 1024 * 1024;
   const batches: File[][] = [];
   let photoBatch: File[] = [];
   let photoBatchRawBytes = 0;
@@ -943,16 +941,24 @@ export async function uploadMediaQueue(params: {
         continue;
       }
 
-      // Preserve originals up to 3.1 MB; only lightly optimize larger DSLR photos to fit Vercel request bounds
+      // Preserve originals up to 2.2 MB; compress larger DSLR/phone photos to fit safely under Vercel payload & timeout limits
       const prepared: { file: File; rawSize: number }[] = [];
       for (const f of rawBatch) {
-        if (!isVideoFilename(f.name, f.type) && f.size > 3.1 * 1024 * 1024) {
-          const compressed = await compressImageForUpload(f, {
+        if (!isVideoFilename(f.name, f.type) && f.size > 2.2 * 1024 * 1024) {
+          let compressed = await compressImageForUpload(f, {
             maxEdge: 3840,
-            targetMaxBytes: 3.0 * 1024 * 1024,
-            quality: 0.94,
-            minQuality: 0.84
+            targetMaxBytes: 2.0 * 1024 * 1024,
+            quality: 0.92,
+            minQuality: 0.80
           });
+          if (compressed.size > 2.5 * 1024 * 1024) {
+            compressed = await compressImageForUpload(compressed, {
+              maxEdge: 2400,
+              targetMaxBytes: 1.8 * 1024 * 1024,
+              quality: 0.88,
+              minQuality: 0.74
+            });
+          }
           rawNameMap.set(compressed, f.name);
           prepared.push({ file: compressed, rawSize: f.size });
         } else {
@@ -960,43 +966,73 @@ export async function uploadMediaQueue(params: {
         }
       }
 
-      // Guarantee every wire sub-batch is <= 3.4 MB
+      const sendWithFallbackRetry = async (subFiles: File[], subRawBytes: number, origPerFileRaw: number[]) => {
+        try {
+          await sendSubBatch(workerId, subFiles, subRawBytes);
+        } catch (err: any) {
+          if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
+          activeWorkerRawBytes.delete(workerId);
+          // If a multi-photo batch fails (timeout/413/glitch), retry each photo individually so nothing is silently lost
+          if (subFiles.length > 1) {
+            for (let fi = 0; fi < subFiles.length; fi++) {
+              const single = subFiles[fi];
+              const singleRaw = origPerFileRaw[fi] || single.size || 0;
+              try {
+                await sendSubBatch(workerId, [single], singleRaw);
+              } catch (singleErr: any) {
+                if (signal?.aborted || singleErr?.message === 'Upload cancelled by user') throw singleErr;
+                activeWorkerRawBytes.delete(workerId);
+                await new Promise(r => setTimeout(r, 600));
+                try {
+                  await sendSubBatch(workerId, [single], singleRaw);
+                } catch (finalErr: any) {
+                  if (signal?.aborted || finalErr?.message === 'Upload cancelled by user') throw finalErr;
+                  activeWorkerRawBytes.delete(workerId);
+                  completedRawBytes += singleRaw;
+                  completedFiles += 1;
+                  failedCount += 1;
+                  errors.push(`${rawNameMap.get(single) || single.name}: ${finalErr?.message || 'Upload failed'}`);
+                  emitProgress(rawNameMap.get(single) || single.name, 'uploading');
+                }
+              }
+            }
+          } else {
+            await new Promise(r => setTimeout(r, 600));
+            try {
+              await sendSubBatch(workerId, subFiles, subRawBytes);
+            } catch (retryErr: any) {
+              if (signal?.aborted || retryErr?.message === 'Upload cancelled by user') throw retryErr;
+              activeWorkerRawBytes.delete(workerId);
+              completedRawBytes += subRawBytes;
+              completedFiles += subFiles.length;
+              failedCount += subFiles.length;
+              errors.push(`${rawNameMap.get(subFiles[0]) || subFiles[0]?.name || 'File'}: ${retryErr?.message || 'Upload failed'}`);
+              emitProgress(rawNameMap.get(subFiles[0]) || subFiles[0]?.name, 'uploading');
+            }
+          }
+        }
+      };
+
+      // Guarantee every wire sub-batch is <= 2.6 MB
       let chunkFiles: File[] = [];
+      let chunkRawSizes: number[] = [];
       let chunkWire = 0;
       let chunkRaw = 0;
       for (const item of prepared) {
-        if (chunkFiles.length > 0 && chunkWire + item.file.size > 3.4 * 1024 * 1024) {
-          try {
-            await sendSubBatch(workerId, chunkFiles, chunkRaw);
-          } catch (err: any) {
-            if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
-            activeWorkerRawBytes.delete(workerId);
-            completedRawBytes += chunkRaw;
-            completedFiles += chunkFiles.length;
-            failedCount += chunkFiles.length;
-            errors.push(`${chunkFiles[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
-            emitProgress(chunkFiles[0]?.name, 'uploading');
-          }
+        if (chunkFiles.length > 0 && chunkWire + item.file.size > 2.6 * 1024 * 1024) {
+          await sendWithFallbackRetry(chunkFiles, chunkRaw, chunkRawSizes);
           chunkFiles = [];
+          chunkRawSizes = [];
           chunkWire = 0;
           chunkRaw = 0;
         }
         chunkFiles.push(item.file);
+        chunkRawSizes.push(item.rawSize);
         chunkWire += item.file.size;
         chunkRaw += item.rawSize;
       }
       if (chunkFiles.length > 0) {
-        try {
-          await sendSubBatch(workerId, chunkFiles, chunkRaw);
-        } catch (err: any) {
-          if (signal?.aborted || err?.message === 'Upload cancelled by user') throw err;
-          activeWorkerRawBytes.delete(workerId);
-          completedRawBytes += chunkRaw;
-          completedFiles += chunkFiles.length;
-          failedCount += chunkFiles.length;
-          errors.push(`${chunkFiles[0]?.name || 'Batch'}: ${err?.message || 'Upload failed'}`);
-          emitProgress(chunkFiles[0]?.name, 'uploading');
-        }
+        await sendWithFallbackRetry(chunkFiles, chunkRaw, chunkRawSizes);
       }
     }
   };
