@@ -1,7 +1,7 @@
 import React from 'react';
 import {
-  Bookmark, ChevronLeft, ChevronRight, Download, ExternalLink, Heart,
-  LayoutGrid, MapPin, MessageCircle, Music, Repeat2, Share2, Shirt,
+  Bookmark, ChevronLeft, ChevronRight, Download, Edit3, ExternalLink, Heart,
+  LayoutGrid, MapPin, MessageCircle, MoreHorizontal, Music, Repeat2, Send, Share2, Shirt,
   Trash2, UserCheck, UserPlus, Volume2, X
 } from 'lucide-react';
 import { formatTimeAgo, getStoryLookCss } from './socialConstants';
@@ -42,6 +42,8 @@ interface PostDetailModalProps {
   onToggleSave: (post: any) => void;
   canDeletePost?: (post: any) => boolean;
   onDeletePost?: (post: any) => void;
+  onEditPost?: (post: any) => void;
+  onShareToPing?: (post: any) => void;
   onRateFitCheck: (postId: string, score: number) => void;
   onDeleteComment: (postId: string, commentId: string) => void;
   onToggleCommentLike: (postId: string, commentId: string) => void;
@@ -91,6 +93,8 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   onToggleSave,
   canDeletePost,
   onDeletePost,
+  onEditPost,
+  onShareToPing,
   onRateFitCheck,
   onDeleteComment,
   onToggleCommentLike,
@@ -103,6 +107,10 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   renderCollageGrid
 }) => {
   const [downloadingOriginal, setDownloadingOriginal] = React.useState(false);
+  const [optionsOpen, setOptionsOpen] = React.useState(false);
+  React.useEffect(() => {
+    setOptionsOpen(false);
+  }, [lightboxPost?.id]);
   if (!lightboxPost) return null;
 
   const currentIndex = modalItems.findIndex((i: any) => i.id === lightboxPost.id);
@@ -317,16 +325,108 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             )}
           </button>
         )}
-        {canDeletePost?.(modalPost) && onDeletePost && (
+        <div className="relative">
           <button
             type="button"
-            onClick={() => onDeletePost(modalPost)}
-            className="p-1.5 rounded-full bg-rose-950/70 border border-rose-500/35 text-rose-300 hover:bg-rose-600 hover:text-white transition-colors"
-            title={modalPost.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
+            onClick={() => setOptionsOpen(v => !v)}
+            className="p-1.5 rounded-full bg-slate-800/90 text-slate-200 hover:text-white hover:bg-slate-700 transition-colors"
+            title="Post Options"
+            aria-label="Post Options"
           >
-            <Trash2 className="w-4 h-4" />
+            <MoreHorizontal className="w-4 h-4" />
           </button>
-        )}
+          {optionsOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setOptionsOpen(false)} />
+              <div className="absolute right-0 top-9 z-50 w-52 rounded-2xl bg-slate-950/95 backdrop-blur-xl border border-slate-800 shadow-2xl p-1.5 space-y-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOptionsOpen(false);
+                    onToggleSave(modalPost);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                >
+                  <Bookmark className={`w-3.5 h-3.5 text-amber-400 ${modalPost.savedByMe ? 'fill-amber-400' : ''}`} />
+                  {modalPost.savedByMe ? 'Remove Saved' : 'Save Post'}
+                </button>
+                {onShareToPing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOptionsOpen(false);
+                      onShareToPing(modalPost);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                  >
+                    <Send className="w-3.5 h-3.5 text-emerald-400" />
+                    Send in Ping
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOptionsOpen(false);
+                    onSharePost(modalPost);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-fuchsia-400" />
+                  Copy Link
+                </button>
+                {(activeModalMedia?.downloadUrl || modalPost.downloadUrl) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setOptionsOpen(false);
+                      const dlUrl = activeModalMedia?.downloadUrl || modalPost.downloadUrl;
+                      try {
+                        await downloadMediaFile(dlUrl, `${modalPost.author_name || 'pixligram'}_${modalPost.id}`);
+                      } catch (err: any) {
+                        onDownloadError?.(err?.message || 'Download failed');
+                      }
+                    }}
+                    className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-cyan-400" />
+                    Download Original
+                  </button>
+                )}
+                {canDeletePost?.(modalPost) && (
+                  <>
+                    <div className="my-1 border-t border-slate-800/80" />
+                    {onEditPost && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          onEditPost(modalPost);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-cyan-400" />
+                        Edit Post
+                      </button>
+                    )}
+                    {onDeletePost && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          onDeletePost(modalPost);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-2.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {modalPost.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </div>
         <button
           type="button"
           onClick={onClose}

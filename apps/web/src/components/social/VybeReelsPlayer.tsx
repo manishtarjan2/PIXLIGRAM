@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft, Bookmark, ChevronDown, ChevronUp, Download,
-  Heart, Loader2, MapPin, MessageCircle, Music, Play, PlusSquare,
+  Heart, Loader2, MapPin, MessageCircle, MoreHorizontal, Music, Play, PlusSquare,
   RotateCcw, Send, Trash2, Volume2, VolumeX
 } from 'lucide-react';
 import { formatDuration } from '../../utils/mediaUpload';
@@ -66,6 +66,7 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
   const [errorMap, setErrorMap] = useState<Record<string, boolean>>({});
   const [retryNonceMap, setRetryNonceMap] = useState<Record<string, number>>({});
   const [expandedCaptionMap, setExpandedCaptionMap] = useState<Record<string, boolean>>({});
+  const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
   const [doubleTapHeartId, setDoubleTapHeartId] = useState<string | null>(null);
   const [selectedQuality, setSelectedQuality] = useState<'Auto' | '1080p' | '720p' | '480p'>('Auto');
   const [adaptiveTierMap, setAdaptiveTierMap] = useState<Record<string, '1080p' | '720p' | '480p'>>({});
@@ -653,26 +654,76 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
                     </span>
                   </button>
 
-                  <a
-                    href={post.downloadUrl}
-                    download
-                    onClick={e => e.stopPropagation()}
-                    className="w-9 h-9 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white hover:text-amber-300"
-                    title="Download Vybe Reel"
-                  >
-                    <Download className="w-4 h-4" />
-                  </a>
-
-                  {canDeletePost(post) && (
+                  <div className="relative">
                     <button
                       type="button"
-                      onClick={e => { e.stopPropagation(); onDeletePost(post); }}
-                      className="w-9 h-9 rounded-full bg-rose-950/80 backdrop-blur-md border border-rose-500/40 flex items-center justify-center text-rose-300 hover:bg-rose-600 hover:text-white"
-                      title="Delete Vybe Reel"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setOpenMenuPostId(prev => (prev === post.id ? null : post.id));
+                      }}
+                      className="w-9 h-9 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white hover:bg-black/85 transition-colors"
+                      title="Vybe Options"
+                      aria-label="Vybe Options"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <MoreHorizontal className="w-4 h-4" />
                     </button>
-                  )}
+                    {openMenuPostId === post.id && (
+                      <>
+                        <div className="fixed inset-0 z-30" onClick={e => { e.stopPropagation(); setOpenMenuPostId(null); }} />
+                        <div
+                          onClick={e => e.stopPropagation()}
+                          className="absolute right-11 bottom-0 z-40 w-48 rounded-2xl bg-slate-950/95 backdrop-blur-xl border border-slate-800 shadow-2xl p-1.5 space-y-0.5 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => { setOpenMenuPostId(null); onToggleSave(post); }}
+                            className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                          >
+                            <Bookmark className={`w-3.5 h-3.5 text-amber-400 ${post.savedByMe ? 'fill-amber-400' : ''}`} />
+                            {post.savedByMe ? 'Remove Saved' : 'Save Vybe'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setOpenMenuPostId(null); onOpenShareToFriends(post); }}
+                            className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                          >
+                            <Send className="w-3.5 h-3.5 text-emerald-400" />
+                            Send in Ping
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setOpenMenuPostId(null); onUseAudio(post); }}
+                            className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                          >
+                            <Music className="w-3.5 h-3.5 text-fuchsia-400" />
+                            Use Audio
+                          </button>
+                          <a
+                            href={post.downloadUrl}
+                            download
+                            onClick={() => setOpenMenuPostId(null)}
+                            className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 font-semibold flex items-center gap-2.5"
+                          >
+                            <Download className="w-3.5 h-3.5 text-cyan-400" />
+                            Download Reel
+                          </a>
+                          {canDeletePost(post) && (
+                            <>
+                              <div className="my-1 border-t border-slate-800/80" />
+                              <button
+                                type="button"
+                                onClick={() => { setOpenMenuPostId(null); onDeletePost(post); }}
+                                className="w-full px-3 py-2 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-2.5"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete Vybe Reel
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 {/* Bottom-Left Creator, Follow & Caption Overlay */}

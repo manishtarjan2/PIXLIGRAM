@@ -355,6 +355,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const commentInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [openPostMenuId, setOpenPostMenuId] = useState<string | null>(null);
+  const [profileOptionPost, setProfileOptionPost] = useState<any>(null);
   const [editPostCaption, setEditPostCaption] = useState('');
   const [editPostLocation, setEditPostLocation] = useState('');
   const [savingPostEdit, setSavingPostEdit] = useState(false);
@@ -6390,19 +6391,18 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                     <span className="inline-flex items-center gap-1"><Heart className="w-4 h-4 fill-white" /> {p.likes_count || 0}</span>
                                     <span className="inline-flex items-center gap-1"><MessageCircle className="w-4 h-4 fill-white" /> {p.comments_count || 0}</span>
                                   </div>
-                                  {profileMediaFilter !== 'saved' && profileMediaFilter !== 'reposts' && canDeletePost(p) && (
-                                    <button
-                                      type="button"
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        handleDeletePost(p);
-                                      }}
-                                      className="absolute bottom-1.5 right-1.5 z-10 p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/35 opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
-                                      title={p.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      setProfileOptionPost(p);
+                                    }}
+                                    className="absolute bottom-1.5 right-1.5 z-10 p-1.5 rounded-full bg-black/60 hover:bg-black/85 text-white border border-white/20 backdrop-blur-sm opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
+                                    title="Post Options"
+                                    aria-label="Post Options"
+                                  >
+                                    <MoreHorizontal className="w-3.5 h-3.5" />
+                                  </button>
                                 </div>
                               );
                             })}
@@ -6806,6 +6806,18 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                   type="button"
                                   onClick={() => {
                                     setOpenPostMenuId(null);
+                                    openShareToFriendsSheet(post);
+                                  }}
+                                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-emerald-300 font-semibold flex items-center gap-2.5"
+                                >
+                                  <Send className="w-3.5 h-3.5 text-emerald-400" />
+                                  Send in Ping
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenPostMenuId(null);
                                     handleSharePost(post);
                                   }}
                                   className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-white font-semibold flex items-center gap-2.5"
@@ -6813,6 +6825,24 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                   <Share2 className="w-3.5 h-3.5 text-fuchsia-400" />
                                   Copy Link
                                 </button>
+
+                                {post.downloadUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      setOpenPostMenuId(null);
+                                      try {
+                                        await downloadMediaFile(post.downloadUrl, `${post.author_name || 'pixligram'}_${post.id}`);
+                                      } catch (err: any) {
+                                        showToast(err?.message || 'Download failed', 'error');
+                                      }
+                                    }}
+                                    className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
+                                  >
+                                    <Download className="w-3.5 h-3.5 text-cyan-400" />
+                                    Download Original
+                                  </button>
+                                )}
 
                                 {canDeletePost(post) && (
                                   <>
@@ -9537,6 +9567,14 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onToggleSave={handleToggleSave}
         canDeletePost={canDeletePost}
         onDeletePost={handleDeletePost}
+        onEditPost={(p) => {
+          setLightboxPost(null);
+          setActiveProfileKey(null);
+          setEditingPostId(p.id);
+          setEditPostCaption(p.caption || '');
+          setEditPostLocation(p.location || '');
+        }}
+        onShareToPing={openShareToFriendsSheet}
         onRateFitCheck={handleRateFitCheck}
         onDeleteComment={handleDeleteComment}
         onToggleCommentLike={handleToggleCommentLike}
@@ -9548,6 +9586,132 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onDownloadError={(msg) => showToast(msg, 'error')}
         renderCollageGrid={renderCollageGrid}
       />
+
+      {profileOptionPost && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => setProfileOptionPost(null)}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="w-full sm:max-w-sm bg-slate-900 border border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden divide-y divide-slate-800/80 text-sm"
+          >
+            <div className="px-4 py-3 flex items-center justify-between bg-slate-950/60">
+              <span className="font-bold text-white text-xs truncate">
+                {profileOptionPost.type === 'video' ? 'Vybe Options' : 'Post Options'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setProfileOptionPost(null)}
+                className="p-1 rounded-full text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-1.5 space-y-0.5 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  const p = profileOptionPost;
+                  setProfileOptionPost(null);
+                  if (p.type === 'video') openPostInVybe(p.id);
+                  else setLightboxPost(p);
+                }}
+                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
+              >
+                <Maximize2 className="w-4 h-4 text-cyan-400" />
+                {profileOptionPost.type === 'video' ? 'Watch in Vybe' : 'Open Full Post'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = profileOptionPost;
+                  setProfileOptionPost(null);
+                  handleToggleSave(p);
+                }}
+                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
+              >
+                <Bookmark className={`w-4 h-4 text-amber-400 ${profileOptionPost.savedByMe ? 'fill-amber-400' : ''}`} />
+                {profileOptionPost.savedByMe ? 'Remove from Saved' : 'Save Post'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = profileOptionPost;
+                  setProfileOptionPost(null);
+                  openShareToFriendsSheet(p);
+                }}
+                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
+              >
+                <Send className="w-4 h-4 text-emerald-400" />
+                Send in Ping
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = profileOptionPost;
+                  setProfileOptionPost(null);
+                  handleSharePost(p);
+                }}
+                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
+              >
+                <Share2 className="w-4 h-4 text-fuchsia-400" />
+                Copy Link
+              </button>
+              {profileOptionPost.downloadUrl && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const p = profileOptionPost;
+                    setProfileOptionPost(null);
+                    try {
+                      await downloadMediaFile(p.downloadUrl, `${p.author_name || 'pixligram'}_${p.id}`);
+                    } catch (err: any) {
+                      showToast(err?.message || 'Download failed', 'error');
+                    }
+                  }}
+                  className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
+                >
+                  <Download className="w-4 h-4 text-cyan-400" />
+                  Download Original
+                </button>
+              )}
+              {canDeletePost(profileOptionPost) && (
+                <>
+                  <div className="my-1 border-t border-slate-800/80" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const p = profileOptionPost;
+                      setProfileOptionPost(null);
+                      setActiveProfileKey(null);
+                      setEditingPostId(p.id);
+                      setEditPostCaption(p.caption || '');
+                      setEditPostLocation(p.location || '');
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 flex items-center gap-3"
+                  >
+                    <Edit3 className="w-4 h-4 text-cyan-400" />
+                    Edit Post
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const p = profileOptionPost;
+                      setProfileOptionPost(null);
+                      handleDeletePost(p);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-3"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    {profileOptionPost.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
