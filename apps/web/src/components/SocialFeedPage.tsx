@@ -65,6 +65,7 @@ import { MomentViewerModal } from './social/MomentViewerModal';
 import { SocialSheetsModal } from './social/SocialSheetsModal';
 import { PingChatView, ChatThreadMode, ChatLocationPayload } from './social/PingChatView';
 import { VybeReelsPlayer } from './social/VybeReelsPlayer';
+import { DeleteConfirmModal, DeleteConfirmRequest } from './DeleteConfirmModal';
 
 interface SocialFeedPageProps {
   token: string | null;
@@ -338,6 +339,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   // Direct Messages state
   const [inboxThreads, setInboxThreads] = useState<any[]>([]);
   const [totalUnread, setTotalUnread] = useState(0);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmRequest | null>(null);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [activeChatPartnerKey, setActiveChatPartnerKey] = useState<string | null>(null);
   const activeChatPartnerRef = useRef<string | null>(null);
@@ -2797,41 +2799,47 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
       .catch(() => { });
   }, [activeMomentItem?.id]);
 
-  const handleDeleteActiveMoment = async (momentItem: any) => {
-    if (!window.confirm('Delete this Moment?')) return;
-    try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const url = `/api/v1/social/moments/${momentItem.id}`;
-      const res = await fetch(url, { method: 'DELETE', headers });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not delete moment');
+  const handleDeleteActiveMoment = (momentItem: any) => {
+    setDeleteConfirm({
+      title: 'Delete 24h Moment',
+      description: 'Are you sure you want to delete this Moment permanently?',
+      confirmButtonLabel: 'Delete Moment',
+      onConfirm: async () => {
+        try {
+          const headers: Record<string, string> = {};
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const url = `/api/v1/social/moments/${momentItem.id}`;
+          const res = await fetch(url, { method: 'DELETE', headers });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Could not delete moment');
 
-      lastFeedSyncRef.current.at = 0;
+          lastFeedSyncRef.current.at = 0;
 
-      // Immediately update local moment groups & localStorage cache (and advance or close smoothly)
-      setMomentGroups(prev => {
-        const nextGroups = prev
-          .map(g => ({ ...g, items: (g.items || []).filter((it: any) => it.id !== momentItem.id) }))
-          .filter(g => g.items.length > 0);
-        writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, nextGroups.slice(0, 30));
+          // Immediately update local moment groups & localStorage cache (and advance or close smoothly)
+          setMomentGroups(prev => {
+            const nextGroups = prev
+              .map(g => ({ ...g, items: (g.items || []).filter((it: any) => it.id !== momentItem.id) }))
+              .filter(g => g.items.length > 0);
+            writeSocialCache(`pixligram_feed_moments_v1_${myProfileKey || 'anon'}`, nextGroups.slice(0, 30));
 
-        setMomentViewer(curr => {
-          if (!curr) return null;
-          if (nextGroups.length === 0) return null;
-          const nextGroupIdx = Math.min(curr.groupIndex, nextGroups.length - 1);
-          const nextItems = nextGroups[nextGroupIdx]?.items || [];
-          if (nextItems.length === 0) return null;
-          return { groupIndex: nextGroupIdx, itemIndex: Math.min(curr.itemIndex, nextItems.length - 1) };
-        });
-        return nextGroups;
-      });
+            setMomentViewer(curr => {
+              if (!curr) return null;
+              if (nextGroups.length === 0) return null;
+              const nextGroupIdx = Math.min(curr.groupIndex, nextGroups.length - 1);
+              const nextItems = nextGroups[nextGroupIdx]?.items || [];
+              if (nextItems.length === 0) return null;
+              return { groupIndex: nextGroupIdx, itemIndex: Math.min(curr.itemIndex, nextItems.length - 1) };
+            });
+            return nextGroups;
+          });
 
-      await loadMoments();
-      showToast('Moment deleted.');
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+          await loadMoments();
+          showToast('Moment deleted.');
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   const handleSendMomentReply = async (e: React.FormEvent, customBody?: string) => {
@@ -5008,46 +5016,52 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     }
   };
 
-  const handleDeletePost = async (post: any) => {
+  const handleDeletePost = (post: any) => {
     const isReel = post?.type === 'video';
-    if (!window.confirm(`Delete this ${isReel ? 'Vybe reel' : 'post'} permanently?`)) return;
-    try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const url = `/api/v1/social/posts/${post.id}`;
-      const res = await fetch(url, {
-        method: 'DELETE',
-        headers
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not delete post');
+    setDeleteConfirm({
+      title: `Delete ${isReel ? 'Vybe Reel' : 'Post'}`,
+      description: `Permanently delete this ${isReel ? 'Vybe reel' : 'post'}? This cannot be undone.`,
+      confirmButtonLabel: isReel ? 'Delete Vybe' : 'Delete Post',
+      onConfirm: async () => {
+        try {
+          const headers: Record<string, string> = {};
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const url = `/api/v1/social/posts/${post.id}`;
+          const res = await fetch(url, {
+            method: 'DELETE',
+            headers
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Could not delete post');
 
-      lastFeedSyncRef.current.at = 0;
+          lastFeedSyncRef.current.at = 0;
 
-      setPosts(prev => {
-        const nextPosts = prev.filter(p => p.id !== post.id);
-        writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
-        return nextPosts;
-      });
-      if (lightboxPost?.id === post.id) {
-        setLightboxPost(null);
+          setPosts(prev => {
+            const nextPosts = prev.filter(p => p.id !== post.id);
+            writeSocialCache(`pixligram_feed_posts_v1_${myProfileKey || 'anon'}`, nextPosts.slice(0, 30));
+            return nextPosts;
+          });
+          if (lightboxPost?.id === post.id) {
+            setLightboxPost(null);
+          }
+          setProfileData((prev: any) => {
+            if (!prev) return prev;
+            const nextList = Array.isArray(prev.posts) ? prev.posts.filter((p: any) => p.id !== post.id) : prev.posts;
+            return {
+              ...prev,
+              posts: nextList,
+              videoPosts: Array.isArray(prev.videoPosts) ? prev.videoPosts.filter((p: any) => p.id !== post.id) : prev.videoPosts,
+              savedPosts: Array.isArray(prev.savedPosts) ? prev.savedPosts.filter((p: any) => p.id !== post.id) : prev.savedPosts,
+              repostedPosts: Array.isArray(prev.repostedPosts) ? prev.repostedPosts.filter((p: any) => p.id !== post.id) : prev.repostedPosts,
+              postsCount: Array.isArray(nextList) ? nextList.length : Math.max(0, (prev.postsCount || 1) - 1)
+            };
+          });
+          showToast(isReel ? 'Vybe reel deleted permanently.' : 'Post deleted permanently.');
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
       }
-      setProfileData((prev: any) => {
-        if (!prev) return prev;
-        const nextList = Array.isArray(prev.posts) ? prev.posts.filter((p: any) => p.id !== post.id) : prev.posts;
-        return {
-          ...prev,
-          posts: nextList,
-          videoPosts: Array.isArray(prev.videoPosts) ? prev.videoPosts.filter((p: any) => p.id !== post.id) : prev.videoPosts,
-          savedPosts: Array.isArray(prev.savedPosts) ? prev.savedPosts.filter((p: any) => p.id !== post.id) : prev.savedPosts,
-          repostedPosts: Array.isArray(prev.repostedPosts) ? prev.repostedPosts.filter((p: any) => p.id !== post.id) : prev.repostedPosts,
-          postsCount: Array.isArray(nextList) ? nextList.length : Math.max(0, (prev.postsCount || 1) - 1)
-        };
-      });
-      showToast(isReel ? 'Vybe reel deleted permanently.' : 'Post deleted permanently.');
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+    });
   };
 
   const handleSharePost = async (post: any) => {
@@ -9621,6 +9635,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onDownloadError={(msg) => showToast(msg, 'error')}
         renderCollageGrid={renderCollageGrid}
       />
+      <DeleteConfirmModal request={deleteConfirm} onClose={() => setDeleteConfirm(null)} />
     </div>
   );
 };

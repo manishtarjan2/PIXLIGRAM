@@ -2305,13 +2305,18 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
     db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
   })();
 
+  lastEventsInvitesReconcileAt = 0;
+  lastMediaReconcileAt.delete(eventId);
+  lastMediaReconcileAt.delete('__all__');
+
   await Promise.all([
     markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals),
     markGuestSharesDeletedInMongo({ event_id: eventId }),
     markEventDeletedInMongo(eventId),
     markCustomerEventInvitesDeletedInMongo({ event_id: eventId }),
     markCustomerEventLinksDeletedInMongo({ event_id: eventId }),
-    bumpNamespaceVersion('events')
+    bumpNamespaceVersion('events'),
+    bumpNamespaceVersion('guest')
   ]);
   await flushDbSync();
 

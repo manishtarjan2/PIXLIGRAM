@@ -24,6 +24,7 @@ import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 import { clusterFacesByPerson, indexEventFacesBatch, PersonCluster } from '../utils/faceMatcher';
 import { PeopleClustersBar } from '../components/PeopleClustersBar';
+import { DeleteConfirmModal, DeleteConfirmRequest } from '../components/DeleteConfirmModal';
 
 export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, actionSignal, onActiveEventChange, showToast }: any) {
   const activeAuthToken = token || (typeof window !== 'undefined' ? localStorage.getItem('pixnex_token') : null);
@@ -203,6 +204,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [custFaceIndexedCount, setCustFaceIndexedCount] = useState<number>(0);
   const [indexingCustFaces, setIndexingCustFaces] = useState<boolean>(false);
   const [custFaceProgress, setCustFaceProgress] = useState<{ done: number; total: number } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmRequest | null>(null);
 
   // Generate Guest Share State (SRS 4.5)
   const [shareTitle, setShareTitle] = useState('Family & Relatives Guest Code');
@@ -274,22 +276,28 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   };
 
-  const handleUnlinkEvent = async (evt: any) => {
+  const handleUnlinkEvent = (evt: any) => {
     if (!activeAuthToken) return;
-    if (!window.confirm(`Unlink "${evt.title}" (${evt.publicCode}) from your account? You can re-link it anytime using the event code and password.`)) return;
-    try {
-      const res = await fetch(`/api/v1/customer/link-event/${evt.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${activeAuthToken}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to unlink gallery');
-      if (session?.event?.id === evt.id) setSession(null);
-      await loadLinkedEvents(activeAuthToken);
-      showToast('Gallery unlinked from your account.');
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+    setDeleteConfirm({
+      title: `Unlink "${evt.title}"?`,
+      description: `Remove "${evt.title}" (${evt.publicCode}) from your account? You can re-link it anytime using the event code and password.`,
+      confirmButtonLabel: 'Unlink Gallery',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/customer/link-event/${evt.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${activeAuthToken}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to unlink gallery');
+          if (session?.event?.id === evt.id) setSession(null);
+          await loadLinkedEvents(activeAuthToken, true);
+          showToast('Gallery unlinked from your account.');
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   const openLinkedEvent = (evt: any) => {
@@ -445,23 +453,29 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   };
 
-  const handleDeleteShare = async (shareId: string) => {
-    if (!window.confirm('Delete this guest invite link & QR permanently?')) return;
-    try {
-      const res = await fetch(`/api/v1/guest-shares/${shareId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${session.token}` }
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Failed to delete guest link');
-      setCreatedShare((prev: any) => (prev?.id === shareId ? null : prev));
-      setShares(prev => prev.filter(s => s.id !== shareId));
-      showToast('Guest invite & QR deleted permanently.');
-      loadGuestShares(session.event.id, session.token);
-      loadActivity(session.event.id, session.token);
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteShare = (shareId: string) => {
+    setDeleteConfirm({
+      title: 'Delete Guest Invite & QR',
+      description: 'Permanently delete this guest invite link & QR code? Relatives using this link will lose access immediately.',
+      confirmButtonLabel: 'Delete Link',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/guest-shares/${shareId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${session.token}` }
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Failed to delete guest link');
+          setCreatedShare((prev: any) => (prev?.id === shareId ? null : prev));
+          setShares(prev => prev.filter(s => s.id !== shareId));
+          showToast('Guest invite & QR deleted permanently.');
+          loadGuestShares(session.event.id, session.token);
+          loadActivity(session.event.id, session.token);
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   const loadCustomerFaceClusters = async (eventId: string, authTok: string) => {
@@ -835,6 +849,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
               </div>
             )}
           </div>
+          <DeleteConfirmModal request={deleteConfirm} onClose={() => setDeleteConfirm(null)} />
         </div>
       );
     }
@@ -1454,6 +1469,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
           </div>
         </div>
       )}
+      <DeleteConfirmModal request={deleteConfirm} onClose={() => setDeleteConfirm(null)} />
     </div>
   );
 }

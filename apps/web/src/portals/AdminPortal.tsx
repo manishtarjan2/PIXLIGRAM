@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { PasswordInput } from '../components/PasswordInput';
 import { AdminDashboardSkeleton, MediaGridSkeleton } from '../components/SkeletonLoaders';
+import { DeleteConfirmModal, DeleteConfirmRequest } from '../components/DeleteConfirmModal';
 
 type AdminSection =
   | 'overview'
@@ -107,6 +108,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
   const [savingSettings, setSavingSettings] = useState(false);
   const [uploadingQr, setUploadingQr] = useState(false);
   const [cleaningCloud, setCleaningCloud] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmRequest | null>(null);
 
   const isAdmin = user?.role === 'admin';
 
@@ -264,22 +266,26 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
     }
   };
 
-  const handleDeleteEvent = async (evt: any) => {
-    if (!window.confirm(`Permanently delete "${evt.title}" (${evt.public_event_code}) and ALL ${evt.media_count} uploaded photos/videos & guest links? This cannot be undone.`)) {
-      return;
-    }
-    try {
-      const res = await fetch(`/api/v1/admin/events/${evt.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete event');
-      showToast(`Event "${evt.title}" deleted (${data.deletedAssets} assets removed)`);
-      fetchDashboard();
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteEvent = (evt: any) => {
+    setDeleteConfirm({
+      title: `Delete "${evt.title}"`,
+      description: `Permanently delete "${evt.title}" (${evt.public_event_code}) and ALL ${evt.media_count} uploaded photos/videos & guest links? This cannot be undone.`,
+      confirmButtonLabel: 'Delete Event',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/admin/events/${evt.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete event');
+          showToast(`Event "${evt.title}" deleted (${data.deletedAssets} assets removed)`);
+          fetchDashboard();
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   // --- USERS ACTIONS ---
@@ -386,20 +392,26 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
     }
   };
 
-  const handleDeleteUser = async (u: any) => {
-    if (!window.confirm(`Permanently delete user "${u.name}" (${u.email})?`)) return;
-    try {
-      const res = await fetch(`/api/v1/admin/users/${u.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete user');
-      showToast(`Deleted user ${u.name}`);
-      fetchDashboard();
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteUser = (u: any) => {
+    setDeleteConfirm({
+      title: `Delete User "${u.name}"`,
+      description: `Permanently delete user "${u.name}" (${u.email})? This cannot be undone.`,
+      confirmButtonLabel: 'Delete User',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/admin/users/${u.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete user');
+          showToast(`Deleted user ${u.name}`);
+          fetchDashboard();
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   // --- PACKAGES ACTIONS ---
@@ -441,58 +453,81 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
   };
 
   // --- SOCIAL MODERATION ACTIONS ---
-  const handleDeleteSocialPost = async (postId: string, authorName: string) => {
-    if (!window.confirm(`Permanently remove post by "${authorName}" across Pixligram & Cloud?`)) return;
-    try {
-      const res = await fetch(`/api/v1/admin/social/posts/${postId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete post');
-      showToast('Post removed from Pixligram');
-      fetchSocialModeration();
-      fetchDashboard();
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteSocialPost = (postId: string, authorName: string) => {
+    setDeleteConfirm({
+      title: 'Delete Pixligram Post',
+      description: `Permanently remove post by "${authorName}" across Pixligram & Cloud?`,
+      confirmButtonLabel: 'Delete Post',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/admin/social/posts/${postId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete post');
+          showToast('Post removed from Pixligram');
+          fetchSocialModeration();
+          fetchDashboard();
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
-  const handleDeleteSocialMoment = async (momentId: string, authorName: string) => {
-    if (!window.confirm(`Remove 24h Moment by "${authorName}"?`)) return;
-    try {
-      const res = await fetch(`/api/v1/admin/social/moments/${momentId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete moment');
-      showToast('Moment removed');
-      fetchSocialModeration();
-      fetchDashboard();
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteSocialMoment = (momentId: string, authorName: string) => {
+    setDeleteConfirm({
+      title: 'Delete 24h Moment',
+      description: `Remove 24h Moment by "${authorName}"?`,
+      confirmButtonLabel: 'Delete Moment',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/admin/social/moments/${momentId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete moment');
+          showToast('Moment removed');
+          fetchSocialModeration();
+          fetchDashboard();
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   // --- GUEST SHARES ACTIONS ---
   const handleGuestShareAction = async (shareId: string, action: 'revoke' | 'activate' | 'delete') => {
-    if (action === 'delete' && !window.confirm('Permanently delete this guest invite link? Guests will lose access immediately.')) return;
-    try {
-      const url = action === 'delete'
-        ? `/api/v1/guest-shares/${shareId}`
-        : `/api/v1/guest-shares/${shareId}/${action}`;
-      const res = await fetch(url, {
-        method: action === 'delete' ? 'DELETE' : 'PATCH',
-        headers: { Authorization: `Bearer ${token}` }
+    const runAction = async () => {
+      try {
+        const url = action === 'delete'
+          ? `/api/v1/guest-shares/${shareId}`
+          : `/api/v1/guest-shares/${shareId}/${action}`;
+        const res = await fetch(url, {
+          method: action === 'delete' ? 'DELETE' : 'PATCH',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Guest link update failed');
+        showToast(data.message || 'Guest invite updated');
+        fetchDashboard();
+      } catch (err: any) {
+        showToast(err.message, 'error');
+      }
+    };
+    if (action === 'delete') {
+      setDeleteConfirm({
+        title: 'Delete Guest Invite Link',
+        description: 'Permanently delete this guest invite link? Guests will lose access immediately.',
+        confirmButtonLabel: 'Delete Link',
+        onConfirm: runAction
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Guest link update failed');
-      showToast(data.message || 'Guest invite updated');
-      fetchDashboard();
-    } catch (err: any) {
-      showToast(err.message, 'error');
+      return;
     }
+    await runAction();
   };
 
   // --- CREATOR PAYOUT ACTIONS ---
@@ -2366,6 +2401,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
           </form>
         </div>
       )}
+      <DeleteConfirmModal request={deleteConfirm} onClose={() => setDeleteConfirm(null)} />
     </div>
   );
 }

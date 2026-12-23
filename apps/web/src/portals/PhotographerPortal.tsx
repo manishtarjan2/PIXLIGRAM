@@ -24,6 +24,7 @@ import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
 import { clusterFacesByPerson, indexEventFacesBatch, PersonCluster } from '../utils/faceMatcher';
 import { PeopleClustersBar } from '../components/PeopleClustersBar';
+import { DeleteConfirmModal, DeleteConfirmRequest } from '../components/DeleteConfirmModal';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
@@ -138,6 +139,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   const [indexingFaces, setIndexingFaces] = useState<boolean>(false);
   const [faceIndexProgress, setFaceIndexProgress] = useState<{ done: number; total: number } | null>(null);
   const [indexedFacePhotoCount, setIndexedFacePhotoCount] = useState<number>(0);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmRequest | null>(null);
   const [workspaceMediaFilter, setWorkspaceMediaFilter] = useState<'all' | 'photo' | 'video'>('all');
   const [workspaceMediaSearch, setWorkspaceMediaSearch] = useState<string>('');
   const [workspaceMediaSort, setWorkspaceMediaSort] = useState<'newest' | 'oldest' | 'name' | 'size'>('newest');
@@ -156,10 +158,10 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
 
   const isPhotographer = user?.role === 'photographer';
 
-  const fetchEvents = async () => {
+  const fetchEvents = async (fresh = false) => {
     if (events.length === 0) setLoadingEvents(true);
     try {
-      const res = await fetch(`/api/v1/photographer/events?_t=${Date.now()}`, {
+      const res = await fetch(`/api/v1/photographer/events?${fresh ? 'fresh=1&' : ''}_t=${Date.now()}`, {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store'
       });
@@ -193,9 +195,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     } catch (e) { }
   };
 
-  const fetchStats = async () => {
+  const fetchStats = async (fresh = false) => {
     try {
-      const res = await fetch(`/api/v1/photographer/stats?_t=${Date.now()}`, {
+      const res = await fetch(`/api/v1/photographer/stats?${fresh ? 'fresh=1&' : ''}_t=${Date.now()}`, {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store'
       });
@@ -291,22 +293,35 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     }
   };
 
-  const handleDeleteEvent = async (evt: any) => {
-    if (!window.confirm(`Permanently delete "${evt.title}" (${evt.public_event_code}) and all ${evt.media_count || 0} photos/videos? This cannot be undone.`)) return;
-    try {
-      const res = await fetch(`/api/v1/photographer/events/${evt.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete event');
-      showToast('Event deleted successfully');
-      if (selectedEventWorkspace?.id === evt.id) setSelectedEventWorkspace(null);
-      fetchEvents();
-      fetchStats();
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+  const handleDeleteEvent = (evt: any) => {
+    setDeleteConfirm({
+      title: `Delete "${evt.title}"?`,
+      description: `This will permanently delete event ${evt.public_event_code} and all ${evt.media_count || 0} photos & videos. This action cannot be undone.`,
+      confirmButtonLabel: 'Delete Event',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/photographer/events/${evt.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete event');
+          setEvents(prev => {
+            const next = prev.filter(e => e.id !== evt.id);
+            if (studioCacheKey) {
+              try { sessionStorage.setItem(`pixlix_studio_events_${studioCacheKey}`, JSON.stringify(next)); } catch { }
+            }
+            return next;
+          });
+          try { sessionStorage.removeItem(`pixlix_evt_media_${evt.id}`); } catch { }
+          showToast('Event deleted successfully');
+          if (selectedEventWorkspace?.id === evt.id) setSelectedEventWorkspace(null);
+          await Promise.all([fetchEvents(true), fetchStats(true)]);
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   const handlePublish = async (eventId: string) => {
@@ -561,29 +576,41 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     await runQueueUpload(uploadingEvent.id, 'All');
   };
 
-  const handleDeleteMedia = async (mediaId: string, explicitEventId?: string) => {
+  const handleDeleteMedia = (mediaId: string, explicitEventId?: string) => {
     const targetEventId = explicitEventId || selectedEventWorkspace?.id || uploadingEvent?.id;
     if (!targetEventId) return;
-    if (!window.confirm('Are you sure you want to delete this media item from the event?')) return;
-    try {
-      const res = await fetch(`/api/v1/photographer/events/${targetEventId}/media/${mediaId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete media');
-      setEventMediaList(prev => prev.filter(m => m.id !== mediaId));
-      setSelectedMediaIds(prev => prev.filter(id => id !== mediaId));
-      showToast('Media removed successfully');
-      if (lightboxMedia?.id === mediaId) setLightboxMedia(null);
-      await Promise.all([
-        fetchMediaForEvent(targetEventId),
-        fetchEvents(),
-        fetchStats()
-      ]);
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    }
+    const item = eventMediaList.find(m => m.id === mediaId);
+    const label = item?.original_filename ? `"${item.original_filename}"` : 'this media file';
+    setDeleteConfirm({
+      title: 'Delete Media File',
+      description: `Are you sure you want to permanently delete ${label} from this event?`,
+      confirmButtonLabel: 'Delete File',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/v1/photographer/events/${targetEventId}/media/${mediaId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete media');
+          setEventMediaList(prev => {
+            const next = prev.filter(m => m.id !== mediaId);
+            try { sessionStorage.setItem(`pixlix_evt_media_${targetEventId}`, JSON.stringify(next)); } catch { }
+            return next;
+          });
+          setSelectedMediaIds(prev => prev.filter(id => id !== mediaId));
+          showToast('Media removed successfully');
+          if (lightboxMedia?.id === mediaId) setLightboxMedia(null);
+          await Promise.all([
+            fetchMediaForEvent(targetEventId),
+            fetchEvents(true),
+            fetchStats(true)
+          ]);
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
   };
 
   const loadEditEventPhotos = async (eventId: string) => {
@@ -856,38 +883,49 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     }
   };
 
-  const handleBatchDelete = async () => {
+  const handleBatchDelete = () => {
     if (!selectedEventWorkspace || selectedMediaIds.length === 0) return;
-    if (!window.confirm(`Are you sure you want to permanently delete ${selectedMediaIds.length} selected photos?`)) return;
-    const idsToDelete = new Set(selectedMediaIds);
+    const idsSnapshot = [...selectedMediaIds];
     const targetEventId = selectedEventWorkspace.id;
-    setIsBatchOperating(true);
-    try {
-      const res = await fetch(`/api/v1/photographer/events/${targetEventId}/media/batch-delete`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          mediaIds: selectedMediaIds
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete photos');
-      setEventMediaList(prev => prev.filter(m => !idsToDelete.has(m.id)));
-      setSelectedMediaIds([]);
-      showToast(`Permanently deleted ${data.deletedCount} photos`);
-      await Promise.all([
-        fetchMediaForEvent(targetEventId),
-        fetchEvents(),
-        fetchStats()
-      ]);
-    } catch (err: any) {
-      showToast(err.message, 'error');
-    } finally {
-      setIsBatchOperating(false);
-    }
+    setDeleteConfirm({
+      title: `Delete ${idsSnapshot.length} Selected File(s)`,
+      description: `Permanently delete ${idsSnapshot.length} selected photo(s)/video(s) from "${selectedEventWorkspace.title}"? This cannot be undone.`,
+      confirmButtonLabel: `Delete (${idsSnapshot.length})`,
+      onConfirm: async () => {
+        const idsToDelete = new Set(idsSnapshot);
+        setIsBatchOperating(true);
+        try {
+          const res = await fetch(`/api/v1/photographer/events/${targetEventId}/media/batch-delete`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`
+            },
+            body: JSON.stringify({
+              mediaIds: idsSnapshot
+            })
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to delete photos');
+          setEventMediaList(prev => {
+            const next = prev.filter(m => !idsToDelete.has(m.id));
+            try { sessionStorage.setItem(`pixlix_evt_media_${targetEventId}`, JSON.stringify(next)); } catch { }
+            return next;
+          });
+          setSelectedMediaIds([]);
+          showToast(`Permanently deleted ${data.deletedCount} file(s)`);
+          await Promise.all([
+            fetchMediaForEvent(targetEventId),
+            fetchEvents(true),
+            fetchStats(true)
+          ]);
+        } catch (err: any) {
+          showToast(err.message, 'error');
+        } finally {
+          setIsBatchOperating(false);
+        }
+      }
+    });
   };
 
   const handleCreateCustomFolder = (e: React.FormEvent) => {
@@ -3287,6 +3325,8 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
           onDownloadError={(msg) => showToast?.(msg, 'error')}
         />
       )}
+
+      <DeleteConfirmModal request={deleteConfirm} onClose={() => setDeleteConfirm(null)} />
     </div>
   );
 }
