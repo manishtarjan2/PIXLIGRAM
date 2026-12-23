@@ -669,7 +669,12 @@ export async function markGuestSharesDeletedInMongo(filter: Record<string, any>)
   try {
     await GuestShareModel.updateMany(filter, { $set: { deleted: true } });
   } catch (err: any) {
-    console.warn('MongoDB GuestShare delete warning:', err?.message || err);
+    console.warn('MongoDB GuestShare update-delete warning (trying hard delete):', err?.message || err);
+    try {
+      await GuestShareModel.deleteMany(filter);
+    } catch (delErr: any) {
+      console.warn('MongoDB GuestShare delete warning:', delErr?.message || delErr);
+    }
   }
 }
 
@@ -916,22 +921,35 @@ export async function markMediaAssetsDeletedInMongo(
   blobKeysToRemove: Array<{ scope: string; bucket: string; key?: string | null }> = []
 ): Promise<void> {
   if (!isMongoConnected()) return;
+  const ids = blobKeysToRemove
+    .filter(b => Boolean(b.key))
+    .map(b => `${b.scope}/${b.bucket}/${String(b.key).replace(/^.*[\\/]/, '')}`);
+  if (ids.length > 0) {
+    try {
+      await MediaBlobModel.deleteMany({ _id: { $in: ids } });
+    } catch (err: any) {
+      console.warn('MongoDB MediaBlob delete warning:', err?.message || err);
+    }
+  }
+  const origKeys = blobKeysToRemove
+    .filter(b => b.bucket === 'originals' && Boolean(b.key))
+    .map(b => String(b.key));
+  if (origKeys.length > 0) {
+    try {
+      await deleteMediaChunksFromMongo(origKeys);
+    } catch (err: any) {
+      console.warn('MongoDB MediaChunk delete warning:', err?.message || err);
+    }
+  }
   try {
     await MediaAssetModel.updateMany(filter, { $set: { deleted: true } });
-    const ids = blobKeysToRemove
-      .filter(b => Boolean(b.key))
-      .map(b => `${b.scope}/${b.bucket}/${String(b.key).replace(/^.*[\\/]/, '')}`);
-    if (ids.length > 0) {
-      await MediaBlobModel.deleteMany({ _id: { $in: ids } });
-    }
-    const origKeys = blobKeysToRemove
-      .filter(b => b.bucket === 'originals' && Boolean(b.key))
-      .map(b => String(b.key));
-    if (origKeys.length > 0) {
-      await deleteMediaChunksFromMongo(origKeys);
-    }
   } catch (err: any) {
-    console.warn('MongoDB MediaAsset delete warning:', err?.message || err);
+    console.warn('MongoDB MediaAsset update-delete warning (trying hard delete):', err?.message || err);
+    try {
+      await MediaAssetModel.deleteMany(filter);
+    } catch (delErr: any) {
+      console.warn('MongoDB MediaAsset delete warning:', delErr?.message || delErr);
+    }
   }
 }
 
@@ -1448,7 +1466,12 @@ export async function markEventDeletedInMongo(eventId: string): Promise<void> {
       { upsert: true }
     );
   } catch (err: any) {
-    console.warn('MongoDB Event delete warning:', err?.message || err);
+    console.warn('MongoDB Event update-delete warning (trying hard delete):', err?.message || err);
+    try {
+      await EventModel.deleteMany({ id: eventId });
+    } catch (delErr: any) {
+      console.warn('MongoDB Event delete warning:', delErr?.message || delErr);
+    }
   }
 }
 
@@ -1499,7 +1522,12 @@ export async function markCustomerEventInvitesDeletedInMongo(filter: Record<stri
   try {
     await CustomerEventInviteModel.updateMany(filter, { $set: { deleted: true } });
   } catch (err: any) {
-    console.warn('MongoDB CustomerEventInvites delete warning:', err?.message || err);
+    console.warn('MongoDB CustomerEventInvites update-delete warning (trying hard delete):', err?.message || err);
+    try {
+      await CustomerEventInviteModel.deleteMany(filter);
+    } catch (delErr: any) {
+      console.warn('MongoDB CustomerEventInvites delete warning:', delErr?.message || delErr);
+    }
   }
 }
 
@@ -1537,7 +1565,12 @@ export async function markCustomerEventLinksDeletedInMongo(filter: Record<string
   try {
     await CustomerEventLinkModel.updateMany(filter, { $set: { deleted: true } });
   } catch (err: any) {
-    console.warn('MongoDB CustomerEventLinks delete warning:', err?.message || err);
+    console.warn('MongoDB CustomerEventLinks update-delete warning (trying hard delete):', err?.message || err);
+    try {
+      await CustomerEventLinkModel.deleteMany(filter);
+    } catch (delErr: any) {
+      console.warn('MongoDB CustomerEventLinks delete warning:', delErr?.message || delErr);
+    }
   }
 }
 

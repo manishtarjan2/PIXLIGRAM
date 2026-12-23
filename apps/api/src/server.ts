@@ -912,6 +912,32 @@ const backgroundReconcileActive = new Map<string, Promise<void>>();
  * Serves SQLite immediately after initial sync on a scope while refreshing MongoDB asynchronously.
  * Eliminates multi-hundred-ms MongoDB waterfalls from every read request.
  */
+function recordLocalTombstones(kind: 'event' | 'media', ids: Array<string | null | undefined>): void {
+  const cleanIds = ids.map(id => String(id || '').trim()).filter(Boolean);
+  if (cleanIds.length === 0) return;
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS deleted_tombstones (
+        kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (kind, target_id)
+      )
+    `);
+    const stmt = db.prepare(`INSERT OR IGNORE INTO deleted_tombstones (kind, target_id) VALUES (?, ?)`);
+    for (const id of cleanIds) stmt.run(kind, id);
+  } catch { }
+}
+
+function getLocalTombstoneSet(kind: 'event' | 'media'): Set<string> {
+  try {
+    const rows = db.prepare('SELECT target_id FROM deleted_tombstones WHERE kind = ?').all(kind) as Array<{ target_id: string }>;
+    return new Set(rows.map(r => String(r.target_id)));
+  } catch {
+    return new Set<string>();
+  }
+}
+
 async function runReadReconcile(
   scopeKey: string,
   forceFresh: boolean,
@@ -987,11 +1013,14 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
   const toUpsert: any[] = [];
   const toDeleteIds: string[] = [];
 
+  const deletedMediaTombstones = getLocalTombstoneSet('media');
+  const deletedEventTombstones = getLocalTombstoneSet('event');
+
   for (const doc of cloudDocs) {
     if (!doc?.id) continue;
     cloudIdSet.add(doc.id);
     const local = localMap.get(doc.id);
-    if (doc.deleted) {
+    if (doc.deleted || deletedMediaTombstones.has(doc.id) || deletedEventTombstones.has(doc.event_id)) {
       if (local) toDeleteIds.push(doc.id);
       continue;
     }
@@ -1492,11 +1521,12 @@ async function reconcileEventsAndInvitesFromMongo(force = false): Promise<void> 
         VALUES (?, ?, ?)
       `);
 
+      const deletedEventTombstones = getLocalTombstoneSet('event');
       db.transaction(() => {
         for (const ev of cloudEvents) {
           if (!ev?.id) continue;
           cloudEventIds.add(ev.id);
-          if (ev.deleted) {
+          if (ev.deleted || deletedEventTombstones.has(ev.id)) {
             db.prepare('DELETE FROM media_assets WHERE event_id = ?').run(ev.id);
             db.prepare('DELETE FROM uploader_assignments WHERE event_id = ?').run(ev.id);
             db.prepare('DELETE FROM guest_shares WHERE event_id = ?').run(ev.id);
@@ -2304,6 +2334,7 @@ app.delete('/api/v1/photographer/events/:id', authMiddleware, requireRole('photo
     db.prepare('DELETE FROM customer_event_links WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
   })();
+  recordLocalTombstones('event', [eventId]);
 
   lastEventsInvitesReconcileAt = 0;
   lastMediaReconcileAt.delete(eventId);
@@ -2378,6 +2409,7 @@ app.delete('/api/v1/photographer/events/:eventId/media/:mediaId', authMiddleware
   cleanupMediaFiles(media);
 
   db.prepare('DELETE FROM media_assets WHERE id = ?').run(mediaId);
+  recordLocalTombstones('media', [String(mediaId)]);
   await markMediaAssetsDeletedInMongo({ id: mediaId, event_id: eventId }, [
     { scope: 'events', bucket: 'originals', key: media.object_key },
     { scope: 'events', bucket: 'thumbnails', key: media.thumbnail_key },
@@ -2453,6 +2485,7 @@ app.post('/api/v1/photographer/events/:eventId/media/batch-delete', authMiddlewa
       }
     }
   })();
+  recordLocalTombstones('media', mediaIds);
   await markMediaAssetsDeletedInMongo({ id: { $in: mediaIds }, event_id: eventId }, blobRemovals);
   await invalidateEventMediaState(eventIdStr, deletedThumbKeys);
 
@@ -5242,9 +5275,20 @@ app.delete('/api/v1/admin/events/:id', authMiddleware, requireRole('admin'), asy
     db.prepare('DELETE FROM customer_event_invites WHERE event_id = ?').run(eventId);
     db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
   })();
+  recordLocalTombstones('event', [eventId]);
+  lastEventsInvitesReconcileAt = 0;
+  lastMediaReconcileAt.delete(eventId);
+  lastMediaReconcileAt.delete('__all__');
 
-  await markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals);
-  await markGuestSharesDeletedInMongo({ event_id: eventId });
+  await Promise.all([
+    markMediaAssetsDeletedInMongo({ event_id: eventId }, blobRemovals),
+    markGuestSharesDeletedInMongo({ event_id: eventId }),
+    markEventDeletedInMongo(eventId),
+    markCustomerEventInvitesDeletedInMongo({ event_id: eventId }),
+    markCustomerEventLinksDeletedInMongo({ event_id: eventId }),
+    bumpNamespaceVersion('events'),
+    bumpNamespaceVersion('guest')
+  ]);
   logAdminAudit(req.user!.id, 'EVENT_DELETED', 'EVENT', eventId, `Deleted event "${event.title}" (${assets.length} media assets removed)`);
   await flushDbSync();
 
