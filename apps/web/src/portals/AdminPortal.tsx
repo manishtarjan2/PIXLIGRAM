@@ -88,6 +88,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
 
   const [settingsForm, setSettingsForm] = useState({
     defaultDownloadPrice: 3,
+    otherPersonDownloadPrice: 50,
     maintenanceMode: false,
     maintenanceMessage: 'Platform is undergoing scheduled maintenance. Please check back shortly.',
     allowStudioSignup: true,
@@ -138,6 +139,7 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
           setSettingsForm(prev => ({
             ...prev,
             defaultDownloadPrice: Number(data.settings.defaultDownloadPrice ?? 3),
+            otherPersonDownloadPrice: Number(data.settings.otherPersonDownloadPrice ?? 50),
             maintenanceMode: Boolean(data.settings.maintenanceMode),
             maintenanceMessage: data.settings.maintenanceMessage || prev.maintenanceMessage,
             allowStudioSignup: Boolean(data.settings.allowStudioSignup),
@@ -1829,7 +1831,8 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
               </div>
               <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4 max-w-lg">
                 <div>
-                  <label className="text-xs text-slate-300 font-semibold block">Default Download Price (₹ INR per item)</label>
+                  <label className="text-xs text-slate-300 font-semibold block">Same-Person Face Match Price (₹ INR per pic)</label>
+                  <p className="text-[11px] text-slate-500 mt-0.5">Discounted rate for photos matching the guest&apos;s scanned face.</p>
                   <input
                     type="number"
                     min={0}
@@ -1837,6 +1840,18 @@ export function AdminPortal({ token, user, onLoginSuccess, showToast }: any) {
                     value={settingsForm.defaultDownloadPrice}
                     onChange={e => setSettingsForm(f => ({ ...f, defaultDownloadPrice: Math.max(0, Number(e.target.value)) }))}
                     className="w-full mt-1.5 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-base font-black text-emerald-400"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-300 font-semibold block">Other Person / Unmatched Photo Price (₹ INR per pic)</label>
+                  <p className="text-[11px] text-slate-500 mt-0.5">Charged when a guest downloads photos of other people or skips Face AI verification.</p>
+                  <input
+                    type="number"
+                    min={0}
+                    step="1"
+                    value={settingsForm.otherPersonDownloadPrice}
+                    onChange={e => setSettingsForm(f => ({ ...f, otherPersonDownloadPrice: Math.max(0, Number(e.target.value)) }))}
+                    className="w-full mt-1.5 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-base font-black text-amber-400"
                   />
                 </div>
                 <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">

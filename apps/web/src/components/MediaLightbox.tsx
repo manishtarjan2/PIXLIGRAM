@@ -242,7 +242,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
                       <CheckCircle2 className="w-4 h-4" /> Unlocked — Ready to save original {isVideo ? 'video' : 'photo'}
                     </span>
                   ) : (
-                    <>Unlock full-quality original {isVideo ? 'video' : 'photo'} for <strong className="text-white">₹{currentItem.downloadPrice || 3}</strong></>
+                    <>Unlock full-quality original {isVideo ? 'video' : 'photo'} for <strong className="text-white">₹{currentItem.downloadPrice ?? 3}</strong></>
                   )}
                 </span>
               ) : (
@@ -275,7 +275,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
                   onClick={() => onPaidUnlock(currentItem)}
                   className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 font-black hover:brightness-110 shadow-lg shadow-emerald-500/20 flex items-center gap-2 text-xs sm:text-sm"
                 >
-                  <CreditCard className="w-4 h-4" /> Pay ₹{currentItem.downloadPrice || 3} & Instant Download
+                  <CreditCard className="w-4 h-4" /> Pay ₹{currentItem.downloadPrice ?? 3} & Instant Download
                 </button>
               )}
             </div>

@@ -31,6 +31,42 @@ export function verifyToken(token: string): AuthUser | null {
   }
 }
 
+export interface FaceMatchPayload {
+  kind: 'face_match';
+  guestToken: string;
+  eventId: string;
+  matchedMediaIds: string[];
+}
+
+export function generateFaceMatchToken(payload: {
+  guestToken: string;
+  eventId: string;
+  matchedMediaIds: string[];
+}): string {
+  return jwt.sign(
+    {
+      kind: 'face_match',
+      guestToken: payload.guestToken,
+      eventId: payload.eventId,
+      matchedMediaIds: payload.matchedMediaIds
+    },
+    JWT_SECRET,
+    { expiresIn: '24h' }
+  );
+}
+
+export function verifyFaceMatchToken(token: string): FaceMatchPayload | null {
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as any;
+    if (decoded?.kind === 'face_match' && decoded.eventId && Array.isArray(decoded.matchedMediaIds)) {
+      return decoded as FaceMatchPayload;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function extractTokenUser(req: Request): AuthUser | null {
   const authHeader = req.headers.authorization;
   let token = '';

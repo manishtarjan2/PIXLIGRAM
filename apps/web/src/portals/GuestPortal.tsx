@@ -21,6 +21,7 @@ import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { LazyLoadSentinel } from '../components/SkeletonLoaders';
+import { extractAllFaceDescriptors, extractSingleFaceDescriptor, loadFaceModels } from '../utils/faceMatcher';
 
 export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenEventCode, onOpenSocialTarget }: any) {
   const [tokenInput, setTokenInput] = useState(initialToken);
@@ -48,6 +49,22 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [showBatchPaymentItems, setShowBatchPaymentItems] = useState<any[] | null>(null);
   const [visibleGuestCount, setVisibleGuestCount] = useState(120);
 
+  // Face Recognition ("Find My Photos") Tiered Pricing State
+  const [activeGuestToken, setActiveGuestToken] = useState<string>('');
+  const [faceMatchToken, setFaceMatchToken] = useState<string | null>(null);
+  const [matchedMediaIds, setMatchedMediaIds] = useState<string[]>([]);
+  const [faceFilterTab, setFaceFilterTab] = useState<'all' | 'mine' | 'others'>('all');
+  const [showFaceModal, setShowFaceModal] = useState(false);
+  const [faceScanTab, setFaceScanTab] = useState<'camera' | 'upload'>('camera');
+  const [faceScanStage, setFaceScanStage] = useState<'idle' | 'models' | 'selfie' | 'indexing' | 'matching' | 'done'>('idle');
+  const [faceScanProgress, setFaceScanProgress] = useState<{ done: number; total: number } | null>(null);
+  const [faceScanError, setFaceScanError] = useState('');
+  const [selfiePreviewUrl, setSelfiePreviewUrl] = useState<string | null>(null);
+  const [faceCameraOpen, setFaceCameraOpen] = useState(false);
+  const faceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const faceStreamRef = useRef<MediaStream | null>(null);
+  const faceFileInputRef = useRef<HTMLInputElement | null>(null);
+
   const stopCameraScanner = () => {
     if (qrStreamRef.current) {
       qrStreamRef.current.getTracks().forEach(t => t.stop());
@@ -56,11 +73,23 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     setScannerOpen(false);
   };
 
+  const stopFaceCamera = () => {
+    if (faceStreamRef.current) {
+      faceStreamRef.current.getTracks().forEach(t => t.stop());
+      faceStreamRef.current = null;
+    }
+    setFaceCameraOpen(false);
+  };
+
   useEffect(() => {
     return () => {
       if (qrStreamRef.current) {
         qrStreamRef.current.getTracks().forEach(t => t.stop());
         qrStreamRef.current = null;
+      }
+      if (faceStreamRef.current) {
+        faceStreamRef.current.getTracks().forEach(t => t.stop());
+        faceStreamRef.current = null;
       }
     };
   }, []);
@@ -254,10 +283,35 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       }
       stopCameraScanner();
       setGuestData(data);
+      setActiveGuestToken(clean);
       try { sessionStorage.setItem(`pixlix_guest_gallery_${clean}`, JSON.stringify(data)); } catch { }
       setSelectionMode(false);
       setSelectedMediaIds([]);
       setShowBatchPaymentItems(null);
+      try {
+        const faceCache = sessionStorage.getItem(`pixlix_guest_face_${clean}`);
+        if (faceCache) {
+          const parsedFace = JSON.parse(faceCache);
+          if (parsedFace?.faceMatchToken && Array.isArray(parsedFace?.matchedMediaIds)) {
+            setFaceMatchToken(parsedFace.faceMatchToken);
+            setMatchedMediaIds(parsedFace.matchedMediaIds);
+            setSelfiePreviewUrl(parsedFace.selfiePreviewUrl || null);
+            setFaceFilterTab(parsedFace.matchedMediaIds.length > 0 ? 'mine' : 'all');
+          } else {
+            setFaceMatchToken(null);
+            setMatchedMediaIds([]);
+            setFaceFilterTab('all');
+          }
+        } else {
+          setFaceMatchToken(null);
+          setMatchedMediaIds([]);
+          setFaceFilterTab('all');
+        }
+      } catch {
+        setFaceMatchToken(null);
+        setMatchedMediaIds([]);
+        setFaceFilterTab('all');
+      }
       try {
         const cacheKey = `pixlix_guest_purchases_${clean}`;
         const cached = sessionStorage.getItem(cacheKey);
@@ -484,8 +538,23 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     }
   };
 
+  const effectiveGuestToken = activeGuestToken || tokenInput.trim();
+  const samePersonPrice = Number(guestData?.pricing?.samePersonPrice ?? 3);
+  const otherPersonPrice = Number(guestData?.pricing?.otherPersonPrice ?? 50);
+  const matchedMediaSet = new Set(matchedMediaIds);
+  const hasFaceVerification = Boolean(faceMatchToken);
+
+  const enrichedGuestItems = (guestData?.items || []).map((item: any) => {
+    const isMyPhoto = hasFaceVerification && matchedMediaSet.has(item.id);
+    return {
+      ...item,
+      isMyPhoto,
+      downloadPrice: isMyPhoto ? samePersonPrice : otherPersonPrice
+    };
+  });
+
   const guestFolderNames = Array.from(
-    new Set((guestData?.items || []).map((i: any) => i.folder_name || 'All').filter((f: string) => f && f !== 'All'))
+    new Set(enrichedGuestItems.map((i: any) => i.folder_name || 'All').filter((f: string) => f && f !== 'All'))
   ) as string[];
   const guestFolderOptions = ['all', ...guestFolderNames];
   const guestTypeOptions: ('all' | 'photo' | 'video')[] = [
@@ -494,7 +563,14 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     ...(guestData?.permissions?.canViewVideos ? (['video'] as const) : [])
   ];
 
-  const filteredItems = (guestData?.items || []).filter((item: any) => {
+  const myPhotosCount = enrichedGuestItems.filter((i: any) => i.isMyPhoto).length;
+  const otherPhotosCount = enrichedGuestItems.length - myPhotosCount;
+
+  const filteredItems = enrichedGuestItems.filter((item: any) => {
+    if (hasFaceVerification) {
+      if (faceFilterTab === 'mine' && !item.isMyPhoto) return false;
+      if (faceFilterTab === 'others' && item.isMyPhoto) return false;
+    }
     const matchesSearch = item.name.toLowerCase().includes(guestSearch.toLowerCase());
     if (!matchesSearch) return false;
     const matchesFolder = guestCategory === 'all' || (item.folder_name || 'All') === guestCategory;
@@ -502,6 +578,182 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     if (guestMediaType !== 'all' && item.type !== guestMediaType) return false;
     return true;
   });
+
+  useEffect(() => {
+    if (!faceCameraOpen) return;
+    const videoEl = faceVideoRef.current;
+    const stream = faceStreamRef.current;
+    if (!videoEl || !stream) return;
+    videoEl.srcObject = stream;
+    videoEl.play().catch(() => { });
+  }, [faceCameraOpen]);
+
+  const startFaceCamera = async () => {
+    setFaceScanError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setFaceScanError('Camera is unavailable in this browser. Switch to "Upload Selfie" instead.');
+      return;
+    }
+    try {
+      stopFaceCamera();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'user' }, width: { ideal: 720 }, height: { ideal: 720 } },
+        audio: false
+      });
+      faceStreamRef.current = stream;
+      setFaceCameraOpen(true);
+    } catch (err: any) {
+      setFaceScanError(err?.message || 'Camera access denied. Use "Upload Selfie" to upload a clear face photo.');
+    }
+  };
+
+  const runFaceMatchWorkflow = async (source: HTMLCanvasElement | string, previewDataUrl?: string) => {
+    if (!effectiveGuestToken) {
+      setFaceScanError('Active guest pass not found.');
+      return;
+    }
+    setFaceScanError('');
+    setFaceScanProgress(null);
+    if (previewDataUrl) setSelfiePreviewUrl(previewDataUrl);
+
+    try {
+      setFaceScanStage('models');
+      await loadFaceModels();
+
+      setFaceScanStage('selfie');
+      const selfieDescriptor = await extractSingleFaceDescriptor(source);
+      if (!selfieDescriptor) {
+        throw new Error('Could not detect a clear face in your selfie. Try better lighting or a front-facing photo.');
+      }
+
+      const idxRes = await fetch(`/api/v1/guest/access/${encodeURIComponent(effectiveGuestToken)}/face-index`, {
+        cache: 'no-store'
+      });
+      const idxData = await idxRes.json();
+      if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
+
+      const pendingItems = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
+      const urlById = new Map<string, string>();
+      for (const gi of guestData?.items || []) {
+        const u = gi.thumbnailUrl || gi.previewUrl || gi.directThumbnailUrl;
+        if (u) urlById.set(gi.id, u);
+      }
+
+      const newDescriptors: Array<{ mediaId: string; descriptors: number[][] }> = [];
+      if (pendingItems.length > 0) {
+        setFaceScanStage('indexing');
+        const queue = pendingItems.filter((it: any) => urlById.has(it.id));
+        let done = 0;
+        setFaceScanProgress({ done: 0, total: queue.length });
+
+        const worker = async () => {
+          while (queue.length > 0) {
+            const next = queue.shift();
+            if (!next) break;
+            const imgUrl = urlById.get(next.id)!;
+            try {
+              const descriptors = await extractAllFaceDescriptors(imgUrl);
+              newDescriptors.push({ mediaId: next.id, descriptors });
+            } catch {
+              // Skip unreadable image so we don't mark it permanently empty
+            }
+            done += 1;
+            setFaceScanProgress({ done, total: pendingItems.length });
+          }
+        };
+
+        await Promise.all([worker(), worker()]);
+      }
+
+      setFaceScanStage('matching');
+      const matchRes = await fetch(`/api/v1/guest/access/${encodeURIComponent(effectiveGuestToken)}/face-match`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          selfieDescriptor,
+          newDescriptors
+        })
+      });
+      const matchData = await matchRes.json();
+      if (!matchRes.ok) throw new Error(matchData.error || 'Face matching failed');
+
+      const matchedIds: string[] = Array.isArray(matchData.matchedMediaIds) ? matchData.matchedMediaIds : [];
+      setFaceMatchToken(matchData.faceMatchToken || null);
+      setMatchedMediaIds(matchedIds);
+      setFaceScanStage('done');
+      setFaceFilterTab(matchedIds.length > 0 ? 'mine' : 'all');
+
+      try {
+        sessionStorage.setItem(
+          `pixlix_guest_face_${effectiveGuestToken}`,
+          JSON.stringify({
+            faceMatchToken: matchData.faceMatchToken,
+            matchedMediaIds: matchedIds,
+            selfiePreviewUrl: previewDataUrl || selfiePreviewUrl || null
+          })
+        );
+      } catch { }
+
+      stopFaceCamera();
+      setShowFaceModal(false);
+      if (matchedIds.length > 0) {
+        try { confetti({ particleCount: 45, spread: 60, origin: { y: 0.7 } }); } catch { }
+        showToast(`Found ${matchedIds.length} photo(s) with you at ₹${samePersonPrice}/pic!`);
+      } else {
+        showToast(`No matching photos found yet — other people's photos remain ₹${otherPersonPrice}/pic.`, 'error');
+      }
+    } catch (err: any) {
+      setFaceScanError(err?.message || 'Face scan failed');
+      setFaceScanStage('idle');
+    }
+  };
+
+  const handleCaptureSelfieSnapshot = async () => {
+    const video = faceVideoRef.current;
+    if (!video || video.readyState < 2) {
+      setFaceScanError('Camera is still warming up. Wait a moment and tap Capture.');
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    stopFaceCamera();
+    await runFaceMatchWorkflow(canvas, dataUrl);
+  };
+
+  const handleUploadSelfieFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      await runFaceMatchWorkflow(objectUrl, objectUrl);
+    } finally {
+      // Keep preview valid while in session via state? Convert small thumbnail or keep objectUrl until reload
+    }
+  };
+
+  const handleSelectMyPhotos = () => {
+    const myUnpaidIds = enrichedGuestItems
+      .filter((i: any) => i.isMyPhoto && !purchasedDownloadUrls[i.id])
+      .map((i: any) => i.id);
+    if (myUnpaidIds.length === 0) {
+      const myAllIds = enrichedGuestItems.filter((i: any) => i.isMyPhoto).map((i: any) => i.id);
+      if (myAllIds.length === 0) {
+        showToast('No matched photos yet — tap Find My Photos first!');
+        return;
+      }
+      setSelectionMode(true);
+      setSelectedMediaIds(myAllIds);
+      return;
+    }
+    setSelectionMode(true);
+    setSelectedMediaIds(myUnpaidIds);
+  };
 
   const toggleMediaSelection = (mediaId: string) => {
     setSelectedMediaIds(prev =>
@@ -526,7 +778,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const handleGuestBatchDownload = async () => {
     if (!guestData?.permissions?.canDownload || selectedMediaIds.length === 0 || downloadingBatch) return;
     const selectedSet = new Set(selectedMediaIds);
-    const itemsToProcess = (guestData.items || []).filter((m: any) => selectedSet.has(m.id));
+    const itemsToProcess = enrichedGuestItems.filter((m: any) => selectedSet.has(m.id));
     if (itemsToProcess.length === 0) return;
 
     const unpaidItems = itemsToProcess.filter((m: any) => !purchasedDownloadUrls[m.id]);
@@ -708,16 +960,46 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           <p className="text-xs text-slate-400 mt-0.5">📍 {guestData.event.venue} • 📅 {guestData.event.eventDate}</p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setFaceScanError('');
+              if (faceScanStage === 'done') setFaceScanStage('idle');
+              setShowFaceModal(true);
+            }}
+            className={`px-4 py-2.5 rounded-2xl text-xs font-extrabold inline-flex items-center gap-2 transition-all shadow-lg ${
+              hasFaceVerification
+                ? 'bg-emerald-500/15 border border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-gradient-to-r from-cyan-500 to-teal-500 text-slate-950 hover:brightness-110 shadow-cyan-500/20'
+            }`}
+          >
+            {selfiePreviewUrl && hasFaceVerification ? (
+              <img src={selfiePreviewUrl} alt="Me" className="w-5 h-5 rounded-full object-cover border border-emerald-400" />
+            ) : (
+              <ScanLine className="w-4 h-4" />
+            )}
+            <span>{hasFaceVerification ? `My Photos (${myPhotosCount}) • Rescan` : '✨ Find My Photos (Face AI)'}</span>
+          </button>
+
           <div className="p-3 rounded-2xl bg-cyan-950/40 border border-cyan-800/40 text-xs text-cyan-300 text-right">
             <span className="text-[10px] text-slate-400 uppercase block font-semibold">
-              {canDownload ? 'Pay-per-Download' : 'View-Only Invite'}
+              {canDownload ? 'Smart Face Pricing' : 'View-Only Invite'}
             </span>
-            <strong>{canDownload ? '₹3 per original file' : 'Downloads Disabled'}</strong>
+            <strong>
+              {canDownload
+                ? `₹${samePersonPrice} Your Photo • ₹${otherPersonPrice} Others`
+                : 'Downloads Disabled'}
+            </strong>
           </div>
           <button
             onClick={() => {
               setGuestData(null);
+              setActiveGuestToken('');
+              setFaceMatchToken(null);
+              setMatchedMediaIds([]);
+              setFaceFilterTab('all');
+              setSelfiePreviewUrl(null);
               setSelectedMediaIds([]);
               setSelectionMode(false);
               setPurchasedPhotos([]);
@@ -730,6 +1012,89 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           </button>
         </div>
       </div>
+
+      {/* 1.5 Google Photos-Style Face AI Tier Banner */}
+      {canDownload && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          {!hasFaceVerification ? (
+            <>
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-xs sm:text-sm font-bold text-white">
+                    Find all photos with your face — unlock at ₹{samePersonPrice}/pic instead of ₹{otherPersonPrice}/pic!
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Take a quick selfie or upload 1 photo. AI finds solo &amp; group shots of you automatically.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setFaceScanError('');
+                  setFaceScanStage('idle');
+                  setShowFaceModal(true);
+                }}
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-xs shrink-0 inline-flex items-center justify-center gap-1.5"
+              >
+                <Camera className="w-4 h-4" /> Scan My Face Now
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFaceFilterTab('mine')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                    faceFilterTab === 'mine'
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
+                      : 'bg-slate-950 text-emerald-300 border-emerald-800/50 hover:border-emerald-500/60'
+                  }`}
+                >
+                  ✨ My Photos ({myPhotosCount}) • ₹{samePersonPrice}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFaceFilterTab('others')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                    faceFilterTab === 'others'
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-950 text-amber-300 border-amber-800/50 hover:border-amber-500/60'
+                  }`}
+                >
+                  Other People ({otherPhotosCount}) • ₹{otherPersonPrice}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFaceFilterTab('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                    faceFilterTab === 'all'
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:text-white'
+                  }`}
+                >
+                  All ({enrichedGuestItems.length})
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                {myPhotosCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectMyPhotos}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" /> Select My Photos ({myPhotosCount})
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {/* 2. Filter and Search Bar for Guest */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-4 p-3 sm:p-4 rounded-2xl bg-slate-900 border border-slate-800">
@@ -792,9 +1157,9 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       {/* Multi-Select Batch Download Bar for Guest */}
       {canDownload && (selectionMode || selectedMediaIds.length > 0) && filteredItems.length > 0 && (() => {
         const selectedSet = new Set(selectedMediaIds);
-        const selectedList = (guestData?.items || []).filter((m: any) => selectedSet.has(m.id));
+        const selectedList = enrichedGuestItems.filter((m: any) => selectedSet.has(m.id));
         const unpaidList = selectedList.filter((m: any) => !purchasedDownloadUrls[m.id]);
-        const totalDue = unpaidList.reduce((sum: number, m: any) => sum + Number(m.downloadPrice || 3), 0);
+        const totalDue = unpaidList.reduce((sum: number, m: any) => sum + Number(m.downloadPrice ?? otherPersonPrice), 0);
         return (
           <div className="sticky top-20 z-30 p-3 sm:p-3.5 rounded-2xl bg-cyan-950/95 backdrop-blur-md border border-cyan-700 shadow-2xl flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-cyan-200 text-xs font-bold">
@@ -898,6 +1263,17 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   </button>
                 )}
                 <div className="relative aspect-[4/3] bg-slate-950 overflow-hidden">
+                  {hasFaceVerification && (
+                    <span
+                      className={`absolute bottom-11 left-2 z-20 px-2 py-0.5 rounded-md text-[10px] font-bold border backdrop-blur-sm ${
+                        item.isMyPhoto
+                          ? 'bg-emerald-950/90 text-emerald-300 border-emerald-500/50'
+                          : 'bg-amber-950/85 text-amber-300 border-amber-500/40'
+                      }`}
+                    >
+                      {item.isMyPhoto ? '✓ You' : `Other • ₹${item.downloadPrice}`}
+                    </span>
+                  )}
                   {item.thumbnailUrl || item.previewUrl ? (
                     <img
                       src={item.thumbnailUrl || item.previewUrl}
@@ -972,9 +1348,13 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                         setShowBatchPaymentItems(null);
                         setShowPaymentModal(item);
                       }}
-                      className="px-2 py-0.5 rounded bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-[11px]"
+                      className={`px-2 py-0.5 rounded hover:brightness-110 font-bold text-[11px] ${
+                        item.isMyPhoto
+                          ? 'bg-emerald-400 text-slate-950'
+                          : 'bg-amber-400 text-slate-950'
+                      }`}
                     >
-                      ₹{item.downloadPrice || 3}
+                      ₹{item.downloadPrice ?? otherPersonPrice}
                     </button>
                   )}
                 </div>
@@ -1018,12 +1398,186 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           photo={showPaymentModal}
           items={showBatchPaymentItems || undefined}
           eventTitle={guestData.event.title}
+          guestToken={effectiveGuestToken}
+          faceMatchToken={faceMatchToken}
           onClose={() => {
             setShowPaymentModal(null);
             setShowBatchPaymentItems(null);
           }}
           onSuccess={handlePaymentSuccess}
         />
+      )}
+
+      {/* Google Photos-style Find My Photos Face AI Modal */}
+      {showFaceModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-fade-in">
+          <div className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden">
+            <div className="p-5 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Find My Photos (Face AI)</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Your photos ₹{samePersonPrice}/pic • Other people ₹{otherPersonPrice}/pic
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  stopFaceCamera();
+                  setShowFaceModal(false);
+                }}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {faceScanError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{faceScanError}</span>
+                </div>
+              )}
+
+              {faceScanStage !== 'idle' && faceScanStage !== 'done' ? (
+                <div className="py-6 text-center space-y-3">
+                  <RefreshCw className="w-9 h-9 text-cyan-400 animate-spin mx-auto" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-white">
+                      {faceScanStage === 'models' && 'Loading Face Recognition AI...'}
+                      {faceScanStage === 'selfie' && 'Reading your facial geometry...'}
+                      {faceScanStage === 'indexing' &&
+                        `Scanning event gallery (${faceScanProgress?.done || 0}/${faceScanProgress?.total || 0})...`}
+                      {faceScanStage === 'matching' && 'Matching all solo & group photos...'}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Runs securely in your browser. Only numeric face vectors are matched.
+                    </p>
+                  </div>
+                  {faceScanProgress && faceScanProgress.total > 0 && (
+                    <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-300"
+                        style={{ width: `${Math.round((faceScanProgress.done / faceScanProgress.total) * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFaceScanTab('camera');
+                        setFaceScanError('');
+                      }}
+                      className={`py-2 rounded-lg text-xs font-bold transition-all ${
+                        faceScanTab === 'camera'
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Live Selfie Camera
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopFaceCamera();
+                        setFaceScanTab('upload');
+                        setFaceScanError('');
+                      }}
+                      className={`py-2 rounded-lg text-xs font-bold transition-all ${
+                        faceScanTab === 'upload'
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Upload 1 Photo
+                    </button>
+                  </div>
+
+                  {faceScanTab === 'camera' ? (
+                    <div className="space-y-3">
+                      {!faceCameraOpen ? (
+                        <div className="p-6 rounded-2xl bg-slate-950 border border-dashed border-slate-700 text-center space-y-3">
+                          <Camera className="w-10 h-10 text-cyan-400 mx-auto" />
+                          <p className="text-xs text-slate-300">
+                            Look straight at your camera to instantly find every photo featuring you.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={startFaceCamera}
+                            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-teal-500 text-slate-950 font-extrabold text-xs"
+                          >
+                            Start Camera
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="relative rounded-2xl overflow-hidden bg-black aspect-square max-h-72 mx-auto border border-cyan-500/40">
+                            <video
+                              ref={faceVideoRef}
+                              autoPlay
+                              playsInline
+                              muted
+                              className="w-full h-full object-cover scale-x-[-1]"
+                            />
+                            <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                              <div className="w-44 h-56 rounded-full border-2 border-dashed border-cyan-400/80" />
+                            </div>
+                          </div>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={handleCaptureSelfieSnapshot}
+                              className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-extrabold text-xs"
+                            >
+                              Capture &amp; Find My Photos
+                            </button>
+                            <button
+                              type="button"
+                              onClick={stopFaceCamera}
+                              className="px-4 py-2.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold"
+                            >
+                              Stop
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-6 rounded-2xl bg-slate-950 border border-dashed border-slate-700 text-center space-y-3">
+                      <UploadCloud className="w-10 h-10 text-cyan-400 mx-auto" />
+                      <p className="text-xs text-slate-300">
+                        Choose a clear solo selfie or portrait photo of yourself from your device.
+                      </p>
+                      <input
+                        ref={faceFileInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handleUploadSelfieFile}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => faceFileInputRef.current?.click()}
+                        className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-extrabold text-xs"
+                      >
+                        Choose Selfie Photo
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

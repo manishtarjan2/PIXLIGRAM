@@ -79,6 +79,7 @@ const MediaAssetSchema = new Schema({
   stream_preview_key: { type: String },
   processing_status: { type: String, default: 'ready' },
   download_price: { type: Number, default: 3.0 },
+  face_descriptors: { type: String },
   deleted: { type: Boolean, default: false },
   created_at: { type: String }
 });

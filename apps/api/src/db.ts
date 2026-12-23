@@ -327,6 +327,7 @@ export async function initDatabase() {
       folder_name TEXT NOT NULL DEFAULT 'All',
       processing_status TEXT NOT NULL DEFAULT 'ready',
       download_price REAL NOT NULL DEFAULT 3.0,
+      face_descriptors TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -747,6 +748,9 @@ export async function initDatabase() {
   } catch (e) { }
   try {
     sqlDb.exec("ALTER TABLE social_posts ADD COLUMN visual_meta TEXT");
+  } catch (e) { }
+  try {
+    sqlDb.exec("ALTER TABLE media_assets ADD COLUMN face_descriptors TEXT");
   } catch (e) { }
 
   // Allow independent accounts per role (e.g. Studio vs Customer with same or different emails)

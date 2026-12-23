@@ -12,7 +12,7 @@ import { v4 as uuidv4 } from 'uuid';
 import qrcode from 'qrcode';
 
 import { initDatabase, db, saveDb, flushDbSync, getDb, getDbVersion, syncLatestFromMongoIfNewer } from './db';
-import { authMiddleware, requireRole, generateToken, extractTokenUser } from './auth';
+import { authMiddleware, requireRole, generateToken, extractTokenUser, generateFaceMatchToken, verifyFaceMatchToken } from './auth';
 import { MediaService, STORAGE_DIRS, MEDIA_SCOPE_DIRS, MediaScope, resolveStorageFile, resolveStorageFileOrDefault, ensureStorageFile, syncFileToMongo, collectMongoBlob, PendingMongoBlob } from './media';
 import { PaymentService } from './payment';
 
@@ -393,8 +393,10 @@ function ensureAppSettingsTable() {
 
 function mapToPlatformSettings(map: Map<string, string>) {
   const parsedPrice = Number(map.get('default_download_price') ?? '3');
+  const parsedOtherPrice = Number(map.get('other_person_download_price') ?? '50');
   return {
     defaultDownloadPrice: Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 3,
+    otherPersonDownloadPrice: Number.isFinite(parsedOtherPrice) && parsedOtherPrice >= 0 ? parsedOtherPrice : 50,
     maintenanceMode: map.get('maintenance_mode') === 'true',
     maintenanceMessage: map.get('maintenance_message') || 'Platform is undergoing scheduled maintenance. Please check back shortly.',
     allowStudioSignup: map.get('allow_studio_signup') !== 'false',
@@ -959,7 +961,8 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
       !local ||
       local.folder_name !== (doc.folder_name || 'All') ||
       local.original_filename !== doc.original_filename ||
-      (local.stream_preview_key || null) !== (doc.stream_preview_key || null)
+      (local.stream_preview_key || null) !== (doc.stream_preview_key || null) ||
+      (local.face_descriptors || null) !== (doc.face_descriptors || null)
     ) {
       toUpsert.push(doc);
     }
@@ -980,8 +983,8 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
     INSERT OR REPLACE INTO media_assets (
       id, event_id, uploaded_by, object_key, original_filename, type, mime_type, size,
       width, height, duration, folder_name, thumbnail_key, preview_key, stream_preview_key,
-      processing_status, download_price, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      processing_status, download_price, face_descriptors, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const deleteStmt = db.prepare('DELETE FROM media_assets WHERE id = ?');
 
@@ -1005,6 +1008,7 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
         d.stream_preview_key || null,
         d.processing_status || 'ready',
         d.download_price ?? 3.0,
+        d.face_descriptors || null,
         d.created_at || new Date().toISOString()
       );
     }
@@ -3289,7 +3293,9 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
            COALESCE(duration, 0) as duration,
            thumbnail_key, preview_key, stream_preview_key,
            COALESCE(folder_name, 'All') as folder_name,
-           processing_status, download_price, created_at
+           processing_status, download_price,
+           CASE WHEN face_descriptors IS NOT NULL THEN 1 ELSE 0 END as has_face_index,
+           created_at
     FROM media_assets
     WHERE event_id = ?
     ORDER BY created_at DESC
@@ -3302,6 +3308,7 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
     const previewVer = '?wm=5';
     return {
       ...m,
+      hasFaceIndex: Boolean(m.has_face_index),
       previewSize,
       isStreamCompressed: Boolean(previewSize && previewSize > 0),
       thumbnailUrl: m.thumbnail_key ? `/api/v1/storage/thumbnails/${m.thumbnail_key}${demoThumbVer}` : null,
@@ -3316,6 +3323,119 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
   res.json(items);
+});
+
+function parseFaceDescriptors(raw?: string | null): number[][] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (vec: unknown): vec is number[] =>
+        Array.isArray(vec) && vec.length >= 64 && vec.every(v => typeof v === 'number' && Number.isFinite(v))
+    );
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeFaceDescriptors(rawDescriptors: unknown): number[][] {
+  if (!Array.isArray(rawDescriptors)) return [];
+  const clean: number[][] = [];
+  for (const vec of rawDescriptors.slice(0, 40)) {
+    if (!Array.isArray(vec) || vec.length < 64 || vec.length > 512) continue;
+    const nums: number[] = [];
+    let valid = true;
+    for (const v of vec) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) {
+        valid = false;
+        break;
+      }
+      nums.push(Math.round(n * 10000) / 10000);
+    }
+    if (valid) clean.push(nums);
+  }
+  return clean;
+}
+
+function computeEuclideanDistance(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return Number.POSITIVE_INFINITY;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+async function persistMediaFaceDescriptors(
+  eventId: string,
+  entries: unknown
+): Promise<number> {
+  if (!Array.isArray(entries) || entries.length === 0) return 0;
+  const normalized: Array<{ mediaId: string; json: string }> = [];
+  const checkStmt = db.prepare('SELECT id FROM media_assets WHERE id = ? AND event_id = ?');
+
+  for (const item of entries.slice(0, 500)) {
+    const mediaId = String((item as any)?.mediaId || '').trim();
+    if (!mediaId) continue;
+    if (!checkStmt.get(mediaId, eventId)) continue;
+    const descriptors = sanitizeFaceDescriptors((item as any)?.descriptors);
+    normalized.push({ mediaId, json: JSON.stringify(descriptors) });
+  }
+  if (normalized.length === 0) return 0;
+
+  const updStmt = db.prepare('UPDATE media_assets SET face_descriptors = ? WHERE id = ? AND event_id = ?');
+  db.transaction(() => {
+    for (const entry of normalized) {
+      updStmt.run(entry.json, entry.mediaId, eventId);
+    }
+  })();
+
+  const updatedRows = normalized
+    .map(entry => db.prepare('SELECT * FROM media_assets WHERE id = ?').get(entry.mediaId) as any)
+    .filter(Boolean);
+
+  await Promise.all([
+    updatedRows.length > 0 ? upsertMediaAssetsToMongo(updatedRows) : Promise.resolve(),
+    invalidateEventMediaState(eventId),
+    flushDbSync()
+  ]);
+
+  return normalized.length;
+}
+
+// Get stored face embeddings for Studio workspace (Google Photos-style People clustering)
+app.get('/api/v1/events/:id/face-index', authMiddleware, requireRole('photographer', 'uploader', 'customer', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const eventId = String(req.params.id || '');
+  await reconcileEventMediaFromMongo(eventId);
+  const rows = db.prepare(`
+    SELECT id, type, face_descriptors
+    FROM media_assets
+    WHERE event_id = ? AND processing_status = 'ready' AND type = 'photo'
+    ORDER BY created_at DESC
+  `).all(eventId) as Array<{ id: string; type: string; face_descriptors?: string | null }>;
+
+  res.json({
+    totalPhotos: rows.length,
+    indexedCount: rows.filter(r => r.face_descriptors !== null && r.face_descriptors !== undefined).length,
+    items: rows.map(r => ({
+      mediaId: r.id,
+      hasFaceIndex: r.face_descriptors !== null && r.face_descriptors !== undefined,
+      descriptors: parseFaceDescriptors(r.face_descriptors)
+    }))
+  });
+});
+
+// Save extracted face embeddings from Studio/Uploader/Admin workspace
+app.post('/api/v1/events/:id/face-index', authMiddleware, requireRole('photographer', 'uploader', 'admin'), async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const eventId = String(req.params.id || '');
+  const { items } = req.body || {};
+  const savedCount = await persistMediaFaceDescriptors(eventId, items);
+  res.json({ savedCount });
 });
 
 // ==========================================
@@ -3942,7 +4062,8 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     SELECT id, original_filename, type, mime_type, size, width, height,
            COALESCE(duration, 0) as duration,
            COALESCE(folder_name, 'All') as folder_name,
-           thumbnail_key, preview_key, stream_preview_key, download_price
+           thumbnail_key, preview_key, stream_preview_key, download_price,
+           CASE WHEN face_descriptors IS NOT NULL THEN 1 ELSE 0 END as has_face_index
     FROM media_assets
     WHERE event_id = ? AND processing_status = 'ready'
     ORDER BY created_at DESC
@@ -3964,6 +4085,8 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
     ? Math.min(inviteExpiresMs, galleryExpiresMs)
     : galleryExpiresMs;
   const effectiveRemainingDays = Math.max(0, Math.ceil((effectiveExpiresMs - Date.now()) / 86400_000));
+  const samePersonPrice = PaymentService.getDefaultDownloadPrice();
+  const otherPersonPrice = PaymentService.getOtherPersonDownloadPrice();
 
   const guestPayload = {
     event: {
@@ -3978,6 +4101,10 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       canViewPhotos,
       canViewVideos,
       canDownload: Boolean(share.can_download)
+    },
+    pricing: {
+      samePersonPrice,
+      otherPersonPrice
     },
     items: permittedMedia.map(m => ({
       id: m.id,
@@ -3995,13 +4122,123 @@ app.get('/api/v1/guest/access/:token', async (req: Request, res: Response) => {
       streamUrl: m.type === 'video' ? `/api/v1/guest/access/${encodeURIComponent(tokenParam)}/media/${m.id}/stream` : null,
       directThumbnailUrl: m.thumbnail_key ? `/storage/thumbnails/${m.thumbnail_key}${String(m.thumbnail_key).startsWith('demo_') ? '?wm=5' : ''}` : null,
       directPreviewUrl: m.preview_key ? `/storage/previews/${m.preview_key}?wm=5` : null,
-      downloadPrice: m.download_price || 3.0
+      hasFaceIndex: Boolean(m.has_face_index),
+      downloadPrice: m.download_price || samePersonPrice
     }))
   };
   await cacheSetJson(cacheKey, guestPayload, 20);
   res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
   res.setHeader('X-Pixlix-Cache', 'MISS');
   res.json(guestPayload);
+});
+
+// Get face index status & descriptors for an authorized Guest Share token
+app.get('/api/v1/guest/access/:token/face-index', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const tokenParam = String(req.params.token || '').trim();
+  await reconcileGuestSharesFromMongo({ token: tokenParam });
+  const share = db.prepare(`
+    SELECT gs.*, e.status as event_status
+    FROM guest_shares gs
+    JOIN events e ON gs.event_id = e.id
+    WHERE gs.token = ?
+  `).get(tokenParam) as any;
+
+  if (!share) return res.status(404).json({ error: 'Invalid or expired guest code' });
+  if (share.revoked_at) return res.status(403).json({ error: 'This guest invitation has been revoked' });
+  if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(403).json({ error: 'This guest link has expired' });
+  if (share.event_status === 'suspended') return res.status(403).json({ error: 'This event gallery has been suspended.' });
+
+  await reconcileEventMediaFromMongo(share.event_id);
+  const rows = db.prepare(`
+    SELECT id, face_descriptors
+    FROM media_assets
+    WHERE event_id = ? AND processing_status = 'ready' AND type = 'photo'
+    ORDER BY created_at DESC
+  `).all(share.event_id) as Array<{ id: string; face_descriptors?: string | null }>;
+
+  res.json({
+    samePersonPrice: PaymentService.getDefaultDownloadPrice(),
+    otherPersonPrice: PaymentService.getOtherPersonDownloadPrice(),
+    totalPhotos: rows.length,
+    indexedCount: rows.filter(r => r.face_descriptors !== null && r.face_descriptors !== undefined).length,
+    items: rows.map(r => ({
+      id: r.id,
+      hasFaceIndex: r.face_descriptors !== null && r.face_descriptors !== undefined,
+      descriptors: parseFaceDescriptors(r.face_descriptors)
+    }))
+  });
+});
+
+// Match guest selfie descriptor against event photos -> persists newly indexed photos & returns signed faceMatchToken
+app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const tokenParam = String(req.params.token || '').trim();
+  await reconcileGuestSharesFromMongo({ token: tokenParam });
+  const share = db.prepare(`
+    SELECT gs.*, e.status as event_status
+    FROM guest_shares gs
+    JOIN events e ON gs.event_id = e.id
+    WHERE gs.token = ?
+  `).get(tokenParam) as any;
+
+  if (!share) return res.status(404).json({ error: 'Invalid or expired guest code' });
+  if (share.revoked_at) return res.status(403).json({ error: 'This guest invitation has been revoked' });
+  if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(403).json({ error: 'This guest link has expired' });
+  if (share.event_status === 'suspended') return res.status(403).json({ error: 'This event gallery has been suspended.' });
+
+  const cleanSelfie = sanitizeFaceDescriptors([req.body?.selfieDescriptor])[0];
+  if (!cleanSelfie) {
+    return res.status(400).json({ error: 'A valid face selfie descriptor is required to scan your photos.' });
+  }
+
+  if (Array.isArray(req.body?.newDescriptors) && req.body.newDescriptors.length > 0) {
+    await persistMediaFaceDescriptors(share.event_id, req.body.newDescriptors);
+  } else {
+    await reconcileEventMediaFromMongo(share.event_id);
+  }
+
+  const thresholdRaw = Number(req.body?.threshold);
+  const threshold = Number.isFinite(thresholdRaw) ? Math.min(0.62, Math.max(0.42, thresholdRaw)) : 0.56;
+
+  const photos = db.prepare(`
+    SELECT id, face_descriptors
+    FROM media_assets
+    WHERE event_id = ? AND processing_status = 'ready' AND type = 'photo'
+  `).all(share.event_id) as Array<{ id: string; face_descriptors?: string | null }>;
+
+  const matchedMediaIds: string[] = [];
+  const matchDistances: Record<string, number> = {};
+
+  for (const photo of photos) {
+    const faceVecs = parseFaceDescriptors(photo.face_descriptors);
+    if (faceVecs.length === 0) continue;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const faceVec of faceVecs) {
+      const d = computeEuclideanDistance(cleanSelfie, faceVec);
+      if (d < bestDist) bestDist = d;
+    }
+    if (bestDist <= threshold) {
+      matchedMediaIds.push(photo.id);
+      matchDistances[photo.id] = Math.round(bestDist * 1000) / 1000;
+    }
+  }
+
+  const faceMatchToken = generateFaceMatchToken({
+    guestToken: tokenParam,
+    eventId: share.event_id,
+    matchedMediaIds
+  });
+
+  res.json({
+    matchedMediaIds,
+    matchDistances,
+    samePersonPrice: PaymentService.getDefaultDownloadPrice(),
+    otherPersonPrice: PaymentService.getOtherPersonDownloadPrice(),
+    totalPhotosChecked: photos.length,
+    threshold,
+    faceMatchToken
+  });
 });
 
 // Stream video/media preview for an authorized Guest Share token (with Range support)
@@ -4039,7 +4276,24 @@ app.get('/api/v1/guest/access/:token/media/:mediaId/stream', async (req: Request
   return streamEventMediaAsset(req, res, media);
 });
 
-// Create Order for ₹3 Photo/Video Download (SRS 4.6, 5.5, BR-06)
+function resolveOrderFaceMatchSet(req: Request): Set<string> | null | undefined {
+  const guestToken = String(req.body?.guestToken || '').trim();
+  const faceMatchToken = String(req.body?.faceMatchToken || '').trim();
+  const user = extractTokenUser(req);
+  if (!guestToken && user) {
+    return undefined;
+  }
+  if (!faceMatchToken) {
+    return null;
+  }
+  const verified = verifyFaceMatchToken(faceMatchToken);
+  if (!verified || (guestToken && verified.guestToken !== guestToken)) {
+    return null;
+  }
+  return new Set(verified.matchedMediaIds || []);
+}
+
+// Create Order for Photo/Video Download (same person ₹3 if face-verified, otherwise ₹50/pic)
 app.post('/api/v1/media/:mediaId/create-order', async (req: Request, res: Response) => {
   await ensureAppReady();
   try {
@@ -4049,7 +4303,8 @@ app.post('/api/v1/media/:mediaId/create-order', async (req: Request, res: Respon
     if (!exists) {
       await reconcileEventMediaFromMongo(undefined, true);
     }
-    const order = PaymentService.createDownloadOrder(mediaId, buyerName || 'Guest User');
+    const matchedSet = resolveOrderFaceMatchSet(req);
+    const order = PaymentService.createDownloadOrder(mediaId, buyerName || 'Guest User', matchedSet);
     await flushDbSync();
     const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.orderId) as any;
     const orderItems = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.orderId) as any[];
@@ -4079,7 +4334,8 @@ app.post('/api/v1/media/batch-order', async (req: Request, res: Response) => {
         break;
       }
     }
-    const order = PaymentService.createBatchDownloadOrder(ids, buyerName || 'Guest User');
+    const matchedSet = resolveOrderFaceMatchSet(req);
+    const order = PaymentService.createBatchDownloadOrder(ids, buyerName || 'Guest User', matchedSet);
     await flushDbSync();
     const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.orderId) as any;
     const orderItems = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.orderId) as any[];
@@ -4907,6 +5163,7 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
   ensureAppSettingsTable();
   const {
     defaultDownloadPrice,
+    otherPersonDownloadPrice,
     maintenanceMode,
     maintenanceMessage,
     allowStudioSignup,
@@ -4943,6 +5200,11 @@ app.put('/api/v1/admin/settings', authMiddleware, requireRole('admin'), async (r
       db.prepare('UPDATE media_assets SET download_price = ?').run(cleanPrice);
       changed.push('updated existing media prices');
     }
+  }
+  if (otherPersonDownloadPrice !== undefined && Number.isFinite(Number(otherPersonDownloadPrice))) {
+    const cleanOtherPrice = Math.max(0, Math.round(Number(otherPersonDownloadPrice) * 100) / 100);
+    setKey('other_person_download_price', String(cleanOtherPrice));
+    changed.push(`otherPersonDownloadPrice=₹${cleanOtherPrice}`);
   }
   if (maintenanceMode !== undefined) {
     setKey('maintenance_mode', maintenanceMode ? 'true' : 'false');

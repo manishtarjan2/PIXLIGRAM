@@ -13,6 +13,7 @@ export interface CheckoutResult {
 export class PaymentService {
   // Configurable default download price in INR (SRS Section 5.5, BR-06)
   static DEFAULT_PHOTO_PRICE = 3.0;
+  static DEFAULT_OTHER_PERSON_PRICE = 50.0;
 
   static getDefaultDownloadPrice(): number {
     try {
@@ -21,6 +22,26 @@ export class PaymentService {
       if (Number.isFinite(parsed) && parsed >= 0) return parsed;
     } catch { }
     return this.DEFAULT_PHOTO_PRICE;
+  }
+
+  static getOtherPersonDownloadPrice(): number {
+    try {
+      const row = db.prepare("SELECT value FROM app_settings WHERE key = 'other_person_download_price'").get() as { value?: string } | undefined;
+      const parsed = Number(row?.value);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    } catch { }
+    return this.DEFAULT_OTHER_PERSON_PRICE;
+  }
+
+  static resolveDownloadUnitPrice(mediaRow: any, matchedMediaIdSet?: Set<string> | null): number {
+    const samePersonPrice = Number(mediaRow?.download_price ?? this.getDefaultDownloadPrice());
+    if (matchedMediaIdSet === undefined) {
+      return samePersonPrice;
+    }
+    if (matchedMediaIdSet && matchedMediaIdSet.has(mediaRow.id)) {
+      return samePersonPrice;
+    }
+    return this.getOtherPersonDownloadPrice();
   }
 
   // Create order for Event Package
@@ -42,13 +63,13 @@ export class PaymentService {
     };
   }
 
-  // Create order for Photo Download (₹3 default)
-  static createDownloadOrder(mediaId: string, buyerId: string = 'guest') {
+  // Create order for Photo Download (₹3 same-person matched default, ₹50 other person)
+  static createDownloadOrder(mediaId: string, buyerId: string = 'guest', matchedMediaIdSet?: Set<string> | null) {
     const media = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(mediaId) as any;
     if (!media) throw new Error('Media asset not found');
 
     const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
-    const price = media.download_price ?? this.getDefaultDownloadPrice();
+    const price = this.resolveDownloadUnitPrice(media, matchedMediaIdSet);
 
     db.transaction(() => {
       db.prepare(`
@@ -72,7 +93,7 @@ export class PaymentService {
   }
 
   // Create order for Batch Photo/Video Download
-  static createBatchDownloadOrder(mediaIds: string[], buyerId: string = 'guest') {
+  static createBatchDownloadOrder(mediaIds: string[], buyerId: string = 'guest', matchedMediaIdSet?: Set<string> | null) {
     const uniqueIds = Array.from(new Set(mediaIds.map(id => String(id || '').trim()).filter(Boolean)));
     if (uniqueIds.length === 0) throw new Error('No media items selected');
 
@@ -84,8 +105,7 @@ export class PaymentService {
 
     const orderId = `ord_dl_${uuidv4().slice(0, 8)}`;
     const eventId = mediaItems[0].event_id;
-    const defaultPrice = this.getDefaultDownloadPrice();
-    const totalAmount = mediaItems.reduce((sum, m) => sum + Number(m.download_price ?? defaultPrice), 0);
+    const totalAmount = mediaItems.reduce((sum, m) => sum + this.resolveDownloadUnitPrice(m, matchedMediaIdSet), 0);
 
     db.transaction(() => {
       db.prepare(`
@@ -95,7 +115,7 @@ export class PaymentService {
 
       for (const m of mediaItems) {
         const orderItemId = `item_${uuidv4().slice(0, 8)}`;
-        const price = Number(m.download_price ?? defaultPrice);
+        const price = this.resolveDownloadUnitPrice(m, matchedMediaIdSet);
         db.prepare(`
           INSERT INTO order_items (id, order_id, media_asset_id, unit_price)
           VALUES (?, ?, ?, ?)

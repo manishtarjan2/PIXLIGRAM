@@ -22,6 +22,7 @@ import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, compressImageForUpload, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
+import { clusterFacesByPerson, extractAllFaceDescriptors, loadFaceModels, PersonCluster } from '../utils/faceMatcher';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
@@ -131,6 +132,11 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   // Dedicated Event Workspace State
   const [selectedEventWorkspace, setSelectedEventWorkspace] = useState<any>(null);
   const [workspaceFolder, setWorkspaceFolder] = useState<string>('All');
+  const [faceClusters, setFaceClusters] = useState<PersonCluster[]>([]);
+  const [selectedPersonClusterId, setSelectedPersonClusterId] = useState<string | null>(null);
+  const [indexingFaces, setIndexingFaces] = useState<boolean>(false);
+  const [faceIndexProgress, setFaceIndexProgress] = useState<{ done: number; total: number } | null>(null);
+  const [indexedFacePhotoCount, setIndexedFacePhotoCount] = useState<number>(0);
   const [workspaceMediaFilter, setWorkspaceMediaFilter] = useState<'all' | 'photo' | 'video'>('all');
   const [workspaceMediaSearch, setWorkspaceMediaSearch] = useState<string>('');
   const [workspaceMediaSort, setWorkspaceMediaSort] = useState<'newest' | 'oldest' | 'name' | 'size'>('newest');
@@ -692,11 +698,93 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     }
   };
 
+  const loadExistingFaceClusters = async (eventId: string) => {
+    try {
+      const res = await fetch(`/api/v1/events/${eventId}/face-index`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setIndexedFacePhotoCount(Number(data.indexedCount || 0));
+      const indexedEntries = (data.items || []).filter((i: any) => i.hasFaceIndex && Array.isArray(i.descriptors) && i.descriptors.length > 0);
+      if (indexedEntries.length > 0) {
+        setFaceClusters(clusterFacesByPerson(indexedEntries));
+      } else {
+        setFaceClusters([]);
+      }
+    } catch { }
+  };
+
+  const handleRunStudioFaceIndex = async () => {
+    if (!selectedEventWorkspace || indexingFaces) return;
+    const eventId = selectedEventWorkspace.id;
+    setIndexingFaces(true);
+    setFaceIndexProgress(null);
+    try {
+      const idxRes = await fetch(`/api/v1/events/${eventId}/face-index`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
+      });
+      const idxData = await idxRes.json();
+      if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
+
+      const pending = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
+      const urlById = new Map<string, string>();
+      for (const m of eventMediaList) {
+        const u = m.thumbnailUrl || m.previewUrl || m.directThumbnailUrl;
+        if (u) urlById.set(m.id, u);
+      }
+
+      if (pending.length > 0) {
+        await loadFaceModels();
+        const queue = pending.filter((it: any) => urlById.has(it.mediaId));
+        const newEntries: Array<{ mediaId: string; descriptors: number[][] }> = [];
+        let done = 0;
+        setFaceIndexProgress({ done: 0, total: queue.length });
+
+        const worker = async () => {
+          while (queue.length > 0) {
+            const next = queue.shift();
+            if (!next) break;
+            const imgUrl = urlById.get(next.mediaId)!;
+            try {
+              const descriptors = await extractAllFaceDescriptors(imgUrl);
+              newEntries.push({ mediaId: next.mediaId, descriptors });
+            } catch { }
+            done += 1;
+            setFaceIndexProgress({ done, total: pending.length });
+          }
+        };
+        await Promise.all([worker(), worker()]);
+
+        if (newEntries.length > 0) {
+          await fetch(`/api/v1/events/${eventId}/face-index`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ items: newEntries })
+          });
+        }
+      }
+
+      await loadExistingFaceClusters(eventId);
+      showToast('AI face indexing complete! Guests can now find their photos at ₹3/pic.');
+    } catch (err: any) {
+      showToast(err?.message || 'Face indexing failed', 'error');
+    } finally {
+      setIndexingFaces(false);
+      setFaceIndexProgress(null);
+    }
+  };
+
   const openEventWorkspace = (evt: any, openEditDirectly = false) => {
     setSelectedEventWorkspace(evt);
     setVisibleWorkspaceCount(120);
     setWorkspaceFolder('All');
     setWorkspaceUploadFolder('All');
+    setSelectedPersonClusterId(null);
+    setFaceClusters([]);
+    setIndexedFacePhotoCount(0);
     setSelectedMediaIds([]);
     setWorkspaceEditOpen(openEditDirectly);
     setEditTitle(evt.title || '');
@@ -708,6 +796,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     setEditCustomerUsername(evt.invited_customer_username || '');
     setCustVerifyResult({ status: 'idle' });
     fetchMediaForEvent(evt.id);
+    loadExistingFaceClusters(evt.id);
   };
 
   const handleSaveWorkspaceEdit = async (e: React.FormEvent) => {
@@ -832,10 +921,15 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
     new Set(['All', ...customFolders, ...eventMediaList.map(m => m.folder_name || 'All')])
   );
 
+  const activePersonMediaSet = selectedPersonClusterId
+    ? new Set(faceClusters.find(c => c.clusterId === selectedPersonClusterId)?.mediaIds || [])
+    : null;
+
   const filteredWorkspaceMedia = eventMediaList
     .filter(m => {
       const folderOk = workspaceFolder === 'All' || (m.folder_name || 'All') === workspaceFolder;
       if (!folderOk) return false;
+      if (activePersonMediaSet && !activePersonMediaSet.has(m.id)) return false;
       if (workspaceMediaFilter !== 'all' && m.type !== workspaceMediaFilter) return false;
       if (workspaceMediaSearch.trim()) {
         return (m.original_filename || '').toLowerCase().includes(workspaceMediaSearch.trim().toLowerCase());
@@ -1891,6 +1985,77 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
                   </div>
                 );
               })}
+            </div>
+
+            {/* Google Photos-style People Clusters (Face AI) */}
+            <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-[11px] sm:text-xs font-bold text-white uppercase tracking-wider">
+                    People (Face AI)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {indexedFacePhotoCount}/{eventMediaList.filter(m => m.type === 'photo').length} photos indexed
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={indexingFaces}
+                  onClick={handleRunStudioFaceIndex}
+                  className="px-2.5 py-1 rounded-lg sm:rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 text-emerald-300 border border-emerald-500/40 text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3 h-3 ${indexingFaces ? 'animate-spin' : ''}`} />
+                  {indexingFaces
+                    ? `Scanning ${faceIndexProgress?.done || 0}/${faceIndexProgress?.total || 0}...`
+                    : faceClusters.length > 0
+                      ? 'Sync New Faces'
+                      : 'Index Faces (People)'}
+                </button>
+              </div>
+
+              {faceClusters.length > 0 && (
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPersonClusterId(null)}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold shrink-0 border transition-all ${
+                      !selectedPersonClusterId
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:text-white'
+                    }`}
+                  >
+                    All People
+                  </button>
+                  {faceClusters.slice(0, 20).map(cluster => {
+                    const coverItem = eventMediaList.find(m => m.id === cluster.coverMediaId);
+                    const coverThumb = coverItem?.thumbnailUrl || coverItem?.previewUrl || '';
+                    const active = selectedPersonClusterId === cluster.clusterId;
+                    return (
+                      <button
+                        key={cluster.clusterId}
+                        type="button"
+                        onClick={() => setSelectedPersonClusterId(active ? null : cluster.clusterId)}
+                        className={`px-2 py-1 rounded-xl text-[11px] font-bold shrink-0 border inline-flex items-center gap-1.5 transition-all ${
+                          active
+                            ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
+                            : 'bg-slate-950 text-slate-200 border-slate-800 hover:border-emerald-500/50'
+                        }`}
+                      >
+                        {coverThumb ? (
+                          <img src={coverThumb} alt={cluster.label} className="w-5 h-5 rounded-full object-cover object-[50%_20%]" />
+                        ) : (
+                          <User className="w-4 h-4" />
+                        )}
+                        <span>{cluster.label}</span>
+                        <span className={`px-1 rounded text-[10px] ${active ? 'bg-slate-950 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
+                          {cluster.photoCount}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 

@@ -21,11 +21,13 @@ interface PaymentModalProps {
   };
   items?: PaymentModalItem[];
   eventTitle: string;
+  guestToken?: string;
+  faceMatchToken?: string | null;
   onClose: () => void;
   onSuccess: (downloadUrl: string, downloads?: Array<{ mediaId: string; originalFilename?: string; downloadUrl: string; token?: string }>) => void;
 }
 
-export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventTitle, onClose, onSuccess }) => {
+export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventTitle, guestToken, faceMatchToken, onClose, onSuccess }) => {
   const [paymentMethod, setPaymentMethod] = useState<'upi' | 'qr' | 'bank' | 'card'>('upi');
   const [upiId, setUpiId] = useState('guest@okhdfcbank');
   const [isProcessing, setIsProcessing] = useState(false);
@@ -61,7 +63,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
 
   const targetItems: PaymentModalItem[] = items && items.length > 0 ? items : [photo];
   const isBatch = targetItems.length > 1;
-  const totalAmount = targetItems.reduce((sum, item) => sum + Number(item.downloadPrice || 3), 0);
+  const fallbackUnit = guestToken ? 50 : 3;
+  const totalAmount = targetItems.reduce((sum, item) => sum + Number(item.downloadPrice ?? fallbackUnit), 0);
   const isVideo = photo.type === 'video';
   const thumbSrc = photo.thumbnailUrl || photo.previewUrl || '';
 
@@ -71,20 +74,26 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
     setErrorMsg(null);
 
     try {
-      // 1. Create single or batch order on backend (SRS 5.5)
+      // 1. Create single or batch order on backend (enforces server-side Face AI tier pricing)
       const orderRes = isBatch
         ? await fetch('/api/v1/media/batch-order', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               mediaIds: targetItems.map(i => i.id),
-              buyerName: 'Guest Relatives'
+              buyerName: 'Guest Relatives',
+              ...(guestToken ? { guestToken } : {}),
+              ...(faceMatchToken ? { faceMatchToken } : {})
             })
           })
         : await fetch(`/api/v1/media/${targetItems[0].id}/create-order`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ buyerName: 'Guest Relatives' })
+            body: JSON.stringify({
+              buyerName: 'Guest Relatives',
+              ...(guestToken ? { guestToken } : {}),
+              ...(faceMatchToken ? { faceMatchToken } : {})
+            })
           });
       const orderData = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderData.error || 'Failed to create order');
@@ -182,11 +191,22 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ photo, items, eventT
                     {isBatch ? `${targetItems.length} original photos & videos` : photo.name}
                   </h4>
                   <div className="flex items-center gap-2 mt-1">
-                    <span className="text-sm font-black text-emerald-400">₹{totalAmount}.00</span>
-                    {!isBatch && <span className="text-[10px] text-slate-500 line-through">₹25.00</span>}
-                    <span className="px-1.5 py-0.2 rounded text-[9px] bg-emerald-950 text-emerald-400 border border-emerald-800/60 font-semibold">
-                      {isBatch ? 'Batch Discount' : 'Guest Discount'}
-                    </span>
+                    <span className="text-sm font-black text-emerald-400">₹{totalAmount}</span>
+                    {guestToken && (
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] border font-semibold ${
+                        faceMatchToken && !isBatch && Number(photo.downloadPrice ?? 50) <= 10
+                          ? 'bg-emerald-950 text-emerald-400 border-emerald-800/60'
+                          : !isBatch && Number(photo.downloadPrice ?? 50) >= 50
+                            ? 'bg-amber-950 text-amber-300 border-amber-700/60'
+                            : 'bg-cyan-950 text-cyan-300 border-cyan-800/60'
+                      }`}>
+                        {isBatch
+                          ? 'Smart Face Pricing'
+                          : Number(photo.downloadPrice ?? 50) <= 10
+                            ? 'Your Photo Rate'
+                            : 'Other Person Rate'}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>

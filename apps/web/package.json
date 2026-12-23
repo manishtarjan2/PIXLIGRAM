@@ -8,6 +8,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@vladmandic/face-api": "^1.7.15",
     "canvas-confetti": "^1.9.3",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.468.0",
