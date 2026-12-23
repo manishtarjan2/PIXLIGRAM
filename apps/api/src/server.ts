@@ -3388,7 +3388,14 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   res.json(items);
 });
 
-const FACE_INDEX_VERSION = 2;
+const FACE_INDEX_VERSION = 3;
+
+function l2NormalizeVector(vec: number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
+  const norm = Math.sqrt(sumSq) || 1;
+  return vec.map(v => Math.round((v / norm) * 10000) / 10000);
+}
 
 function isCurrentFaceIndex(raw?: string | null): boolean {
   if (!raw) return false;
@@ -3400,8 +3407,8 @@ function isCurrentFaceIndex(raw?: string | null): boolean {
   }
 }
 
-function parseFaceDescriptors(raw?: string | null): number[][] {
-  if (!raw) return [];
+function parseFaceRecord(raw?: string | null): { descriptors: number[][]; boxes: number[][] } {
+  if (!raw) return { descriptors: [], boxes: [] };
   try {
     const parsed = JSON.parse(raw);
     const list = Array.isArray(parsed)
@@ -3409,13 +3416,31 @@ function parseFaceDescriptors(raw?: string | null): number[][] {
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).faces)
         ? (parsed as any).faces
         : [];
-    return list.filter(
-      (vec: unknown): vec is number[] =>
-        Array.isArray(vec) && vec.length >= 64 && vec.every(v => typeof v === 'number' && Number.isFinite(v))
+    const descriptors = list
+      .filter(
+        (vec: unknown): vec is number[] =>
+          Array.isArray(vec) && vec.length >= 64 && vec.every(v => typeof v === 'number' && Number.isFinite(v))
+      )
+      .map(l2NormalizeVector);
+    const rawBoxes = parsed && typeof parsed === 'object' && Array.isArray((parsed as any).boxes) ? (parsed as any).boxes : [];
+    const boxes = rawBoxes.filter(
+      (b: unknown): b is number[] => Array.isArray(b) && b.length === 4 && b.every(v => typeof v === 'number' && Number.isFinite(v))
     );
+    return { descriptors, boxes };
   } catch {
-    return [];
+    return { descriptors: [], boxes: [] };
   }
+}
+
+function sanitizeFaceBoxes(rawBoxes: unknown, count: number): number[][] {
+  if (!Array.isArray(rawBoxes)) return [];
+  const clean: number[][] = [];
+  for (const b of rawBoxes.slice(0, count)) {
+    if (!Array.isArray(b) || b.length !== 4) continue;
+    const nums = b.map(n => Math.min(1, Math.max(0, Math.round(Number(n) * 1000) / 1000)));
+    if (nums.every(n => Number.isFinite(n))) clean.push(nums);
+  }
+  return clean;
 }
 
 function sanitizeFaceDescriptors(rawDescriptors: unknown): number[][] {
@@ -3433,7 +3458,7 @@ function sanitizeFaceDescriptors(rawDescriptors: unknown): number[][] {
       }
       nums.push(Math.round(n * 10000) / 10000);
     }
-    if (valid) clean.push(nums);
+    if (valid) clean.push(l2NormalizeVector(nums));
   }
   return clean;
 }
@@ -3461,7 +3486,8 @@ async function persistMediaFaceDescriptors(
     if (!mediaId) continue;
     if (!checkStmt.get(mediaId, eventId)) continue;
     const descriptors = sanitizeFaceDescriptors((item as any)?.descriptors);
-    normalized.push({ mediaId, json: JSON.stringify({ v: FACE_INDEX_VERSION, faces: descriptors }) });
+    const boxes = sanitizeFaceBoxes((item as any)?.boxes, descriptors.length);
+    normalized.push({ mediaId, json: JSON.stringify({ v: FACE_INDEX_VERSION, faces: descriptors, boxes }) });
   }
   if (normalized.length === 0) return 0;
 
@@ -3485,11 +3511,16 @@ async function persistMediaFaceDescriptors(
   return normalized.length;
 }
 
-// Get stored face embeddings for Studio workspace (Google Photos-style People clustering)
+// Get stored face embeddings for Studio/Customer gallery (Google Photos-style People clustering)
 app.get('/api/v1/events/:id/face-index', authMiddleware, requireRole('photographer', 'uploader', 'customer', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
   const eventId = String(req.params.id || '');
-  await reconcileEventMediaFromMongo(eventId);
+  await runReadReconcile(
+    `evtmedia:${eventId}`,
+    false,
+    () => reconcileEventMediaFromMongo(eventId),
+    ['events', 'guest']
+  );
   const rows = db.prepare(`
     SELECT id, type, face_descriptors
     FROM media_assets
@@ -3500,16 +3531,20 @@ app.get('/api/v1/events/:id/face-index', authMiddleware, requireRole('photograph
   res.json({
     totalPhotos: rows.length,
     indexedCount: rows.filter(r => isCurrentFaceIndex(r.face_descriptors)).length,
-    items: rows.map(r => ({
-      mediaId: r.id,
-      hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
-      descriptors: parseFaceDescriptors(r.face_descriptors)
-    }))
+    items: rows.map(r => {
+      const rec = parseFaceRecord(r.face_descriptors);
+      return {
+        mediaId: r.id,
+        hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
+        descriptors: rec.descriptors,
+        boxes: rec.boxes
+      };
+    })
   });
 });
 
-// Save extracted face embeddings from Studio/Uploader/Admin workspace
-app.post('/api/v1/events/:id/face-index', authMiddleware, requireRole('photographer', 'uploader', 'admin'), async (req: Request, res: Response) => {
+// Save extracted face embeddings from Studio/Uploader/Customer/Admin workspace
+app.post('/api/v1/events/:id/face-index', authMiddleware, requireRole('photographer', 'uploader', 'customer', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
   const eventId = String(req.params.id || '');
   const { items } = req.body || {};
@@ -4258,12 +4293,37 @@ app.get('/api/v1/guest/access/:token/face-index', async (req: Request, res: Resp
     otherPersonPrice: PaymentService.getOtherPersonDownloadPrice(),
     totalPhotos: rows.length,
     indexedCount: rows.filter(r => isCurrentFaceIndex(r.face_descriptors)).length,
-    items: rows.map(r => ({
-      id: r.id,
-      hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
-      descriptors: parseFaceDescriptors(r.face_descriptors)
-    }))
+    items: rows.map(r => {
+      const rec = parseFaceRecord(r.face_descriptors);
+      return {
+        id: r.id,
+        hasFaceIndex: isCurrentFaceIndex(r.face_descriptors),
+        descriptors: rec.descriptors,
+        boxes: rec.boxes
+      };
+    })
   });
+});
+
+// Persist newly scanned event face vectors during guest browsing (Google Photos People strip)
+app.post('/api/v1/guest/access/:token/face-index', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  const tokenParam = String(req.params.token || '').trim();
+  await reconcileGuestSharesFromMongo({ token: tokenParam });
+  const share = db.prepare(`
+    SELECT gs.*, e.status as event_status
+    FROM guest_shares gs
+    JOIN events e ON gs.event_id = e.id
+    WHERE gs.token = ?
+  `).get(tokenParam) as any;
+
+  if (!share) return res.status(404).json({ error: 'Invalid or expired guest code' });
+  if (share.revoked_at) return res.status(403).json({ error: 'This guest invitation has been revoked' });
+  if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(403).json({ error: 'This guest link has expired' });
+  if (share.event_status === 'suspended') return res.status(403).json({ error: 'This event gallery has been suspended.' });
+
+  const savedCount = await persistMediaFaceDescriptors(share.event_id, req.body?.items);
+  res.json({ savedCount });
 });
 
 // Match guest selfie descriptor against event photos -> persists newly indexed photos & returns signed faceMatchToken
@@ -4313,21 +4373,93 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
     WHERE event_id = ? AND processing_status = 'ready' AND type = 'photo'
   `).all(share.event_id) as Array<{ id: string; face_descriptors?: string | null }>;
 
+  // Build Google-Photos-style tight same-person face clusters inside the event first
+  // so candid/angled/sunglasses shots connected at <=0.42 to a strong match also unlock reliably.
+  const clusterMergeDist = 0.42;
+  const eventClusters: Array<{
+    centroid: number[];
+    vectors: number[][];
+    photoIds: Set<string>;
+  }> = [];
+  const parsedPhotos = photos.map(p => ({ id: p.id, vecs: parseFaceRecord(p.face_descriptors).descriptors }));
+
+  for (const photo of parsedPhotos) {
+    for (const vec of photo.vecs) {
+      let bestIdx = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < eventClusters.length; i++) {
+        const cDist = computeEuclideanDistance(vec, eventClusters[i].centroid);
+        if (cDist > clusterMergeDist + 0.04) continue;
+        let minMember = cDist;
+        for (const mVec of eventClusters[i].vectors) {
+          const d = computeEuclideanDistance(vec, mVec);
+          if (d < minMember) minMember = d;
+        }
+        if (minMember <= clusterMergeDist && cDist <= clusterMergeDist + 0.03 && minMember < bestDist) {
+          bestDist = minMember;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        const cl = eventClusters[bestIdx];
+        cl.photoIds.add(photo.id);
+        cl.vectors.push(vec);
+        const cnt = cl.vectors.length;
+        for (let k = 0; k < cl.centroid.length; k++) {
+          cl.centroid[k] = (cl.centroid[k] * (cnt - 1) + vec[k]) / cnt;
+        }
+        cl.centroid = l2NormalizeVector(cl.centroid);
+      } else {
+        eventClusters.push({ centroid: [...vec], vectors: [vec], photoIds: new Set([photo.id]) });
+      }
+    }
+  }
+
+  const bestSelfieDistToVec = (vec: number[]) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (const sv of selfieVectors) {
+      const d = computeEuclideanDistance(sv, vec);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  const clusterMatchedPhotoDists = new Map<string, number>();
+  for (const cl of eventClusters) {
+    let minSelfieDist = Number.POSITIVE_INFINITY;
+    let strongAnchorCount = 0;
+    for (const vec of cl.vectors) {
+      const d = bestSelfieDistToVec(vec);
+      if (d < minSelfieDist) minSelfieDist = d;
+      if (d <= threshold) strongAnchorCount += 1;
+    }
+    const centroidDist = bestSelfieDistToVec(cl.centroid);
+    const isMatchedCluster =
+      (minSelfieDist <= threshold && centroidDist <= threshold + 0.04) ||
+      (strongAnchorCount >= 2 && centroidDist <= threshold + 0.06);
+    if (isMatchedCluster) {
+      const score = Math.round(Math.min(minSelfieDist, centroidDist) * 1000) / 1000;
+      for (const pid of cl.photoIds) {
+        const prev = clusterMatchedPhotoDists.get(pid);
+        if (prev === undefined || score < prev) clusterMatchedPhotoDists.set(pid, score);
+      }
+    }
+  }
+
   const matchedPairs: Array<{ id: string; dist: number }> = [];
   const matchDistances: Record<string, number> = {};
 
-  for (const photo of photos) {
-    const faceVecs = parseFaceDescriptors(photo.face_descriptors);
-    if (faceVecs.length === 0) continue;
+  for (const photo of parsedPhotos) {
     let bestDist = Number.POSITIVE_INFINITY;
-    for (const faceVec of faceVecs) {
-      for (const selfieVec of selfieVectors) {
-        const d = computeEuclideanDistance(selfieVec, faceVec);
-        if (d < bestDist) bestDist = d;
-      }
+    for (const faceVec of photo.vecs) {
+      const d = bestSelfieDistToVec(faceVec);
+      if (d < bestDist) bestDist = d;
     }
-    if (bestDist <= threshold) {
-      const roundedDist = Math.round(bestDist * 1000) / 1000;
+    const clusterScore = clusterMatchedPhotoDists.get(photo.id);
+    if (bestDist <= threshold || clusterScore !== undefined) {
+      const effectiveDist =
+        clusterScore !== undefined ? Math.min(bestDist, clusterScore) : bestDist;
+      const roundedDist = Math.round(effectiveDist * 1000) / 1000;
       matchedPairs.push({ id: photo.id, dist: roundedDist });
       matchDistances[photo.id] = roundedDist;
     }

@@ -22,7 +22,8 @@ import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, compressImageForUpload, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
-import { clusterFacesByPerson, extractAllFaceDescriptors, loadFaceModels, PersonCluster } from '../utils/faceMatcher';
+import { clusterFacesByPerson, indexEventFacesBatch, PersonCluster } from '../utils/faceMatcher';
+import { PeopleClustersBar } from '../components/PeopleClustersBar';
 
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
@@ -707,7 +708,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       if (!res.ok) return;
       const data = await res.json();
       setIndexedFacePhotoCount(Number(data.indexedCount || 0));
-      const indexedEntries = (data.items || []).filter((i: any) => i.hasFaceIndex && Array.isArray(i.descriptors) && i.descriptors.length > 0);
+      const indexedEntries = (data.items || [])
+        .filter((i: any) => i.hasFaceIndex && Array.isArray(i.descriptors) && i.descriptors.length > 0)
+        .map((i: any) => ({ mediaId: i.mediaId, descriptors: i.descriptors, boxes: i.boxes }));
       if (indexedEntries.length > 0) {
         setFaceClusters(clusterFacesByPerson(indexedEntries));
       } else {
@@ -729,41 +732,24 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       const idxData = await idxRes.json();
       if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
 
-      const pending = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
+      const pendingIds = (idxData.items || []).filter((it: any) => !it.hasFaceIndex).map((it: any) => it.mediaId);
       const mediaById = new Map<string, any>();
       for (const m of eventMediaList) {
         mediaById.set(m.id, m);
       }
 
-      if (pending.length > 0) {
-        await loadFaceModels();
-        const queue = pending.filter((it: any) => {
-          const m = mediaById.get(it.mediaId);
-          return Boolean(m?.thumbnailUrl || m?.previewUrl || m?.directThumbnailUrl);
-        });
-        const newEntries: Array<{ mediaId: string; descriptors: number[][] }> = [];
-        let done = 0;
-        setFaceIndexProgress({ done: 0, total: queue.length });
-
-        const worker = async () => {
-          while (queue.length > 0) {
-            const next = queue.shift();
-            if (!next) break;
-            const m = mediaById.get(next.mediaId);
-            const thumbUrl = m?.thumbnailUrl || m?.directThumbnailUrl || m?.previewUrl;
-            const previewFallback = m?.previewUrl || m?.directPreviewUrl;
-            try {
-              let descriptors = await extractAllFaceDescriptors(thumbUrl);
-              if (descriptors.length === 0 && previewFallback && previewFallback !== thumbUrl) {
-                descriptors = await extractAllFaceDescriptors(previewFallback);
-              }
-              newEntries.push({ mediaId: next.mediaId, descriptors });
-            } catch { }
-            done += 1;
-            setFaceIndexProgress({ done, total: pending.length });
-          }
-        };
-        await Promise.all([worker(), worker(), worker(), worker()]);
+      if (pendingIds.length > 0) {
+        const newEntries = await indexEventFacesBatch(
+          pendingIds,
+          id => {
+            const m = mediaById.get(id);
+            return {
+              thumbUrl: m?.thumbnailUrl || m?.directThumbnailUrl,
+              previewUrl: m?.previewUrl || m?.directPreviewUrl
+            };
+          },
+          (done, total) => setFaceIndexProgress({ done, total })
+        );
 
         if (newEntries.length > 0) {
           await fetch(`/api/v1/events/${eventId}/face-index`, {
@@ -1995,74 +1981,21 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
             </div>
 
             {/* Google Photos-style People Clusters (Face AI) */}
-            <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-[11px] sm:text-xs font-bold text-white uppercase tracking-wider">
-                    People (Face AI)
-                  </span>
-                  <span className="text-[10px] text-slate-400">
-                    {indexedFacePhotoCount}/{eventMediaList.filter(m => m.type === 'photo').length} photos indexed
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={indexingFaces}
-                  onClick={handleRunStudioFaceIndex}
-                  className="px-2.5 py-1 rounded-lg sm:rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 text-emerald-300 border border-emerald-500/40 text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1.5"
-                >
-                  <RefreshCw className={`w-3 h-3 ${indexingFaces ? 'animate-spin' : ''}`} />
-                  {indexingFaces
-                    ? `Scanning ${faceIndexProgress?.done || 0}/${faceIndexProgress?.total || 0}...`
-                    : faceClusters.length > 0
-                      ? 'Sync New Faces'
-                      : 'Index Faces (People)'}
-                </button>
-              </div>
-
-              {faceClusters.length > 0 && (
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedPersonClusterId(null)}
-                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold shrink-0 border transition-all ${
-                      !selectedPersonClusterId
-                        ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:text-white'
-                    }`}
-                  >
-                    All People
-                  </button>
-                  {faceClusters.slice(0, 20).map(cluster => {
-                    const coverItem = eventMediaList.find(m => m.id === cluster.coverMediaId);
-                    const coverThumb = coverItem?.thumbnailUrl || coverItem?.previewUrl || '';
-                    const active = selectedPersonClusterId === cluster.clusterId;
-                    return (
-                      <button
-                        key={cluster.clusterId}
-                        type="button"
-                        onClick={() => setSelectedPersonClusterId(active ? null : cluster.clusterId)}
-                        className={`px-2 py-1 rounded-xl text-[11px] font-bold shrink-0 border inline-flex items-center gap-1.5 transition-all ${
-                          active
-                            ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
-                            : 'bg-slate-950 text-slate-200 border-slate-800 hover:border-emerald-500/50'
-                        }`}
-                      >
-                        {coverThumb ? (
-                          <img src={coverThumb} alt={cluster.label} className="w-5 h-5 rounded-full object-cover object-[50%_20%]" />
-                        ) : (
-                          <User className="w-4 h-4" />
-                        )}
-                        <span>{cluster.label}</span>
-                        <span className={`px-1 rounded text-[10px] ${active ? 'bg-slate-950 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
-                          {cluster.photoCount}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+            <div className="pt-2.5 border-t border-slate-800/80">
+              <PeopleClustersBar
+                clusters={faceClusters}
+                totalPhotos={eventMediaList.filter(m => m.type === 'photo').length}
+                indexedCount={indexedFacePhotoCount}
+                selectedClusterId={selectedPersonClusterId}
+                onSelectCluster={setSelectedPersonClusterId}
+                getMediaThumbUrl={id => {
+                  const found = eventMediaList.find(m => m.id === id);
+                  return found?.thumbnailUrl || found?.previewUrl || found?.directThumbnailUrl || null;
+                }}
+                indexing={indexingFaces}
+                progress={faceIndexProgress}
+                onRunIndex={handleRunStudioFaceIndex}
+              />
             </div>
           </div>
 

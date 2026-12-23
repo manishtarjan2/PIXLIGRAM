@@ -2,7 +2,7 @@ export type FaceApiModule = typeof import('@vladmandic/face-api');
 
 let faceApiPromise: Promise<FaceApiModule> | null = null;
 let modelsLoadedPromise: Promise<FaceApiModule> | null = null;
-let ssdLoadedPromise: Promise<void> | null = null;
+let tinyLoadedPromise: Promise<void> | null = null;
 let activeModelUri = '/face-models';
 
 const LOCAL_MODEL_URI = '/face-models';
@@ -47,19 +47,24 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
 }
 
 async function ensureTinyDetector(faceapi: FaceApiModule): Promise<void> {
-  if (!ssdLoadedPromise) {
-    ssdLoadedPromise = faceapi.nets.tinyFaceDetector
+  if (!tinyLoadedPromise) {
+    tinyLoadedPromise = faceapi.nets.tinyFaceDetector
       .loadFromUri(activeModelUri)
       .catch(() => faceapi.nets.tinyFaceDetector.loadFromUri(CDN_MODEL_URI))
       .then(() => undefined);
   }
-  return ssdLoadedPromise;
+  return tinyLoadedPromise;
 }
 
-function roundDescriptor(vec: Float32Array | number[]): number[] {
+function l2NormalizeAndRound(vec: Float32Array | number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    sumSq += vec[i] * vec[i];
+  }
+  const norm = Math.sqrt(sumSq) || 1;
   const out = new Array<number>(vec.length);
   for (let i = 0; i < vec.length; i++) {
-    out[i] = Math.round(vec[i] * 10000) / 10000;
+    out[i] = Math.round((vec[i] / norm) * 10000) / 10000;
   }
   return out;
 }
@@ -81,8 +86,11 @@ function loadImageElement(src: string, timeoutMs = 12000): Promise<HTMLImageElem
     const timer = window.setTimeout(() => {
       reject(new Error('Image load timeout'));
     }, timeoutMs);
-    img.onload = () => {
+    img.onload = async () => {
       window.clearTimeout(timer);
+      try {
+        if (typeof img.decode === 'function') await img.decode().catch(() => { });
+      } catch { }
       resolve(img);
     };
     img.onerror = () => {
@@ -95,7 +103,7 @@ function loadImageElement(src: string, timeoutMs = 12000): Promise<HTMLImageElem
 
 function normalizeToCanvas(
   source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
-  maxEdge = 960
+  maxEdge = 900
 ): HTMLCanvasElement {
   const rawW =
     source instanceof HTMLVideoElement
@@ -139,9 +147,37 @@ function flipCanvasHorizontally(src: HTMLCanvasElement): HTMLCanvasElement {
   return out;
 }
 
-export async function extractAllFaceDescriptors(
+export type FaceNormBox = [number, number, number, number]; // [x, y, w, h] in 0..1
+
+function buildPaddedNormBox(
+  box: { x: number; y: number; width: number; height: number },
+  canvasW: number,
+  canvasH: number
+): FaceNormBox {
+  const padX = box.width * 0.28;
+  const padYTop = box.height * 0.34;
+  const padYBottom = box.height * 0.24;
+  const x = Math.max(0, box.x - padX);
+  const y = Math.max(0, box.y - padYTop);
+  const maxW = Math.min(canvasW - x, box.width + padX * 2);
+  const maxH = Math.min(canvasH - y, box.height + padYTop + padYBottom);
+  const r = (v: number) => Math.round(v * 1000) / 1000;
+  return [
+    r(x / Math.max(1, canvasW)),
+    r(y / Math.max(1, canvasH)),
+    r(maxW / Math.max(1, canvasW)),
+    r(maxH / Math.max(1, canvasH))
+  ];
+}
+
+export interface ExtractedFaceDetails {
+  descriptors: number[][];
+  boxes: FaceNormBox[];
+}
+
+export async function extractAllFacesDetailed(
   source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
-): Promise<number[][]> {
+): Promise<ExtractedFaceDetails> {
   const faceapi = await loadFaceModels();
   const el = typeof source === 'string' ? await loadImageElement(source) : source;
   const canvas = normalizeToCanvas(el, 900);
@@ -151,12 +187,21 @@ export async function extractAllFaceDescriptors(
     .withFaceLandmarks(false)
     .withFaceDescriptors();
 
-  // Drop ultra-tiny/noisy bounding boxes that produce random false matches
   const valid = detections.filter(
     d => d.detection.score >= 0.46 && d.detection.box.width >= 26 && d.detection.box.height >= 26
   );
 
-  return valid.map(d => roundDescriptor(d.descriptor));
+  return {
+    descriptors: valid.map(d => l2NormalizeAndRound(d.descriptor)),
+    boxes: valid.map(d => buildPaddedNormBox(d.detection.box, canvas.width, canvas.height))
+  };
+}
+
+export async function extractAllFaceDescriptors(
+  source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+): Promise<number[][]> {
+  const res = await extractAllFacesDetailed(source);
+  return res.descriptors;
 }
 
 export async function extractSingleFaceDescriptors(
@@ -168,7 +213,7 @@ export async function extractSingleFaceDescriptors(
 
   const detectBest = async (targetCanvas: HTMLCanvasElement) => {
     let dets = await faceapi
-      .detectAllFaces(targetCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.42, maxResults: 10 }))
+      .detectAllFaces(targetCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.4, maxResults: 10 }))
       .withFaceLandmarks(false)
       .withFaceDescriptors();
 
@@ -190,7 +235,7 @@ export async function extractSingleFaceDescriptors(
         bestScore = area;
       }
     }
-    return roundDescriptor(best.descriptor);
+    return l2NormalizeAndRound(best.descriptor);
   };
 
   const primary = await detectBest(canvas);
@@ -211,37 +256,102 @@ export async function extractSingleFaceDescriptor(
   return list[0] || null;
 }
 
+export interface BatchFaceIndexEntry {
+  mediaId: string;
+  descriptors: number[][];
+  boxes: FaceNormBox[];
+}
+
+export async function indexEventFacesBatch(
+  mediaIds: string[],
+  resolveUrls: (mediaId: string) => { thumbUrl?: string | null; previewUrl?: string | null },
+  onProgress?: (done: number, total: number) => void
+): Promise<BatchFaceIndexEntry[]> {
+  if (mediaIds.length === 0) return [];
+  await loadFaceModels();
+
+  const queue = [...mediaIds];
+  const total = queue.length;
+  let done = 0;
+  onProgress?.(0, total);
+  const results: BatchFaceIndexEntry[] = [];
+
+  // Two parallel workers balance network image fetch with smooth WebGL execution
+  const worker = async () => {
+    while (queue.length > 0) {
+      const mediaId = queue.shift();
+      if (!mediaId) break;
+      const { thumbUrl, previewUrl } = resolveUrls(mediaId);
+      const primary = thumbUrl || previewUrl;
+      if (primary) {
+        try {
+          let details = await extractAllFacesDetailed(primary);
+          if (details.descriptors.length === 0 && previewUrl && previewUrl !== primary) {
+            details = await extractAllFacesDetailed(previewUrl);
+          }
+          results.push({
+            mediaId,
+            descriptors: details.descriptors,
+            boxes: details.boxes
+          });
+        } catch {
+          // Leave failed network reads unindexed so they can retry cleanly next scan
+        }
+      }
+      done += 1;
+      onProgress?.(done, total);
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
+  return results;
+}
+
 export interface PersonCluster {
   clusterId: string;
   label: string;
   representativeDescriptor: number[];
   mediaIds: string[];
   coverMediaId: string;
+  coverBox?: FaceNormBox;
   photoCount: number;
 }
 
 export function clusterFacesByPerson(
-  entries: Array<{ mediaId: string; descriptors: number[][] }>,
-  threshold = 0.46
+  entries: Array<{ mediaId: string; descriptors: number[][]; boxes?: FaceNormBox[] }>,
+  threshold = 0.43
 ): PersonCluster[] {
   const clusters: Array<{
     centroid: number[];
-    count: number;
+    vectors: number[][];
     mediaIdSet: Set<string>;
     coverMediaId: string;
+    coverBox?: FaceNormBox;
+    coverArea: number;
   }> = [];
 
   for (const entry of entries) {
     if (!entry.mediaId || !Array.isArray(entry.descriptors) || entry.descriptors.length === 0) continue;
-    for (const vec of entry.descriptors) {
+    for (let fIdx = 0; fIdx < entry.descriptors.length; fIdx++) {
+      const vec = entry.descriptors[fIdx];
       if (!Array.isArray(vec) || vec.length < 64) continue;
+      const box = entry.boxes?.[fIdx];
+      const boxArea = box ? box[2] * box[3] : 0;
+
       let bestIdx = -1;
       let bestDist = Number.POSITIVE_INFINITY;
 
       for (let i = 0; i < clusters.length; i++) {
-        const dist = euclideanDistance(vec, clusters[i].centroid);
-        if (dist <= threshold && dist < bestDist) {
-          bestDist = dist;
+        const centroidDist = euclideanDistance(vec, clusters[i].centroid);
+        if (centroidDist > threshold + 0.04) continue;
+        // Verify closeness to actual faces in the cluster to prevent drift/chaining
+        let minMemberDist = centroidDist;
+        for (const memberVec of clusters[i].vectors) {
+          const d = euclideanDistance(vec, memberVec);
+          if (d < minMemberDist) minMemberDist = d;
+        }
+        if (minMemberDist <= threshold && centroidDist <= threshold + 0.03 && minMemberDist < bestDist) {
+          bestDist = minMemberDist;
           bestIdx = i;
         }
       }
@@ -249,18 +359,30 @@ export function clusterFacesByPerson(
       if (bestIdx >= 0) {
         const target = clusters[bestIdx];
         target.mediaIdSet.add(entry.mediaId);
-        // Running mean keeps centroid accurate across angles/lighting
-        const nextCount = target.count + 1;
+        target.vectors.push(vec);
+        const count = target.vectors.length;
         for (let d = 0; d < target.centroid.length; d++) {
-          target.centroid[d] = (target.centroid[d] * target.count + vec[d]) / nextCount;
+          target.centroid[d] = (target.centroid[d] * (count - 1) + vec[d]) / count;
         }
-        target.count = nextCount;
+        // Normalize running centroid to keep distances calibrated
+        let normSq = 0;
+        for (let d = 0; d < target.centroid.length; d++) normSq += target.centroid[d] * target.centroid[d];
+        const norm = Math.sqrt(normSq) || 1;
+        for (let d = 0; d < target.centroid.length; d++) target.centroid[d] /= norm;
+
+        if (box && boxArea > target.coverArea) {
+          target.coverMediaId = entry.mediaId;
+          target.coverBox = box;
+          target.coverArea = boxArea;
+        }
       } else {
         clusters.push({
           centroid: [...vec],
-          count: 1,
+          vectors: [vec],
           mediaIdSet: new Set([entry.mediaId]),
-          coverMediaId: entry.mediaId
+          coverMediaId: entry.mediaId,
+          coverBox: box,
+          coverArea: boxArea
         });
       }
     }
@@ -270,9 +392,10 @@ export function clusterFacesByPerson(
     .map((c, idx) => ({
       clusterId: `person_${idx + 1}`,
       label: `Person ${idx + 1}`,
-      representativeDescriptor: roundDescriptor(c.centroid),
+      representativeDescriptor: l2NormalizeAndRound(c.centroid),
       mediaIds: Array.from(c.mediaIdSet),
       coverMediaId: c.coverMediaId,
+      coverBox: c.coverBox,
       photoCount: c.mediaIdSet.size
     }))
     .sort((a, b) => b.photoCount - a.photoCount)

@@ -22,6 +22,8 @@ import { PasswordInput } from '../components/PasswordInput';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../components/SkeletonLoaders';
+import { clusterFacesByPerson, indexEventFacesBatch, PersonCluster } from '../utils/faceMatcher';
+import { PeopleClustersBar } from '../components/PeopleClustersBar';
 
 export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, actionSignal, onActiveEventChange, showToast }: any) {
   const activeAuthToken = token || (typeof window !== 'undefined' ? localStorage.getItem('pixnex_token') : null);
@@ -163,10 +165,14 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   useEffect(() => {
     setSelectedMediaIds([]);
     setSelectionMode(false);
+    setCustFaceClusters([]);
+    setSelectedCustClusterId(null);
+    setCustFaceIndexedCount(0);
     if (session?.event?.id && session?.token) {
       loadEventGallery(session.event.id);
       loadGuestShares(session.event.id, session.token);
       loadActivity(session.event.id, session.token);
+      void loadCustomerFaceClusters(session.event.id, session.token);
     }
   }, [session?.event?.id, session?.token]);
 
@@ -189,6 +195,14 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [selectionMode, setSelectionMode] = useState(false);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [downloadProgressText, setDownloadProgressText] = useState('');
+
+  // Google Photos-style People Face Clustering
+  const [custFaceClusters, setCustFaceClusters] = useState<PersonCluster[]>([]);
+  const [selectedCustClusterId, setSelectedCustClusterId] = useState<string | null>(null);
+  const [custFaceTotalPhotos, setCustFaceTotalPhotos] = useState<number>(0);
+  const [custFaceIndexedCount, setCustFaceIndexedCount] = useState<number>(0);
+  const [indexingCustFaces, setIndexingCustFaces] = useState<boolean>(false);
+  const [custFaceProgress, setCustFaceProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Generate Guest Share State (SRS 4.5)
   const [shareTitle, setShareTitle] = useState('Family & Relatives Guest Code');
@@ -450,11 +464,75 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   };
 
+  const loadCustomerFaceClusters = async (eventId: string, authTok: string) => {
+    try {
+      const res = await fetch(`/api/v1/events/${eventId}/face-index`, {
+        headers: { Authorization: `Bearer ${authTok}` },
+        cache: 'no-store'
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setCustFaceTotalPhotos(Number(data.totalPhotos || 0));
+      setCustFaceIndexedCount(Number(data.indexedCount || 0));
+      const entries = (data.items || [])
+        .filter((i: any) => i.hasFaceIndex && Array.isArray(i.descriptors) && i.descriptors.length > 0)
+        .map((i: any) => ({ mediaId: i.mediaId, descriptors: i.descriptors, boxes: i.boxes }));
+      setCustFaceClusters(entries.length > 0 ? clusterFacesByPerson(entries) : []);
+    } catch { }
+  };
+
+  const handleRunCustomerFaceIndex = async () => {
+    if (!session?.event?.id || !session?.token || indexingCustFaces) return;
+    setIndexingCustFaces(true);
+    setCustFaceProgress(null);
+    try {
+      const idxRes = await fetch(`/api/v1/events/${session.event.id}/face-index`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+        cache: 'no-store'
+      });
+      const idxData = await idxRes.json();
+      if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
+      const pendingIds = (idxData.items || []).filter((it: any) => !it.hasFaceIndex).map((it: any) => it.mediaId);
+      if (pendingIds.length > 0) {
+        const byId = new Map<string, any>(media.map(m => [m.id, m]));
+        const extracted = await indexEventFacesBatch(
+          pendingIds,
+          id => {
+            const m = byId.get(id);
+            return {
+              thumbUrl: m?.thumbnailUrl || m?.directThumbnailUrl,
+              previewUrl: m?.previewUrl || m?.directPreviewUrl
+            };
+          },
+          (done, total) => setCustFaceProgress({ done, total })
+        );
+        if (extracted.length > 0) {
+          await fetch(`/api/v1/events/${session.event.id}/face-index`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` },
+            body: JSON.stringify({ items: extracted })
+          });
+        }
+      }
+      await loadCustomerFaceClusters(session.event.id, session.token);
+      showToast('People face grouping ready!');
+    } catch (err: any) {
+      showToast(err?.message || 'Face indexing failed', 'error');
+    } finally {
+      setIndexingCustFaces(false);
+      setCustFaceProgress(null);
+    }
+  };
+
   const folderNames = Array.from(new Set(media.map(m => m.folder_name || 'All').filter(f => f && f !== 'All')));
   const folderOptions = ['all', ...folderNames];
+  const custClusterSet = selectedCustClusterId
+    ? new Set(custFaceClusters.find(c => c.clusterId === selectedCustClusterId)?.mediaIds || [])
+    : null;
 
-  // Filter media based on selected folder, photo/video type, and search
+  // Filter media based on selected folder, photo/video type, person cluster, and search
   const filteredMedia = media.filter(item => {
+    if (custClusterSet && !custClusterSet.has(item.id)) return false;
     const matchesSearch = item.original_filename.toLowerCase().includes(searchQuery.toLowerCase());
     if (!matchesSearch) return false;
     const matchesFolder = selectedCategory === 'all' || (item.folder_name || 'All') === selectedCategory;
@@ -875,6 +953,24 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
       {/* TAB 1: GALLERY & CATEGORY BROWSING (SRS 4.5) */}
       {activeTab === 'gallery' && (
         <div className="space-y-6">
+          {/* Google Photos-style People Strip */}
+          {media.some(m => m.type === 'photo') && (
+            <PeopleClustersBar
+              clusters={custFaceClusters}
+              totalPhotos={custFaceTotalPhotos || media.filter(m => m.type === 'photo').length}
+              indexedCount={custFaceIndexedCount}
+              selectedClusterId={selectedCustClusterId}
+              onSelectCluster={setSelectedCustClusterId}
+              getMediaThumbUrl={id => {
+                const found = media.find(m => m.id === id);
+                return found?.thumbnailUrl || found?.previewUrl || found?.directThumbnailUrl || null;
+              }}
+              indexing={indexingCustFaces}
+              progress={custFaceProgress}
+              onRunIndex={handleRunCustomerFaceIndex}
+            />
+          )}
+
           {/* Controls & Filter Bar */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-4 p-3 sm:p-4 rounded-2xl bg-slate-900 border border-slate-800">
             <div className="flex flex-nowrap items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto">

@@ -21,7 +21,14 @@ import { SegmentedMediaSwitch } from '../components/SegmentedMediaSwitch';
 import { uploadMediaQueue, UploadProgressState, formatDuration, formatFileSize, isVideoFilename } from '../utils/mediaUpload';
 import { downloadMediaFile } from '../utils/mediaDownload';
 import { LazyLoadSentinel } from '../components/SkeletonLoaders';
-import { extractAllFaceDescriptors, extractSingleFaceDescriptors, loadFaceModels } from '../utils/faceMatcher';
+import {
+  clusterFacesByPerson,
+  extractSingleFaceDescriptors,
+  indexEventFacesBatch,
+  loadFaceModels,
+  PersonCluster
+} from '../utils/faceMatcher';
+import { PeopleClustersBar } from '../components/PeopleClustersBar';
 
 export function GuestPortal({ initialToken = '', showToast, token: authToken, currentUser, onOpenEventGallery, onOpenEventCode, onOpenSocialTarget }: any) {
   const [tokenInput, setTokenInput] = useState(initialToken);
@@ -55,6 +62,12 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
   const [matchedMediaIds, setMatchedMediaIds] = useState<string[]>([]);
   const [matchDistances, setMatchDistances] = useState<Record<string, number>>({});
   const [faceFilterTab, setFaceFilterTab] = useState<'all' | 'mine' | 'others'>('all');
+  const [guestFaceClusters, setGuestFaceClusters] = useState<PersonCluster[]>([]);
+  const [selectedGuestClusterId, setSelectedGuestClusterId] = useState<string | null>(null);
+  const [guestFaceTotalPhotos, setGuestFaceTotalPhotos] = useState<number>(0);
+  const [guestFaceIndexedCount, setGuestFaceIndexedCount] = useState<number>(0);
+  const [indexingGuestPeople, setIndexingGuestPeople] = useState<boolean>(false);
+  const [guestPeopleProgress, setGuestPeopleProgress] = useState<{ done: number; total: number } | null>(null);
   const [showFaceModal, setShowFaceModal] = useState(false);
   const [faceScanTab, setFaceScanTab] = useState<'camera' | 'upload'>('camera');
   const [faceScanStage, setFaceScanStage] = useState<'idle' | 'models' | 'selfie' | 'indexing' | 'matching' | 'done'>('idle');
@@ -262,6 +275,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         if (parsedGuest?.event && Array.isArray(parsedGuest?.items)) {
           stopCameraScanner();
           setGuestData(parsedGuest);
+          setActiveGuestToken(clean);
           showedCachedGuest = true;
         }
       }
@@ -285,10 +299,12 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       stopCameraScanner();
       setGuestData(data);
       setActiveGuestToken(clean);
+      setSelectedGuestClusterId(null);
       try { sessionStorage.setItem(`pixlix_guest_gallery_${clean}`, JSON.stringify(data)); } catch { }
       setSelectionMode(false);
       setSelectedMediaIds([]);
       setShowBatchPaymentItems(null);
+      void loadGuestFaceClusters(clean);
       try {
         const faceCache = sessionStorage.getItem(`pixlix_guest_face_${clean}`);
         if (faceCache) {
@@ -568,10 +584,18 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
 
   const myPhotosCount = enrichedGuestItems.filter((i: any) => i.isMyPhoto).length;
   const otherPhotosCount = enrichedGuestItems.length - myPhotosCount;
+  const activeClusterMediaSet =
+    selectedGuestClusterId && selectedGuestClusterId !== '__ME__'
+      ? new Set(guestFaceClusters.find(c => c.clusterId === selectedGuestClusterId)?.mediaIds || [])
+      : null;
 
   const filteredItems = enrichedGuestItems
     .filter((item: any) => {
-      if (hasFaceVerification) {
+      if (selectedGuestClusterId === '__ME__') {
+        if (!item.isMyPhoto) return false;
+      } else if (activeClusterMediaSet) {
+        if (!activeClusterMediaSet.has(item.id)) return false;
+      } else if (hasFaceVerification) {
         if (faceFilterTab === 'mine' && !item.isMyPhoto) return false;
         if (faceFilterTab === 'others' && item.isMyPhoto) return false;
       }
@@ -583,11 +607,71 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       return true;
     })
     .sort((a: any, b: any) => {
-      if (hasFaceVerification && faceFilterTab === 'mine') {
+      if (hasFaceVerification && (faceFilterTab === 'mine' || selectedGuestClusterId === '__ME__')) {
         return (matchDistances[a.id] ?? 9) - (matchDistances[b.id] ?? 9);
       }
       return 0;
     });
+
+  async function loadGuestFaceClusters(guestTok: string) {
+    if (!guestTok) return;
+    try {
+      const res = await fetch(`/api/v1/guest/access/${encodeURIComponent(guestTok)}/face-index`, {
+        cache: 'no-store'
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setGuestFaceTotalPhotos(Number(data.totalPhotos || 0));
+      setGuestFaceIndexedCount(Number(data.indexedCount || 0));
+      const entries = (data.items || [])
+        .filter((it: any) => it.hasFaceIndex && Array.isArray(it.descriptors) && it.descriptors.length > 0)
+        .map((it: any) => ({ mediaId: it.id, descriptors: it.descriptors, boxes: it.boxes }));
+      setGuestFaceClusters(entries.length > 0 ? clusterFacesByPerson(entries) : []);
+    } catch { }
+  }
+
+  const handleGuestGroupAllFaces = async () => {
+    if (!effectiveGuestToken || indexingGuestPeople) return;
+    setIndexingGuestPeople(true);
+    setGuestPeopleProgress(null);
+    try {
+      const idxRes = await fetch(`/api/v1/guest/access/${encodeURIComponent(effectiveGuestToken)}/face-index`, {
+        cache: 'no-store'
+      });
+      const idxData = await idxRes.json();
+      if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
+      const pendingIds = (idxData.items || []).filter((it: any) => !it.hasFaceIndex).map((it: any) => it.id);
+      if (pendingIds.length > 0) {
+        const itemById = new Map<string, any>();
+        for (const gi of guestData?.items || []) itemById.set(gi.id, gi);
+        const extracted = await indexEventFacesBatch(
+          pendingIds,
+          id => {
+            const gi = itemById.get(id);
+            return {
+              thumbUrl: gi?.thumbnailUrl || gi?.directThumbnailUrl,
+              previewUrl: gi?.previewUrl || gi?.directPreviewUrl
+            };
+          },
+          (done, total) => setGuestPeopleProgress({ done, total })
+        );
+        if (extracted.length > 0) {
+          await fetch(`/api/v1/guest/access/${encodeURIComponent(effectiveGuestToken)}/face-index`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: extracted })
+          });
+        }
+      }
+      await loadGuestFaceClusters(effectiveGuestToken);
+      showToast('People face groups ready! Tap any circle or verify your face for ₹3/pic.');
+    } catch (err: any) {
+      showToast(err?.message || 'Face scan failed', 'error');
+    } finally {
+      setIndexingGuestPeople(false);
+      setGuestPeopleProgress(null);
+    }
+  };
 
   useEffect(() => {
     if (!faceCameraOpen) return;
@@ -642,44 +726,26 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       const idxData = await idxRes.json();
       if (!idxRes.ok) throw new Error(idxData.error || 'Failed to read event face index');
 
-      const pendingItems = (idxData.items || []).filter((it: any) => !it.hasFaceIndex);
+      const pendingIds = (idxData.items || []).filter((it: any) => !it.hasFaceIndex).map((it: any) => it.id);
       const itemById = new Map<string, any>();
       for (const gi of guestData?.items || []) {
         itemById.set(gi.id, gi);
       }
 
-      const newDescriptors: Array<{ mediaId: string; descriptors: number[][] }> = [];
-      if (pendingItems.length > 0) {
+      let newDescriptors: Array<{ mediaId: string; descriptors: number[][]; boxes?: any[] }> = [];
+      if (pendingIds.length > 0) {
         setFaceScanStage('indexing');
-        const queue = pendingItems.filter((it: any) => {
-          const gi = itemById.get(it.id);
-          return Boolean(gi?.thumbnailUrl || gi?.previewUrl || gi?.directThumbnailUrl);
-        });
-        let done = 0;
-        setFaceScanProgress({ done: 0, total: queue.length });
-
-        const worker = async () => {
-          while (queue.length > 0) {
-            const next = queue.shift();
-            if (!next) break;
-            const gi = itemById.get(next.id);
-            const thumbUrl = gi?.thumbnailUrl || gi?.directThumbnailUrl || gi?.previewUrl;
-            const previewFallback = gi?.previewUrl || gi?.directPreviewUrl;
-            try {
-              let descriptors = await extractAllFaceDescriptors(thumbUrl);
-              if (descriptors.length === 0 && previewFallback && previewFallback !== thumbUrl) {
-                descriptors = await extractAllFaceDescriptors(previewFallback);
-              }
-              newDescriptors.push({ mediaId: next.id, descriptors });
-            } catch {
-              // Skip unreadable image so we don't mark it permanently empty
-            }
-            done += 1;
-            setFaceScanProgress({ done, total: pendingItems.length });
-          }
-        };
-
-        await Promise.all([worker(), worker(), worker(), worker()]);
+        newDescriptors = await indexEventFacesBatch(
+          pendingIds,
+          id => {
+            const gi = itemById.get(id);
+            return {
+              thumbUrl: gi?.thumbnailUrl || gi?.directThumbnailUrl,
+              previewUrl: gi?.previewUrl || gi?.directPreviewUrl
+            };
+          },
+          (done, total) => setFaceScanProgress({ done, total })
+        );
       }
 
       setFaceScanStage('matching');
@@ -702,6 +768,8 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       setMatchDistances(distancesMap);
       setFaceScanStage('done');
       setFaceFilterTab('mine');
+      setSelectedGuestClusterId(matchedIds.length > 0 ? '__ME__' : null);
+      void loadGuestFaceClusters(effectiveGuestToken);
 
       try {
         sessionStorage.setItem(
@@ -1035,56 +1103,66 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         </div>
       </div>
 
-      {/* 1.5 Google Photos-Style Face AI Tier Banner */}
+      {/* 1.5 Google Photos-Style People Strip & Face AI Tier Bar */}
       {canDownload && (
-        <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          {!hasFaceVerification ? (
-            <>
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
-                  <Sparkles className="w-5 h-5" />
-                </div>
-                <div>
-                  <p className="text-xs sm:text-sm font-bold text-white">
-                    Find all photos with your face — unlock at ₹{samePersonPrice}/pic instead of ₹{otherPersonPrice}/pic!
-                  </p>
-                  <p className="text-[11px] text-slate-400">
-                    Take a quick selfie or upload 1 photo. AI finds solo &amp; group shots of you automatically.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setFaceScanError('');
-                  setFaceScanStage('idle');
-                  setShowFaceModal(true);
-                  void loadFaceModels().catch(() => { });
-                }}
-                className="px-4 py-2 rounded-xl bg-cyan-500 hover:brightness-110 text-slate-950 font-bold text-xs shrink-0 inline-flex items-center justify-center gap-1.5"
-              >
-                <Camera className="w-4 h-4" /> Scan My Face Now
-              </button>
-            </>
-          ) : (
-            <>
+        <div className="space-y-2.5">
+          <PeopleClustersBar
+            clusters={guestFaceClusters}
+            totalPhotos={guestFaceTotalPhotos || (guestData?.items || []).filter((i: any) => i.type === 'photo').length}
+            indexedCount={guestFaceIndexedCount}
+            selectedClusterId={selectedGuestClusterId}
+            onSelectCluster={cid => {
+              setSelectedGuestClusterId(cid);
+              if (cid === '__ME__') setFaceFilterTab('mine');
+              else if (cid !== null) setFaceFilterTab('all');
+            }}
+            getMediaThumbUrl={mediaId => {
+              const found = (guestData?.items || []).find((i: any) => i.id === mediaId);
+              return found?.thumbnailUrl || found?.previewUrl || found?.directThumbnailUrl || null;
+            }}
+            indexing={indexingGuestPeople}
+            progress={guestPeopleProgress}
+            onRunIndex={handleGuestGroupAllFaces}
+            matchedMediaIdSet={hasFaceVerification ? matchedMediaSet : undefined}
+            mySelfiePreviewUrl={selfiePreviewUrl}
+            onOpenFindMyFace={() => {
+              setFaceScanError('');
+              setFaceScanStage('idle');
+              setShowFaceModal(true);
+              void loadFaceModels().catch(() => { });
+            }}
+            samePersonPrice={samePersonPrice}
+            otherPersonPrice={otherPersonPrice}
+            isGuestPricingMode
+          />
+
+          {hasFaceVerification && (
+            <div className="p-3 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setFaceFilterTab('mine')}
+                  onClick={() => {
+                    setSelectedGuestClusterId(null);
+                    setFaceFilterTab('mine');
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                    faceFilterTab === 'mine'
-                      ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
-                      : 'bg-slate-950 text-emerald-300 border-emerald-800/50 hover:border-emerald-500/60'
+                    selectedGuestClusterId !== null && selectedGuestClusterId !== '__ME__'
+                      ? 'bg-slate-950 text-emerald-300 border-emerald-800/50'
+                      : faceFilterTab === 'mine' || selectedGuestClusterId === '__ME__'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
+                        : 'bg-slate-950 text-emerald-300 border-emerald-800/50 hover:border-emerald-500/60'
                   }`}
                 >
                   ✨ My Photos ({myPhotosCount}) • ₹{samePersonPrice}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFaceFilterTab('others')}
+                  onClick={() => {
+                    setSelectedGuestClusterId(null);
+                    setFaceFilterTab('others');
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                    faceFilterTab === 'others'
+                    selectedGuestClusterId === null && faceFilterTab === 'others'
                       ? 'bg-amber-500 text-slate-950 border-amber-400'
                       : 'bg-slate-950 text-amber-300 border-amber-800/50 hover:border-amber-500/60'
                   }`}
@@ -1093,9 +1171,12 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFaceFilterTab('all')}
+                  onClick={() => {
+                    setSelectedGuestClusterId(null);
+                    setFaceFilterTab('all');
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                    faceFilterTab === 'all'
+                    selectedGuestClusterId === null && faceFilterTab === 'all'
                       ? 'bg-cyan-500 text-slate-950 border-cyan-400'
                       : 'bg-slate-950 text-slate-300 border-slate-800 hover:text-white'
                   }`}
@@ -1103,18 +1184,16 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   All ({enrichedGuestItems.length})
                 </button>
               </div>
-              <div className="flex items-center gap-2">
-                {myPhotosCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleSelectMyPhotos}
-                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <CheckSquare className="w-3.5 h-3.5" /> Select My Photos ({myPhotosCount})
-                  </button>
-                )}
-              </div>
-            </>
+              {myPhotosCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSelectMyPhotos}
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <CheckSquare className="w-3.5 h-3.5" /> Select My Photos ({myPhotosCount})
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
