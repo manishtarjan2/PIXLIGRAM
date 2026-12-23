@@ -113,9 +113,6 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   }, [lightboxPost?.id]);
   if (!lightboxPost) return null;
 
-  const currentIndex = modalItems.findIndex((i: any) => i.id === lightboxPost.id);
-  const hasPrev = currentIndex > 0;
-  const hasNext = currentIndex >= 0 && currentIndex < modalItems.length - 1;
   const modalPost =
     posts.find(p => p.id === lightboxPost.id) ||
     (profileData?.posts || []).find((p: any) => p.id === lightboxPost.id) ||
@@ -476,21 +473,15 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             </div>
           )}
 
-          {(!modalCollageView && (isMultiModal ? safeMediaIndex > 0 : hasPrev)) && (
+          {!modalCollageView && isMultiModal && safeMediaIndex > 0 && (
             <button
               type="button"
               onClick={e => {
                 e.stopPropagation();
-                if (isMultiModal && safeMediaIndex > 0) {
-                  onSetModalMediaIndex(safeMediaIndex - 1);
-                } else if (hasPrev) {
-                  onSetModalMediaIndex(0);
-                  onSetModalCollageView(false);
-                  onSelectPost(modalItems[currentIndex - 1]);
-                }
+                onSetModalMediaIndex(safeMediaIndex - 1);
               }}
               className="absolute left-3 top-1/2 -translate-y-1/2 z-20 p-2 rounded-full bg-black/70 hover:bg-black border border-white/20 text-white shadow-xl transition-all"
-              title={isMultiModal ? 'Previous Photo' : 'Previous Post'}
+              title="Previous Photo"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
@@ -579,56 +570,49 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
             </div>
           )}
 
-          {(!modalCollageView && (isMultiModal ? safeMediaIndex < modalMediaList.length - 1 : hasNext)) && (
+          {!modalCollageView && isMultiModal && safeMediaIndex < modalMediaList.length - 1 && (
             <button
               type="button"
               onClick={e => {
                 e.stopPropagation();
-                if (isMultiModal && safeMediaIndex < modalMediaList.length - 1) {
-                  onSetModalMediaIndex(safeMediaIndex + 1);
-                } else if (hasNext) {
-                  onSetModalMediaIndex(0);
-                  onSetModalCollageView(false);
-                  onSelectPost(modalItems[currentIndex + 1]);
-                }
+                onSetModalMediaIndex(safeMediaIndex + 1);
               }}
               className="absolute right-3 top-1/2 -translate-y-1/2 z-20 p-2 rounded-full bg-black/70 hover:bg-black border border-white/20 text-white shadow-xl transition-all"
-              title={isMultiModal ? 'Next Photo' : 'Next Post'}
+              title="Next Photo"
             >
               <ChevronRight className="w-5 h-5" />
             </button>
           )}
 
           {isMultiModal && (
-            <div className="absolute bottom-2.5 inset-x-0 z-20 flex items-center justify-center gap-1.5 px-3 overflow-x-auto no-scrollbar">
-              {modalMediaList.map((mi: any, idx: number) => (
-                <button
-                  key={`m_strip_${mi.id}`}
-                  type="button"
-                  onClick={e => {
-                    e.stopPropagation();
-                    onSetModalMediaIndex(idx);
-                    onSetModalCollageView(false);
-                  }}
-                  className={`w-9 h-9 rounded-lg overflow-hidden border-2 shrink-0 transition-all ${safeMediaIndex === idx && !modalCollageView
-                    ? 'border-cyan-400 scale-110 shadow-lg'
-                    : 'border-white/25 opacity-70 hover:opacity-100'
-                    }`}
-                >
-                  <img
-                    src={mi.thumbnailUrl || mi.previewUrl || mi.streamUrl}
-                    alt=""
-                    className="w-full h-full object-cover"
-                  />
-                </button>
-              ))}
-            </div>
-          )}
-
-          {!isMultiModal && currentIndex >= 0 && modalItems.length > 1 && (
-            <span className="absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-black/65 border border-white/15 text-[10px] font-mono text-white/80">
-              {currentIndex + 1} / {modalItems.length}
-            </span>
+            <>
+              <span className="absolute top-3 left-3 z-20 px-2.5 py-0.5 rounded-full bg-black/70 border border-white/15 text-[10px] font-mono text-white">
+                {safeMediaIndex + 1} / {modalMediaList.length}
+              </span>
+              <div className="absolute bottom-2.5 inset-x-0 z-20 flex items-center justify-center gap-1.5 px-3 overflow-x-auto no-scrollbar">
+                {modalMediaList.map((mi: any, idx: number) => (
+                  <button
+                    key={`m_strip_${mi.id}`}
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      onSetModalMediaIndex(idx);
+                      onSetModalCollageView(false);
+                    }}
+                    className={`w-9 h-9 rounded-lg overflow-hidden border-2 shrink-0 transition-all ${safeMediaIndex === idx && !modalCollageView
+                      ? 'border-cyan-400 scale-110 shadow-lg'
+                      : 'border-white/25 opacity-70 hover:opacity-100'
+                      }`}
+                  >
+                    <img
+                      src={mi.thumbnailUrl || mi.previewUrl || mi.streamUrl}
+                      alt=""
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                ))}
+              </div>
+            </>
           )}
         </div>
 
