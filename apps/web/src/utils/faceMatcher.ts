@@ -20,6 +20,29 @@ export async function loadFaceModels(): Promise<FaceApiModule> {
 
   modelsLoadedPromise = (async () => {
     const faceapi = await getFaceApi();
+    // @vladmandic/face-api registers 'wasm' at highest priority without shipping .wasm binaries in /face-models.
+    // Explicitly initialize WebGL (or CPU fallback) before loading nets or running inference.
+    const tf = (faceapi as any).tf;
+    if (tf) {
+      const current = typeof tf.getBackend === 'function' ? tf.getBackend() : '';
+      if (!current || current === 'wasm') {
+        let ok = false;
+        try {
+          ok = Boolean(await tf.setBackend('webgl'));
+        } catch {
+          ok = false;
+        }
+        if (!ok) {
+          try {
+            await tf.setBackend('cpu');
+          } catch { }
+        }
+      }
+      if (typeof tf.ready === 'function') {
+        await tf.ready();
+      }
+    }
+
     const loadCore = async (uri: string) => {
       await Promise.all([
         faceapi.nets.ssdMobilenetv1.loadFromUri(uri),
@@ -183,12 +206,12 @@ export async function extractAllFacesDetailed(
   const canvas = normalizeToCanvas(el, 900);
 
   const detections = await faceapi
-    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.45, maxResults: 35 }))
+    .detectAllFaces(canvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.48, maxResults: 35 }))
     .withFaceLandmarks(false)
     .withFaceDescriptors();
 
   const valid = detections.filter(
-    d => d.detection.score >= 0.46 && d.detection.box.width >= 26 && d.detection.box.height >= 26
+    d => d.detection.score >= 0.50 && d.detection.box.width >= 28 && d.detection.box.height >= 28
   );
 
   return {
@@ -213,7 +236,7 @@ export async function extractSingleFaceDescriptors(
 
   const detectBest = async (targetCanvas: HTMLCanvasElement) => {
     let dets = await faceapi
-      .detectAllFaces(targetCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.4, maxResults: 10 }))
+      .detectAllFaces(targetCanvas, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35, maxResults: 10 }))
       .withFaceLandmarks(false)
       .withFaceDescriptors();
 
@@ -319,7 +342,7 @@ export interface PersonCluster {
 
 export function clusterFacesByPerson(
   entries: Array<{ mediaId: string; descriptors: number[][]; boxes?: FaceNormBox[] }>,
-  threshold = 0.43
+  threshold = 0.38
 ): PersonCluster[] {
   const clusters: Array<{
     centroid: number[];

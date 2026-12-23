@@ -3388,7 +3388,7 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
   res.json(items);
 });
 
-const FACE_INDEX_VERSION = 3;
+const FACE_INDEX_VERSION = 4;
 
 function l2NormalizeVector(vec: number[]): number[] {
   let sumSq = 0;
@@ -4365,7 +4365,7 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
   }
 
   const thresholdRaw = Number(req.body?.threshold);
-  const threshold = Number.isFinite(thresholdRaw) ? Math.min(0.54, Math.max(0.38, thresholdRaw)) : 0.46;
+  const threshold = Number.isFinite(thresholdRaw) ? Math.min(0.48, Math.max(0.35, thresholdRaw)) : 0.42;
 
   const photos = db.prepare(`
     SELECT id, face_descriptors
@@ -4374,8 +4374,8 @@ app.post('/api/v1/guest/access/:token/face-match', async (req: Request, res: Res
   `).all(share.event_id) as Array<{ id: string; face_descriptors?: string | null }>;
 
   // Build Google-Photos-style tight same-person face clusters inside the event first
-  // so candid/angled/sunglasses shots connected at <=0.42 to a strong match also unlock reliably.
-  const clusterMergeDist = 0.42;
+  // (for L2-normalized ResNet-34 vectors, <=0.38 pairs ~<=0.51 raw dlib distance)
+  const clusterMergeDist = 0.38;
   const eventClusters: Array<{
     centroid: number[];
     vectors: number[][];
