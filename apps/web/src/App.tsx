@@ -372,23 +372,14 @@ export default function App() {
                       Home
                     </button>
                   )}
-                  {currentUser ? (
-                    <button
-                      onClick={() => setActiveTab('guest')}
-                      title="Scanner"
-                      aria-label="Scanner"
-                      className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 text-emerald-300 hover:border-emerald-500/50 hover:bg-slate-800/70 transition-all inline-flex items-center justify-center"
-                    >
-                      <ScanLine className="w-4 h-4" />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => setActiveTab('guest')}
-                      className="px-3 py-1.5 rounded-xl text-xs font-semibold text-emerald-300 hover:bg-slate-800/60 transition-all inline-flex items-center gap-1.5"
-                    >
-                      <QrCode className="w-3.5 h-3.5" /> Guest QR
-                    </button>
-                  )}
+                  <button
+                    onClick={() => setActiveTab('guest')}
+                    title={currentUser ? 'Scanner' : 'Guest QR & Scanner'}
+                    aria-label={currentUser ? 'Scanner' : 'Guest QR & Scanner'}
+                    className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 text-emerald-300 hover:border-emerald-500/50 hover:bg-slate-800/70 transition-all inline-flex items-center justify-center"
+                  >
+                    <ScanLine className="w-4 h-4" />
+                  </button>
                   {currentUser?.role === 'photographer' ? (
                     <button
                       onClick={() => navigateToStudio('signin')}
@@ -459,12 +450,14 @@ export default function App() {
 
                       <button
                         onClick={() => setActiveTab('guest')}
-                        className={`px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium transition-all ${activeTab === 'guest'
-                          ? 'bg-emerald-500/20 text-emerald-300 font-semibold'
-                          : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                        title="Guest QR & Scanner"
+                        aria-label="Guest QR & Scanner"
+                        className={`p-2 rounded-xl border transition-all inline-flex items-center justify-center ${activeTab === 'guest'
+                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 shadow-sm'
+                          : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800/70'
                           }`}
                       >
-                        Guest QR
+                        <ScanLine className="w-4 h-4" />
                       </button>
                     </>
                   ) : (
@@ -699,14 +692,7 @@ export default function App() {
                       : 'bg-slate-900/90 border-slate-800 text-emerald-400 hover:border-emerald-500/50'
                       }`}
                   >
-                    {currentUser ? (
-                      <ScanLine className="w-4 h-4" />
-                    ) : (
-                      <>
-                        <QrCode className="w-4 h-4" />
-                        <span className="text-[11px]">Scan</span>
-                      </>
-                    )}
+                    <ScanLine className="w-4 h-4" />
                   </button>
 
                   {!currentUser && (
