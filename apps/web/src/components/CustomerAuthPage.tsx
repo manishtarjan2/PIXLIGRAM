@@ -141,10 +141,11 @@ export const CustomerAuthPage: React.FC<CustomerAuthPageProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Invalid event code or password');
 
-      onLoginSuccess(data.token, {
-        id: data.event.id,
+      onLoginSuccess(data.token, data.user || {
+        id: `cust_${data.event.id}`,
         name: data.event.title,
         role: 'customer',
+        isDirectEventSession: true,
         event: data.event
       });
     } catch (err: any) {
@@ -330,40 +331,49 @@ export const CustomerAuthPage: React.FC<CustomerAuthPageProps> = ({
 
         {/* Right Side: Dedicated Customer Form Card */}
         <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-5">
-          {/* Customer Sign In / Registration Tabs */}
-          {panel === 'customer' ? (
-            <div className="grid grid-cols-2 p-1.5 rounded-2xl bg-slate-950 border border-slate-800 text-xs font-semibold">
+          {/* Customer Sign In / Registration / Events Log In Tabs */}
+          {panel === 'customer' || panel === 'events' ? (
+            <div className="grid grid-cols-3 p-1.5 rounded-2xl bg-slate-950 border border-slate-800 text-xs font-semibold gap-1">
               <button
                 type="button"
-                onClick={() => { setMode('signin'); setForgotMode(false); setErrorMsg(null); }}
-                className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${
-                  mode === 'signin'
+                onClick={() => { setPanel('customer'); setMode('signin'); setForgotMode(false); setErrorMsg(null); }}
+                className={`py-2.5 px-1.5 rounded-xl transition-all flex items-center justify-center gap-1.5 ${
+                  panel === 'customer' && mode === 'signin'
                     ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                <KeyRound className="w-3.5 h-3.5" /> Customer Sign In
+                <KeyRound className="w-3.5 h-3.5 shrink-0" /> <span className="truncate">Sign In</span>
               </button>
               <button
                 type="button"
-                onClick={() => { setMode('register'); setForgotMode(false); setErrorMsg(null); }}
-                className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 ${
-                  mode === 'register'
+                onClick={() => { setPanel('customer'); setMode('register'); setForgotMode(false); setErrorMsg(null); }}
+                className={`py-2.5 px-1.5 rounded-xl transition-all flex items-center justify-center gap-1.5 ${
+                  panel === 'customer' && mode === 'register'
                     ? 'bg-purple-600 text-white font-bold shadow-md shadow-purple-500/20'
                     : 'text-purple-300 hover:text-white'
                 }`}
               >
-                <UserPlus className="w-3.5 h-3.5" /> Customer Registration
+                <UserPlus className="w-3.5 h-3.5 shrink-0" /> <span className="truncate">Register</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setPanel('events'); setForgotMode(false); setErrorMsg(null); }}
+                className={`py-2.5 px-1.5 rounded-xl transition-all flex items-center justify-center gap-1.5 ${
+                  panel === 'events'
+                    ? 'bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white font-bold shadow-md shadow-fuchsia-500/20'
+                    : 'text-fuchsia-300 hover:text-white'
+                }`}
+              >
+                <Camera className="w-3.5 h-3.5 shrink-0" /> <span className="truncate">Event Log In</span>
               </button>
             </div>
           ) : (
             <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between">
               <span className={`text-xs font-bold flex items-center gap-2 ${
-                panel === 'admin' ? 'text-rose-400' : panel === 'uploader' ? 'text-blue-400' : 'text-purple-400'
+                panel === 'admin' ? 'text-rose-400' : 'text-blue-400'
               }`}>
-                {panel === 'admin' && <><Lock className="w-3.5 h-3.5" /> Admin Security Login</>}
-                {panel === 'uploader' && <><Camera className="w-3.5 h-3.5" /> Camera Crew Login</>}
-                {panel === 'events' && <><KeyRound className="w-3.5 h-3.5" /> Events Log In (Direct Event Code)</>}
+                {panel === 'admin' ? <><Lock className="w-3.5 h-3.5" /> Admin Security Login</> : <><Camera className="w-3.5 h-3.5" /> Camera Crew Login</>}
               </span>
               <button
                 type="button"

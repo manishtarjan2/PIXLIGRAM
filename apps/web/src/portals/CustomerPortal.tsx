@@ -25,18 +25,42 @@ import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../comp
 
 export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, initialMode = 'signin', onSwitchToStudio, initialEventCode = '', initialOpenEvent = null, onClearOpenEvent, actionSignal, onActiveEventChange, showToast }: any) {
   const activeAuthToken = token || (typeof window !== 'undefined' ? localStorage.getItem('pixnex_token') : null);
-  const isCustomerAccount = Boolean(currentUser?.role === 'customer' && activeAuthToken && currentUser?.email);
+  const isCustomerAccount = Boolean(
+    currentUser?.role === 'customer' &&
+    activeAuthToken &&
+    currentUser?.email &&
+    !currentUser?.isDirectEventSession
+  );
   const [eventCode, setEventCode] = useState(initialEventCode);
   const [password, setPassword] = useState('');
   const linkEventInputRef = useRef<HTMLInputElement | null>(null);
   const [session, setSession] = useState<any>(() => {
-    if (currentUser?.role === 'customer' && currentUser?.event && !currentUser?.email && activeAuthToken) {
+    if (currentUser?.role === 'customer' && currentUser?.event && (!currentUser?.email || currentUser?.isDirectEventSession) && activeAuthToken) {
       return { token: activeAuthToken, event: currentUser.event };
     }
     return null;
   });
-  const [linkedEvents, setLinkedEvents] = useState<any[]>([]);
-  const [pendingInvites, setPendingInvites] = useState<any[]>([]);
+  const custCacheId = isCustomerAccount && currentUser?.id ? String(currentUser.id) : '';
+  const [linkedEvents, setLinkedEvents] = useState<any[]>(() => {
+    try {
+      if (!custCacheId) return [];
+      const raw = sessionStorage.getItem(`pixlix_cust_events_${custCacheId}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [pendingInvites, setPendingInvites] = useState<any[]>(() => {
+    try {
+      if (!custCacheId) return [];
+      const raw = sessionStorage.getItem(`pixlix_cust_invites_${custCacheId}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [respondingInviteId, setRespondingInviteId] = useState<string | null>(null);
   const [loadingLinkedEvents, setLoadingLinkedEvents] = useState(false);
   const [loadingGalleryMedia, setLoadingGalleryMedia] = useState(false);
@@ -46,20 +70,29 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   const [shares, setShares] = useState<any[]>([]);
   const [activity, setActivity] = useState<any>(null);
 
-  const loadLinkedEvents = async (tok: string) => {
-    setLoadingLinkedEvents(true);
+  const loadLinkedEvents = async (tok: string, forceFresh = false) => {
+    if (linkedEvents.length === 0) setLoadingLinkedEvents(true);
     try {
+      const qs = forceFresh ? `?fresh=1&_t=${Date.now()}` : '';
       const [evRes, invRes] = await Promise.all([
-        fetch('/api/v1/customer/my-events', { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' }),
-        fetch('/api/v1/customer/event-invites', { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' })
+        fetch(`/api/v1/customer/my-events${qs}`, { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' }),
+        fetch(`/api/v1/customer/event-invites${qs}`, { headers: { Authorization: `Bearer ${tok}` }, cache: 'no-store' })
       ]);
       if (evRes.ok) {
         const rows = await evRes.json();
-        setLinkedEvents(Array.isArray(rows) ? rows : []);
+        const safeRows = Array.isArray(rows) ? rows : [];
+        setLinkedEvents(safeRows);
+        if (custCacheId) {
+          try { sessionStorage.setItem(`pixlix_cust_events_${custCacheId}`, JSON.stringify(safeRows)); } catch { }
+        }
       }
       if (invRes.ok) {
         const invRows = await invRes.json();
-        setPendingInvites(Array.isArray(invRows) ? invRows : []);
+        const safeInv = Array.isArray(invRows) ? invRows : [];
+        setPendingInvites(safeInv);
+        if (custCacheId) {
+          try { sessionStorage.setItem(`pixlix_cust_invites_${custCacheId}`, JSON.stringify(safeInv)); } catch { }
+        }
       }
     } catch (e) { } finally {
       setLoadingLinkedEvents(false);
@@ -106,13 +139,13 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   // Auto-sync session or fetch linked galleries when customer logs in
   useEffect(() => {
     if (currentUser?.role === 'customer' && activeAuthToken) {
-      if (currentUser?.email) {
+      if (currentUser?.email && !currentUser?.isDirectEventSession) {
         loadLinkedEvents(activeAuthToken);
         const refreshCustomerData = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
           loadLinkedEvents(activeAuthToken);
         };
-        const interval = setInterval(refreshCustomerData, 18000);
+        const interval = setInterval(refreshCustomerData, 45000);
         window.addEventListener('focus', refreshCustomerData);
         return () => {
           clearInterval(interval);
@@ -169,7 +202,11 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   useEffect(() => {
     if (!actionSignal || !actionSignal.nonce) return;
     if (actionSignal.action === 'galleries') {
-      setSession(null);
+      if (isCustomerAccount) {
+        setSession(null);
+      } else {
+        onLogout?.();
+      }
     } else if (actionSignal.action === 'link') {
       setSession(null);
       setTimeout(() => {
@@ -178,10 +215,10 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
       }, 80);
     } else if (actionSignal.action === 'refresh') {
       if (activeAuthToken && isCustomerAccount) {
-        loadLinkedEvents(activeAuthToken);
+        loadLinkedEvents(activeAuthToken, true);
       }
       if (session?.event?.id && session?.token) {
-        loadEventGallery(session.event.id);
+        loadEventGallery(session.event.id, true);
         loadGuestShares(session.event.id, session.token);
         loadActivity(session.event.id, session.token);
       }
@@ -214,7 +251,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
 
       setEventCode('');
       setPassword('');
-      await loadLinkedEvents(activeAuthToken);
+      await loadLinkedEvents(activeAuthToken, true);
       showToast(`Photo gallery "${data.event.title}" linked to your account!`);
     } catch (err: any) {
       showToast(err.message || 'Failed to link gallery', 'error');
@@ -268,10 +305,11 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
 
       setSession(data);
       if (onLoginSuccess) {
-        onLoginSuccess(data.token, {
-          id: data.event.id,
+        onLoginSuccess(data.token, data.user || {
+          id: `cust_${data.event.id}`,
           name: data.event.title,
           role: 'customer',
+          isDirectEventSession: true,
           event: data.event
         });
       }
@@ -284,11 +322,28 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
     }
   };
 
-  const loadEventGallery = async (eventId: string) => {
-    setLoadingGalleryMedia(true);
+  const loadEventGallery = async (eventId: string, forceFresh = false) => {
+    let hadCached = false;
     try {
-      const res = await fetch(`/api/v1/events/${eventId}/media`);
-      if (res.ok) setMedia(await res.json());
+      const raw = sessionStorage.getItem(`pixlix_evt_media_${eventId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setMedia(parsed);
+          hadCached = true;
+        }
+      }
+    } catch { }
+    if (!hadCached) setLoadingGalleryMedia(true);
+    try {
+      const qs = forceFresh ? `?fresh=1&_t=${Date.now()}` : `?_t=${Date.now()}`;
+      const res = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media${qs}`, { cache: 'no-store' });
+      if (res.ok) {
+        const rows = await res.json();
+        const safe = Array.isArray(rows) ? rows : [];
+        setMedia(safe);
+        try { sessionStorage.setItem(`pixlix_evt_media_${eventId}`, JSON.stringify(safe)); } catch { }
+      }
     } catch (e) { } finally {
       setLoadingGalleryMedia(false);
     }
@@ -296,7 +351,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
 
   const loadGuestShares = async (eventId: string, tok: string) => {
     try {
-      const res = await fetch(`/api/v1/events/${eventId}/guest-shares`, {
+      const res = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/guest-shares?_t=${Date.now()}`, {
         cache: 'no-store',
         headers: { Authorization: `Bearer ${tok}` }
       });
@@ -306,7 +361,8 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
 
   const loadActivity = async (eventId: string, tok: string) => {
     try {
-      const res = await fetch(`/api/v1/customer/events/${eventId}/activity`, {
+      const res = await fetch(`/api/v1/customer/events/${encodeURIComponent(eventId)}/activity?_t=${Date.now()}`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${tok}` }
       });
       if (res.ok) setActivity(await res.json());
@@ -489,7 +545,7 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
             </div>
             <button
               type="button"
-              onClick={() => loadLinkedEvents(activeAuthToken)}
+              onClick={() => loadLinkedEvents(activeAuthToken, true)}
               className="self-start sm:self-center px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-600 text-xs font-semibold flex items-center gap-2"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingLinkedEvents ? 'animate-spin' : ''}`} />
@@ -718,13 +774,24 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
       <div className="p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-cyan-950 border border-cyan-800/40 shadow-2xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
         <div>
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            {isCustomerAccount && (
+            {isCustomerAccount ? (
               <button
                 type="button"
                 onClick={() => setSession(null)}
                 className="px-3 py-1 rounded-lg bg-slate-950/90 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
               >
                 <ArrowLeft className="w-3.5 h-3.5 text-cyan-400" /> My Linked Galleries
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSession(null);
+                  onLogout?.(true);
+                }}
+                className="px-3 py-1 rounded-lg bg-slate-950/90 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5 text-rose-400" /> Exit Event
               </button>
             )}
             <span className="px-3 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 font-mono text-xs font-bold border border-cyan-500/30">

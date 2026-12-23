@@ -26,10 +26,28 @@ import { EventCardsSkeleton, MediaGridSkeleton, LazyLoadSentinel } from '../comp
 export function PhotographerPortal({ token, user, onLoginSuccess, showToast, initialMode = 'signin', onSwitchToCustomer }: any) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [events, setEvents] = useState<any[]>([]);
+  const studioCacheKey = user?.id ? String(user.id) : '';
+  const [events, setEvents] = useState<any[]>(() => {
+    try {
+      if (!studioCacheKey) return [];
+      const raw = sessionStorage.getItem(`pixlix_studio_events_${studioCacheKey}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [packages, setPackages] = useState<any[]>([]);
-  const [stats, setStats] = useState<any>(null);
+  const [stats, setStats] = useState<any>(() => {
+    try {
+      if (!studioCacheKey) return null;
+      const raw = sessionStorage.getItem(`pixlix_studio_stats_${studioCacheKey}`);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
   const [loading, setLoading] = useState(false);
   const [activeSubTab, setActiveSubTab] = useState<'events' | 'packages' | 'uploaders' | 'earnings'>('events');
 
@@ -141,6 +159,9 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
       if (res.ok) {
         const data = await res.json();
         setEvents(data);
+        if (studioCacheKey && Array.isArray(data)) {
+          try { sessionStorage.setItem(`pixlix_studio_events_${studioCacheKey}`, JSON.stringify(data)); } catch { }
+        }
         if (Array.isArray(data)) {
           setSelectedEventWorkspace((prev: any) => (prev ? data.find((e: any) => e.id === prev.id) || prev : null));
         }
@@ -171,7 +192,13 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store'
       });
-      if (res.ok) setStats(await res.json());
+      if (res.ok) {
+        const data = await res.json();
+        setStats(data);
+        if (studioCacheKey) {
+          try { sessionStorage.setItem(`pixlix_studio_stats_${studioCacheKey}`, JSON.stringify(data)); } catch { }
+        }
+      }
     } catch (e) { }
   };
 
@@ -411,7 +438,18 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
   };
 
   const fetchMediaForEvent = async (eventId: string) => {
-    setLoadingMedia(true);
+    let hadCached = false;
+    try {
+      const raw = sessionStorage.getItem(`pixlix_evt_media_${eventId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setEventMediaList(parsed);
+          hadCached = parsed.length > 0;
+        }
+      }
+    } catch { }
+    if (!hadCached) setLoadingMedia(true);
     try {
       const res = await fetch(`/api/v1/events/${encodeURIComponent(eventId)}/media?fresh=1&_t=${Date.now()}`, {
         cache: 'no-store',
@@ -421,6 +459,7 @@ export function PhotographerPortal({ token, user, onLoginSuccess, showToast, ini
         const data = await res.json();
         if (Array.isArray(data)) {
           setEventMediaList(data);
+          try { sessionStorage.setItem(`pixlix_evt_media_${eventId}`, JSON.stringify(data)); } catch { }
         }
       }
     } catch (e) {

@@ -224,9 +224,21 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     }
 
     const clean = parsed.value;
-    setVerifyingAccess(true);
+    let showedCachedGuest = false;
     try {
-      const res = await fetch(`/api/v1/guest/access/${encodeURIComponent(clean)}`);
+      const cachedGuest = sessionStorage.getItem(`pixlix_guest_gallery_${clean}`);
+      if (cachedGuest) {
+        const parsedGuest = JSON.parse(cachedGuest);
+        if (parsedGuest?.event && Array.isArray(parsedGuest?.items)) {
+          stopCameraScanner();
+          setGuestData(parsedGuest);
+          showedCachedGuest = true;
+        }
+      }
+    } catch { }
+    if (!showedCachedGuest) setVerifyingAccess(true);
+    try {
+      const res = await fetch(`/api/v1/guest/access/${encodeURIComponent(clean)}`, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok) {
         if (res.status === 404 && /^[a-z0-9._-]{3,32}$/i.test(clean)) {
@@ -242,6 +254,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
       }
       stopCameraScanner();
       setGuestData(data);
+      try { sessionStorage.setItem(`pixlix_guest_gallery_${clean}`, JSON.stringify(data)); } catch { }
       setSelectionMode(false);
       setSelectedMediaIds([]);
       setShowBatchPaymentItems(null);
@@ -260,9 +273,9 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         setPurchasedPhotos([]);
         setPurchasedDownloadUrls({});
       }
-      showToast('Guest invitation verified! Welcome to the gallery.');
+      if (!showedCachedGuest) showToast('Guest invitation verified! Welcome to the gallery.');
     } catch (err: any) {
-      showToast(err.message || 'Invalid guest code, user ID, or QR', 'error');
+      if (!showedCachedGuest) showToast(err.message || 'Invalid guest code, user ID, or QR', 'error');
     } finally {
       setVerifyingAccess(false);
     }

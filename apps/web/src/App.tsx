@@ -77,17 +77,27 @@ export default function App() {
   const [activeSocialScope, setActiveSocialScope] = useState<string>('all');
   const [socialUnreadCount, setSocialUnreadCount] = useState(0);
   const [socialNotifUnreadCount, setSocialNotifUnreadCount] = useState(0);
-  const [publicConfig, setPublicConfig] = useState<{ announcementBanner?: string; maintenanceMode?: boolean; maintenanceMessage?: string }>({});
+  const [publicConfig, setPublicConfig] = useState<{ announcementBanner?: string; maintenanceMode?: boolean; maintenanceMessage?: string }>(() => {
+    try {
+      const raw = sessionStorage.getItem('pixlix_public_config_v1');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
   useEffect(() => {
     fetch('/api/v1/system/public-config')
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
-        if (data) setPublicConfig(data);
+        if (data) {
+          setPublicConfig(data);
+          try { sessionStorage.setItem('pixlix_public_config_v1', JSON.stringify(data)); } catch { }
+        }
       })
       .catch(() => { });
-  }, [activeTab]);
+  }, []);
   const [appTheme, setAppTheme] = useState<'midnight' | 'light'>(() => {
     try {
       return localStorage.getItem('pixlix_theme_mode') === 'light' ? 'light' : 'midnight';

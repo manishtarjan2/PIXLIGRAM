@@ -454,27 +454,17 @@ function logAdminAudit(actorId: string, action: string, targetType: string, targ
 
 app.get('/api/v1/system/public-config', async (_req: Request, res: Response) => {
   await ensureAppReady();
-  const cacheHealth = getCacheHealth();
-  if (cacheHealth.redisConfigured) {
-    const ver = await getNamespaceVersion('settings');
-    const cacheKey = `pix:config:v${ver}`;
-    const hit = await cacheGetJson(cacheKey);
-    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=10, stale-while-revalidate=30');
-    res.setHeader('CDN-Cache-Control', 'public, s-maxage=10, stale-while-revalidate=30');
-    if (hit) {
-      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
-      return res.json(hit.data);
-    }
-    const settings = await getPlatformSettingsAsync();
-    await cacheSetJson(cacheKey, settings, 60);
-    res.setHeader('X-Pixlix-Cache', 'MISS');
-    return res.json(settings);
+  const ver = await getNamespaceVersion('settings');
+  const cacheKey = `pix:config:v${ver}`;
+  const hit = await cacheGetJson(cacheKey);
+  res.setHeader('Cache-Control', 'public, max-age=10, s-maxage=30, stale-while-revalidate=60');
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.json(hit.data);
   }
-  // Without shared Redis, read directly from durable Mongo app_settings to stay consistent across Lambdas
   const settings = await getPlatformSettingsAsync();
-  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=2, stale-while-revalidate=5');
-  res.setHeader('CDN-Cache-Control', 'public, s-maxage=2, stale-while-revalidate=5');
-  res.setHeader('X-Pixlix-Cache', 'BYPASS-MONGO');
+  await cacheSetJson(cacheKey, settings, 30);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
   res.json(settings);
 });
 
@@ -565,7 +555,12 @@ app.post('/api/v1/auth/forgot-password', async (req: Request, res: Response) => 
 });
 
 // Reset Password: Verify 6-digit OTP and set new password
-app.post('/api/v1/auth/reset-password', (req: Request, res: Response) => {
+app.post('/api/v1/auth/reset-password', async (req: Request, res: Response) => {
+  await ensureAppReady();
+  await Promise.all([
+    reconcileUsersAndProfilesFromMongo(true),
+    reconcileEventsAndInvitesFromMongo(true)
+  ]);
   const cleanEmail = String(req.body.email || '').trim().toLowerCase();
   const otp = String(req.body.otp || '').trim();
   const newPassword = String(req.body.newPassword || '');
@@ -601,6 +596,17 @@ app.post('/api/v1/auth/reset-password', (req: Request, res: Response) => {
     INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, reason)
     VALUES (?, ?, 'PASSWORD_RESET', 'USER', ?, 'Password reset via email OTP')
   `).run(`log_${Date.now()}`, user.id, user.id);
+
+  const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  const updatedCustomerEvents = user.role === 'customer'
+    ? (db.prepare('SELECT * FROM events WHERE customer_user_id = ?').all(user.id) as any[])
+    : [];
+  await Promise.all([
+    updatedUser ? upsertUsersToMongo([updatedUser], true) : Promise.resolve(),
+    updatedCustomerEvents.length > 0 ? upsertEventsToMongo(updatedCustomerEvents) : Promise.resolve(),
+    bumpNamespaceVersion('events')
+  ]);
+  await flushDbSync();
 
   res.json({ success: true, message: 'Password reset successfully! You can now sign in.' });
 });
@@ -899,7 +905,7 @@ async function reconcileEventMediaFromMongo(eventId?: string, force = false): Pr
   const scopeKey = eventId || '__all__';
   const now = Date.now();
   const prev = lastMediaReconcileAt.get(scopeKey) || 0;
-  if (!force && now - prev < 10_000) return;
+  if (!force && now - prev < 30_000) return;
   lastMediaReconcileAt.set(scopeKey, now);
 
   if (!isMongoConnected()) {
@@ -1019,13 +1025,25 @@ async function invalidateEventMediaState(eventId: string, deletedThumbKeys: Arra
 // Photographer dashboard stats & event management (SRS 4.3)
 app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
+  const photographerId = req.user!.id;
+  const forceFresh = req.query.fresh === '1';
+  const evVer = await getNamespaceVersion('events');
+  const cacheKey = `pix:pstats:v${evVer}:${photographerId}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!forceFresh) {
+    const hit = await cacheGetString(cacheKey);
+    if (hit) {
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(hit.value);
+    }
+  }
+
   await Promise.all([
-    reconcileEventMediaFromMongo(undefined, true),
-    reconcileEventsAndInvitesFromMongo(true),
+    reconcileEventMediaFromMongo(undefined, forceFresh),
+    reconcileEventsAndInvitesFromMongo(forceFresh),
     reconcileUsersAndProfilesFromMongo()
   ]);
-  res.setHeader('Cache-Control', 'no-store');
-  const photographerId = req.user!.id;
   const profile = db.prepare('SELECT studio_name, business_details, verification_status FROM photographer_profiles WHERE user_id = ?').get(photographerId) as any;
   const events = db.prepare('SELECT id, status FROM events WHERE photographer_id = ?').all(photographerId);
   const totalEvents = events.length;
@@ -1057,7 +1075,7 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
     WHERE u.role = 'uploader'
   `).all(photographerId);
 
-  res.json({
+  const statsPayload = JSON.stringify({
     studioName: profile?.studio_name || `${req.user!.name} Studio`,
     businessDetails: profile?.business_details || 'Professional Event Photography & Cinema',
     totalEvents,
@@ -1070,6 +1088,9 @@ app.get('/api/v1/photographer/stats', authMiddleware, requireRole('photographer'
     paidDownloadsCount: revenue?.paidDownloads || 0,
     uploaders
   });
+  await cacheSetString(cacheKey, statsPayload, 45);
+  res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
+  res.send(statsPayload);
 });
 
 let lastUsersProfilesReconcileAt = 0;
@@ -1271,7 +1292,7 @@ let seededFusionsToMongo = false;
 
 async function reconcileSocialFusionsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastFusionsReconcileAt < 10_000) return;
+  if (!force && now - lastFusionsReconcileAt < 30_000) return;
   if (fusionsReconcilePromise) return fusionsReconcilePromise;
 
   fusionsReconcilePromise = (async () => {
@@ -1354,7 +1375,7 @@ let seededEventsInvitesToMongo = false;
 
 async function reconcileEventsAndInvitesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastEventsInvitesReconcileAt < 10_000) return;
+  if (!force && now - lastEventsInvitesReconcileAt < 30_000) return;
   if (eventsInvitesReconcilePromise) return eventsInvitesReconcilePromise;
 
   eventsInvitesReconcilePromise = (async () => {
@@ -1633,12 +1654,24 @@ function computeEventValidity(evt: {
 
 app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
+  const forceFresh = req.query.fresh === '1';
+  const evVer = await getNamespaceVersion('events');
+  const cacheKey = `pix:pevents:v${evVer}:${req.user!.id}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!forceFresh) {
+    const hit = await cacheGetString(cacheKey);
+    if (hit) {
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(hit.value);
+    }
+  }
+
   await Promise.all([
-    reconcileEventMediaFromMongo(undefined, true),
-    reconcileEventsAndInvitesFromMongo(true),
+    reconcileEventMediaFromMongo(undefined, forceFresh),
+    reconcileEventsAndInvitesFromMongo(forceFresh),
     reconcileUsersAndProfilesFromMongo()
   ]);
-  res.setHeader('Cache-Control', 'no-store');
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.price as package_price,
       p.storage_quota_gb as package_storage_gb, p.file_limit as package_file_limit, p.retention_days as package_retention_days,
@@ -1654,7 +1687,7 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
     ORDER BY e.created_at DESC
   `).all(req.user!.id) as any[];
 
-  res.json(events.map(ev => {
+  const eventsPayload = JSON.stringify(events.map(ev => {
     const validity = computeEventValidity(ev);
     return attachEventInviteMeta({
       ...ev,
@@ -1663,6 +1696,9 @@ app.get('/api/v1/photographer/events', authMiddleware, requireRole('photographer
       remaining_days: validity.remainingDays
     });
   }));
+  await cacheSetString(cacheKey, eventsPayload, 45);
+  res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
+  res.send(eventsPayload);
 });
 
 app.post('/api/v1/photographer/events', authMiddleware, requireRole('photographer'), async (req: Request, res: Response) => {
@@ -3279,12 +3315,24 @@ app.get('/api/v1/events/:id/media', async (req: Request, res: Response) => {
 // List Linked Events for Signed-In User Account (Customer or Creator invited via @username)
 app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'photographer', 'uploader', 'admin'), async (req: Request, res: Response) => {
   await ensureAppReady();
-  await Promise.all([
-    reconcileEventMediaFromMongo(),
-    reconcileEventsAndInvitesFromMongo(true)
-  ]);
-  res.setHeader('Cache-Control', 'no-store');
   const userId = req.user!.id;
+  const forceFresh = req.query.fresh === '1';
+  const evVer = await getNamespaceVersion('events');
+  const cacheKey = `pix:cmyev:v${evVer}:${userId}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  if (!forceFresh) {
+    const hit = await cacheGetString(cacheKey);
+    if (hit) {
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(hit.value);
+    }
+  }
+
+  await Promise.all([
+    reconcileEventMediaFromMongo(undefined, forceFresh),
+    reconcileEventsAndInvitesFromMongo(forceFresh)
+  ]);
   const events = db.prepare(`
     SELECT e.*, p.name as package_name, p.retention_days as package_retention_days, p.storage_quota_gb as package_storage_gb,
       COALESCE(cel.linked_at, e.created_at) as linked_at,
@@ -3300,7 +3348,7 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
     ORDER BY linked_at DESC
   `).all(userId, userId, userId) as any[];
 
-  res.json(events.map(e => {
+  const myEventsJson = JSON.stringify(events.map(e => {
     const validity = computeEventValidity(e);
     return {
       id: e.id,
@@ -3321,17 +3369,32 @@ app.get('/api/v1/customer/my-events', authMiddleware, requireRole('customer', 'p
       coverUrl: e.cover_key ? `/api/v1/storage/${e.cover_folder}/${e.cover_key}` : null
     };
   }));
+  await cacheSetString(cacheKey, myEventsJson, 45);
+  res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
+  res.send(myEventsJson);
 });
 
 // List Pending Event Gallery Invitations Sent via @username
 app.get('/api/v1/customer/event-invites', authMiddleware, async (req: Request, res: Response) => {
   await ensureAppReady();
-  await Promise.all([
-    reconcileEventsAndInvitesFromMongo(true),
-    reconcileUsersAndProfilesFromMongo(),
-    reconcileEventMediaFromMongo()
-  ]);
+  const forceFresh = req.query.fresh === '1';
+  const evVer = await getNamespaceVersion('events');
+  const cacheKey = `pix:cinv:v${evVer}:${req.user!.id}`;
+  res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 'no-store');
+  if (!forceFresh) {
+    const hit = await cacheGetString(cacheKey);
+    if (hit) {
+      res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+      return res.send(hit.value);
+    }
+  }
+
+  await Promise.all([
+    reconcileEventsAndInvitesFromMongo(forceFresh),
+    reconcileUsersAndProfilesFromMongo(),
+    reconcileEventMediaFromMongo(undefined, forceFresh)
+  ]);
   const rows = db.prepare(`
     SELECT cei.*, e.public_event_code, e.title, e.event_date, e.venue, e.status as event_status,
       u.name as studio_owner_name, pp.studio_name, sp.username as studio_username,
@@ -3348,7 +3411,7 @@ app.get('/api/v1/customer/event-invites', authMiddleware, async (req: Request, r
     ORDER BY cei.updated_at DESC
   `).all(req.user!.id) as any[];
 
-  res.json(rows.map(r => ({
+  const invitesJson = JSON.stringify(rows.map(r => ({
     id: r.id,
     eventId: r.event_id,
     publicCode: r.public_event_code,
@@ -3362,6 +3425,9 @@ app.get('/api/v1/customer/event-invites', authMiddleware, async (req: Request, r
     coverUrl: r.cover_key ? `/api/v1/storage/${r.cover_folder}/${r.cover_key}` : null,
     createdAt: r.updated_at || r.created_at
   })));
+  await cacheSetString(cacheKey, invitesJson, 45);
+  res.setHeader('X-Pixlix-Cache', forceFresh ? 'FRESH' : 'MISS');
+  res.send(invitesJson);
 });
 
 // Respond to a Studio @username Event Link Invitation (Accept / Decline)
@@ -3466,8 +3532,9 @@ app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 
     return res.status(400).json({ error: 'Master event password is required' });
   }
 
-  const cleanCode = normalizeEventCodeInput(eventCode);
-  const event = db.prepare('SELECT * FROM events WHERE UPPER(public_event_code) = ?').get(cleanCode) as any;
+  const rawInput = String(eventCode || '').trim();
+  const cleanCode = normalizeEventCodeInput(rawInput);
+  const event = db.prepare('SELECT * FROM events WHERE UPPER(public_event_code) = ? OR id = ?').get(cleanCode, rawInput) as any;
   if (!event) {
     return res.status(404).json({ error: `Event "${eventCode}" not found. Verify your 6-digit Event Code (e.g. PX-829104).` });
   }
@@ -3485,6 +3552,10 @@ app.post('/api/v1/customer/link-event', authMiddleware, requireRole('customer', 
 
   const linkRow = db.prepare('SELECT * FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').get(req.user!.id, event.id);
   if (linkRow) await upsertCustomerEventLinksToMongo([linkRow]);
+  await Promise.all([
+    bumpNamespaceVersion('events'),
+    bumpNamespaceVersion('social')
+  ]);
   await flushDbSync();
 
   res.status(201).json({
@@ -3507,6 +3578,10 @@ app.delete('/api/v1/customer/link-event/:eventId', authMiddleware, requireRole('
   const eventId = String(req.params.eventId || '');
   db.prepare('DELETE FROM customer_event_links WHERE customer_user_id = ? AND event_id = ?').run(req.user!.id, eventId);
   await markCustomerEventLinksDeletedInMongo({ customer_user_id: req.user!.id, event_id: eventId });
+  await Promise.all([
+    bumpNamespaceVersion('events'),
+    bumpNamespaceVersion('social')
+  ]);
   await flushDbSync();
   res.json({ success: true });
 });
@@ -3526,8 +3601,9 @@ app.post('/api/v1/customer/event-login', async (req: Request, res: Response) => 
     return res.status(400).json({ error: 'Master event password is required' });
   }
 
-  // Normalize code: handles "829104", "PX829104", "px-829104", "PX-829104"
-  const cleanCode = normalizeEventCodeInput(eventCode);
+  // Normalize code: handles "829104", "PX829104", "px-829104", "PX-829104", or "evt_..."
+  const rawInput = String(eventCode || '').trim();
+  const cleanCode = normalizeEventCodeInput(rawInput);
 
   let event: any = null;
   // If user entered email instead of code:
@@ -3545,8 +3621,8 @@ app.post('/api/v1/customer/event-login', async (req: Request, res: Response) => 
       SELECT e.*, p.name as package_name, p.retention_days as package_retention_days
       FROM events e
       LEFT JOIN packages p ON e.package_id = p.id
-      WHERE UPPER(e.public_event_code) = ?
-    `).get(cleanCode) as any;
+      WHERE UPPER(e.public_event_code) = ? OR e.id = ?
+    `).get(cleanCode, rawInput) as any;
   }
 
   if (!event) {
@@ -3570,8 +3646,9 @@ app.post('/api/v1/customer/event-login', async (req: Request, res: Response) => 
     await flushDbSync();
   }
 
+  const tokenUserId = event.customer_user_id || `cust_${event.id}`;
   const token = generateToken({
-    id: event.customer_user_id || `cust_${event.id}`,
+    id: tokenUserId,
     name: `Customer: ${event.title}`,
     email: `event_${event.public_event_code}@pixligram.com`,
     role: 'customer',
@@ -3579,20 +3656,28 @@ app.post('/api/v1/customer/event-login', async (req: Request, res: Response) => 
   });
 
   const custValidity = computeEventValidity(event);
+  const eventPayload = {
+    id: event.id,
+    publicCode: event.public_event_code,
+    title: event.title,
+    eventDate: event.event_date,
+    venue: event.venue,
+    status: event.status,
+    packageName: event.package_name || 'Standard',
+    retentionDays: custValidity.retentionDays,
+    expiresAt: custValidity.expiresAt,
+    remainingDays: custValidity.remainingDays
+  };
   res.json({
     token,
-    event: {
-      id: event.id,
-      publicCode: event.public_event_code,
-      title: event.title,
-      eventDate: event.event_date,
-      venue: event.venue,
-      status: event.status,
-      packageName: event.package_name || 'Standard',
-      retentionDays: custValidity.retentionDays,
-      expiresAt: custValidity.expiresAt,
-      remainingDays: custValidity.remainingDays
-    }
+    user: {
+      id: tokenUserId,
+      name: event.title,
+      role: 'customer',
+      isDirectEventSession: true,
+      event: eventPayload
+    },
+    event: eventPayload
   });
 });
 
@@ -3694,7 +3779,19 @@ app.post('/api/v1/events/:id/guest-shares', authMiddleware, requireRole('custome
 
 // List Active Guest Shares for Event (includes QR code URLs)
 app.get('/api/v1/events/:id/guest-shares', authMiddleware, async (req: Request, res: Response) => {
+  await ensureAppReady();
   const eventId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id || '');
+  const gVer = await getNamespaceVersion('guest');
+  const originBase = ((req.headers.origin as string) || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const cacheKey = `pix:gshares:v${gVer}:${eventId}:${originBase}`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  const hit = await cacheGetString(cacheKey);
+  if (hit) {
+    res.setHeader('X-Pixlix-Cache', hit.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
+    return res.send(hit.value);
+  }
+
   await reconcileGuestSharesFromMongo({ eventId });
   const shares = db.prepare(`
     SELECT * FROM guest_shares 
@@ -3702,7 +3799,6 @@ app.get('/api/v1/events/:id/guest-shares', authMiddleware, async (req: Request, 
     ORDER BY created_at DESC
   `).all(eventId) as any[];
 
-  const originBase = ((req.headers.origin as string) || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   const enriched = await Promise.all(
     shares.map(async (sh) => {
       const guestUrl = `${originBase}/?guest=${sh.token}`;
@@ -3711,8 +3807,10 @@ app.get('/api/v1/events/:id/guest-shares', authMiddleware, async (req: Request, 
     })
   );
 
-  res.setHeader('Cache-Control', 'no-store');
-  res.json(enriched);
+  const enrichedJson = JSON.stringify(enriched);
+  await cacheSetString(cacheKey, enrichedJson, 45);
+  res.setHeader('X-Pixlix-Cache', 'MISS');
+  res.send(enrichedJson);
 });
 
 function findAuthorizedGuestShare(req: Request, res: Response, shareId: string) {
@@ -5968,7 +6066,7 @@ let tombstoneSyncPromise: Promise<void> | null = null;
 
 async function reconcileSocialTombstonesFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastTombstoneSyncAt < 10_000) return;
+  if (!force && now - lastTombstoneSyncAt < 30_000) return;
   if (tombstoneSyncPromise) return tombstoneSyncPromise;
 
   tombstoneSyncPromise = (async () => {
@@ -6064,7 +6162,7 @@ let seededPostsToMongo = false;
 
 async function reconcileSocialPostsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastPostsReconcileAt < 10_000) return;
+  if (!force && now - lastPostsReconcileAt < 30_000) return;
   if (postsReconcilePromise) return postsReconcilePromise;
 
   postsReconcilePromise = (async () => {
@@ -9240,7 +9338,7 @@ let momentsReconcilePromise: Promise<void> | null = null;
 
 async function reconcileSocialMomentsFromMongo(force = false): Promise<void> {
   const now = Date.now();
-  if (!force && now - lastMomentsReconcileAt < 10_000) return;
+  if (!force && now - lastMomentsReconcileAt < 30_000) return;
   if (momentsReconcilePromise) return momentsReconcilePromise;
 
   momentsReconcilePromise = (async () => {
