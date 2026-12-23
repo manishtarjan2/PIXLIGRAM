@@ -355,7 +355,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
   const commentInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [openPostMenuId, setOpenPostMenuId] = useState<string | null>(null);
-  const [profileOptionPost, setProfileOptionPost] = useState<any>(null);
+  const [profileFeedAnchorId, setProfileFeedAnchorId] = useState<string | null>(null);
   const [editPostCaption, setEditPostCaption] = useState('');
   const [editPostLocation, setEditPostLocation] = useState('');
   const [savingPostEdit, setSavingPostEdit] = useState(false);
@@ -805,6 +805,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     const reqId = ++profileReqSeqRef.current;
     setActiveProfileKey(cleanTarget);
     setProfileTab(initialTab);
+    setProfileFeedAnchorId(null);
     setFollowModalMode(null);
     setDpLightboxData(null);
     const cachedProf =
@@ -5080,10 +5081,906 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
     return true;
   });
 
+  useEffect(() => {
+    if (!profileFeedAnchorId || !activeProfileKey) return;
+    const t = setTimeout(() => {
+      const el = document.getElementById(`profile_feed_post_${profileFeedAnchorId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'auto', block: 'start' });
+      }
+    }, 30);
+    return () => clearTimeout(t);
+  }, [profileFeedAnchorId, activeProfileKey]);
+
   const canDeletePost = (p: any) => {
     if (currentUser?.role === 'admin') return true;
     if (currentUser?.id) return Boolean(p.author_id && p.author_id === currentUser.id);
     return !p.author_id && myPostIds.includes(p.id);
+  };
+
+  const renderFeedPostCard = (post: any, domId?: string) => {
+    const isVid = post.type === 'video';
+    const comments = post.comments || [];
+
+    return (
+      <article
+        key={domId || post.id}
+        id={domId}
+        className="scroll-mt-20 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden"
+      >
+        {post.myFusionStatus === 'pending' && (
+          <div className="px-4 py-2 bg-gradient-to-r from-cyan-950/80 via-fuchsia-950/60 to-slate-900 border-b border-fuchsia-500/30 flex items-center justify-between gap-2 text-xs">
+            <span className="text-fuchsia-200 font-semibold inline-flex items-center gap-1.5">
+              <FusionIcon className="w-3.5 h-3.5 text-cyan-300" />
+              <span><strong>{post.author_name}</strong> invited you to a Fusion</span>
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={fusionRespondingId === post.id}
+                onClick={() => handleRespondFusion(post.id, 'accept')}
+                className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-[11px] hover:brightness-110"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                disabled={fusionRespondingId === post.id}
+                onClick={() => handleRespondFusion(post.id, 'decline')}
+                className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-[11px] font-semibold"
+              >
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Post Header */}
+        <div className="px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            {(() => {
+              const authorMoment = getMomentStatusForProfile(post.profileKey);
+              const authorRing = authorMoment.hasMoment
+                ? 'p-[2px] pixligram-ring'
+                : 'p-[1.5px] bg-slate-800 border border-slate-700';
+              const partnerMoment = post.fusionPartners?.[0]
+                ? getMomentStatusForProfile(post.fusionPartners[0].profileKey)
+                : null;
+              const partnerRing = partnerMoment?.hasMoment
+                ? 'p-[2px] pixligram-ring'
+                : 'p-[1.5px] bg-slate-800 border border-slate-700';
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (authorMoment.hasMoment) {
+                      setMomentViewer({ groupIndex: authorMoment.groupIndex, itemIndex: 0 });
+                    } else {
+                      openProfile(post.profileKey, 'posts');
+                    }
+                  }}
+                  title={authorMoment.hasMoment ? `View ${post.author_name}'s active Moment` : `Open ${post.author_name}'s profile`}
+                  className="flex items-center shrink-0 group"
+                >
+                  <div className={`w-9 h-9 rounded-full ${authorRing} group-hover:scale-105 transition-transform z-10`}>
+                    <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 flex items-center justify-center text-xs font-black text-white uppercase">
+                      {post.author_avatar ? (
+                        <img src={post.author_avatar} alt={post.author_name} className="w-full h-full object-cover" />
+                      ) : (
+                        post.author_name.slice(0, 2)
+                      )}
+                    </div>
+                  </div>
+                  {post.fusionPartners?.[0] && (
+                    <div className={`w-9 h-9 -ml-3 rounded-full ${partnerRing} group-hover:scale-105 transition-transform`}>
+                      <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border border-slate-900 flex items-center justify-center text-xs font-black text-white uppercase">
+                        {post.fusionPartners[0].avatarUrl ? (
+                          <img src={post.fusionPartners[0].avatarUrl} alt={post.fusionPartners[0].displayName} className="w-full h-full object-cover" />
+                        ) : (
+                          String(post.fusionPartners[0].displayName || 'FX').slice(0, 2)
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </button>
+              );
+            })()}
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => openProfile(post.profileKey, 'posts')}
+                  className="text-xs sm:text-sm font-bold text-white truncate hover:text-cyan-300 transition-colors"
+                >
+                  {post.author_name}
+                </button>
+                {post.fusionPartners?.length > 0 && (
+                  <>
+                    <span className="text-xs text-fuchsia-400 font-black">×</span>
+                    {post.fusionPartners.map((fp: any, fpIdx: number) => (
+                      <React.Fragment key={fp.profileKey}>
+                        <button
+                          type="button"
+                          onClick={() => openProfile(fp.profileKey, 'posts')}
+                          className="text-xs sm:text-sm font-bold text-cyan-300 hover:underline truncate"
+                        >
+                          {fp.displayName}
+                        </button>
+                        {fpIdx < post.fusionPartners.length - 1 && <span className="text-xs text-slate-500">&amp;</span>}
+                      </React.Fragment>
+                    ))}
+                    <span className="px-1.5 py-0.5 rounded-full bg-gradient-to-r from-cyan-500/20 to-fuchsia-500/20 border border-fuchsia-500/35 text-fuchsia-200 text-[9px] font-extrabold inline-flex items-center gap-1">
+                      <FusionIcon className="w-2.5 h-2.5 text-cyan-300" /> Fusion
+                    </span>
+                  </>
+                )}
+                {post.author_role === 'photographer' && (
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-bold uppercase">
+                    Studio
+                  </span>
+                )}
+                {post.event_tag && (
+                  <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-mono text-[9px] font-bold">
+                    {post.event_tag}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-400 flex items-center gap-1.5 truncate">
+                {post.location && (
+                  <span className="inline-flex items-center gap-0.5 truncate">
+                    <MapPin className="w-3 h-3 text-rose-400 shrink-0" /> {post.location} •
+                  </span>
+                )}
+                <span>{formatTimeAgo(post.created_at)}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {post.profileKey && post.profileKey !== myProfileKey && (
+              <button
+                type="button"
+                onClick={() => handleToggleFollow(post.profileKey, post.author_name)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${post.isFollowingAuthor
+                  ? 'bg-slate-800 border border-slate-700 text-emerald-300'
+                  : 'bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950'
+                  }`}
+              >
+                {post.isFollowingAuthor ? (
+                  <><UserCheck className="w-3 h-3" /> Following</>
+                ) : (
+                  <><UserPlus className="w-3 h-3" /> Follow</>
+                )}
+              </button>
+            )}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenPostMenuId(prev => (prev === post.id ? null : post.id))}
+                className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                title="Post Options"
+                aria-label="Post Options"
+              >
+                <MoreHorizontal className="w-5 h-5" />
+              </button>
+
+              {openPostMenuId === post.id && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setOpenPostMenuId(null)}
+                  />
+                  <div className="absolute right-0 top-10 z-40 w-48 rounded-2xl bg-slate-950/95 backdrop-blur-xl border border-slate-800 shadow-2xl p-1.5 space-y-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPostMenuId(null);
+                        if (isVid) openPostInVybe(post.id);
+                        else setLightboxPost(post);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-white font-semibold flex items-center gap-2.5"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+                      {isVid ? 'Watch in Vybe' : 'Fullscreen View'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPostMenuId(null);
+                        handleToggleSave(post);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-amber-300 font-semibold flex items-center gap-2.5"
+                    >
+                      <Bookmark className={`w-3.5 h-3.5 text-amber-400 ${post.savedByMe ? 'fill-amber-400' : ''}`} />
+                      {post.savedByMe ? 'Remove Saved' : 'Save Post'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPostMenuId(null);
+                        openShareToFriendsSheet(post);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-emerald-300 font-semibold flex items-center gap-2.5"
+                    >
+                      <Send className="w-3.5 h-3.5 text-emerald-400" />
+                      Send in Ping
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPostMenuId(null);
+                        handleSharePost(post);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-white font-semibold flex items-center gap-2.5"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-fuchsia-400" />
+                      Copy Link
+                    </button>
+
+                    {post.downloadUrl && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setOpenPostMenuId(null);
+                          try {
+                            await downloadMediaFile(post.downloadUrl, `${post.author_name || 'pixligram'}_${post.id}`);
+                          } catch (err: any) {
+                            showToast(err?.message || 'Download failed', 'error');
+                          }
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
+                      >
+                        <Download className="w-3.5 h-3.5 text-cyan-400" />
+                        Download Original
+                      </button>
+                    )}
+
+                    {canDeletePost(post) && (
+                      <>
+                        <div className="my-1 border-t border-slate-800/80" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenPostMenuId(null);
+                            if (editingPostId === post.id) {
+                              setEditingPostId(null);
+                            } else {
+                              setEditingPostId(post.id);
+                              setEditPostCaption(post.caption || '');
+                              setEditPostLocation(post.location || '');
+                            }
+                          }}
+                          className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-cyan-400" />
+                          Edit Post
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenPostMenuId(null);
+                            handleDeletePost(post);
+                          }}
+                          className="w-full px-3 py-2 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-2.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete Post
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Media Stage (Multi-Photo Collage / Carousel OR Single Photo/Video) */}
+        {(() => {
+          const mediaList =
+            Array.isArray(post.mediaItems) && post.mediaItems.length > 0
+              ? post.mediaItems
+              : [
+                {
+                  id: post.id,
+                  index: 0,
+                  type: post.type,
+                  streamUrl: post.streamUrl,
+                  previewUrl: post.previewUrl,
+                  thumbnailUrl: post.thumbnailUrl,
+                  downloadUrl: post.downloadUrl
+                }
+              ];
+          const isMulti = mediaList.length > 1;
+          const activeFeedIdx = Math.min(mediaList.length - 1, feedSlideMap[post.id] || 0);
+          const activeFeedItem = mediaList[activeFeedIdx] || mediaList[0];
+          const postFilterCss = getStoryLookCss(post.visualMeta?.look);
+          const isMusicPlaying = playingPostAudioId === post.id;
+
+          return (
+            <div
+              className="relative bg-black flex items-center justify-center overflow-hidden select-none"
+              onClick={() => {
+                if (isMulti) {
+                  if (post.collageLayout === 'carousel') {
+                    handleMediaTap(post, true, activeFeedIdx);
+                  }
+                } else if (isVid) {
+                  openPostInVybe(post.id);
+                } else {
+                  handleMediaTap(post, true, 0);
+                }
+              }}
+            >
+              {isMulti && post.collageLayout !== 'carousel' ? (
+                <div className="relative w-full">
+                  {renderCollageGrid(
+                    mediaList.map((mi: any, idx: number) => ({
+                      src: mi.type === 'video' ? mi.streamUrl : (mi.previewUrl || mi.thumbnailUrl || mi.streamUrl),
+                      isVideo: mi.type === 'video',
+                      poster: mi.previewUrl || mi.thumbnailUrl || undefined,
+                      alt: `${post.caption || post.author_name} (${idx + 1})`
+                    })),
+                    post.collageLayout || 'grid',
+                    {
+                      filterCss: postFilterCss,
+                      onTileClick: (idx, e) => {
+                        e.stopPropagation();
+                        handleMediaTap(post, true, idx);
+                      }
+                    }
+                  )}
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      openPostModal(post, 0, true);
+                    }}
+                    className="absolute bottom-3 right-3 z-20 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/20 text-[10px] font-black text-white inline-flex items-center gap-1 hover:bg-black shadow-lg"
+                    title="View full collage & comments"
+                  >
+                    <LayoutGrid className="w-3 h-3 text-cyan-400" />
+                    <span>{mediaList.length} Photos</span>
+                  </button>
+                </div>
+              ) : isMulti && post.collageLayout === 'carousel' ? (
+                <div className="relative w-full group">
+                  {activeFeedItem.type === 'video' ? (
+                    <ViewportFeedVideo
+                      key={activeFeedItem.id}
+                      src={activeFeedItem.streamUrl}
+                      poster={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || undefined}
+                      style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
+                      className="w-full max-h-[540px] object-cover bg-black"
+                    />
+                  ) : (
+                    <img
+                      key={activeFeedItem.id}
+                      src={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || activeFeedItem.streamUrl}
+                      alt={post.caption || post.author_name}
+                      loading="lazy"
+                      decoding="async"
+                      style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
+                      className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
+                    />
+                  )}
+                  {activeFeedIdx > 0 && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setFeedSlideMap(prev => ({ ...prev, [post.id]: activeFeedIdx - 1 }));
+                      }}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 p-1.5 rounded-full bg-black/70 text-white border border-white/20 hover:bg-black"
+                      aria-label="Previous photo"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                  )}
+                  {activeFeedIdx < mediaList.length - 1 && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setFeedSlideMap(prev => ({ ...prev, [post.id]: activeFeedIdx + 1 }));
+                      }}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 p-1.5 rounded-full bg-black/70 text-white border border-white/20 hover:bg-black"
+                      aria-label="Next photo"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  )}
+                  <div className="absolute bottom-3 inset-x-0 z-20 flex items-center justify-center gap-1.5 pointer-events-none">
+                    {mediaList.map((_: any, dotIdx: number) => (
+                      <span
+                        key={`dot_${post.id}_${dotIdx}`}
+                        className={`h-1.5 rounded-full transition-all ${dotIdx === activeFeedIdx ? 'w-4 bg-white' : 'w-1.5 bg-white/45'}`}
+                      />
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      openPostModal(post, activeFeedIdx, true);
+                    }}
+                    className="absolute top-3 right-3 z-20 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/20 text-[10px] font-black text-white inline-flex items-center gap-1 hover:bg-black shadow"
+                    title="Open Collage View"
+                  >
+                    <Layers className="w-3 h-3 text-cyan-400" />
+                    <span>{activeFeedIdx + 1}/{mediaList.length}</span>
+                  </button>
+                </div>
+              ) : isVid ? (
+                <div className="relative w-full group cursor-pointer">
+                  <ViewportFeedVideo
+                    src={post.streamUrl}
+                    poster={post.previewUrl || post.thumbnailUrl || undefined}
+                    style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
+                    className="w-full max-h-[540px] object-cover bg-black"
+                  />
+                  <div className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[11px] font-extrabold text-amber-300 shadow">
+                    <VybeIcon className="w-3.5 h-3.5" />
+                    <span>Vybe</span>
+                    {post.duration > 0 && (
+                      <span className="text-[10px] font-mono text-white/80 ml-0.5">{formatDuration(post.duration)}</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      handleUseAudioFromPost(post);
+                    }}
+                    className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-black/75 hover:bg-amber-400 hover:text-slate-950 backdrop-blur-md border border-amber-400/45 text-[10px] font-bold text-amber-200 transition-all shadow"
+                    title="Use Audio from this video"
+                  >
+                    <Music className="w-3 h-3" />
+                    <span className="max-w-[120px] truncate">{post.audio?.title || 'Use Audio'}</span>
+                  </button>
+                  <div className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[11px] font-bold text-white group-hover:bg-amber-500 group-hover:text-slate-950 transition-all shadow">
+                    <Play className="w-3 h-3 fill-current" /> Watch in Vybe
+                  </div>
+                </div>
+              ) : (
+                <img
+                  src={post.previewUrl || post.thumbnailUrl}
+                  alt={post.caption || post.author_name}
+                  loading="lazy"
+                  decoding="async"
+                  style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
+                  className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
+                />
+              )}
+
+              <VisualEffectsAndStickersLayer
+                effect={post.visualMeta?.effect}
+                stickers={post.visualMeta?.stickers}
+              />
+
+              {!isVid && post.audio?.streamUrl && (
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    handleToggleFeedAudio(post);
+                  }}
+                  className={`absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-bold shadow-lg transition-all ${isMusicPlaying
+                    ? 'bg-amber-400 text-slate-950 border-amber-300'
+                    : 'bg-black/75 border-amber-400/50 text-amber-200 hover:bg-amber-400 hover:text-slate-950'
+                    }`}
+                  title={isMusicPlaying ? 'Mute Music' : 'Play Attached Music'}
+                >
+                  {isMusicPlaying ? <Volume2 className="w-3 h-3 animate-pulse" /> : <Music className="w-3 h-3" />}
+                  <span className="max-w-[130px] truncate">{post.audio.title}</span>
+                </button>
+              )}
+
+              {doubleTapHeartId === post.id && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center animate-in zoom-in duration-150 z-30">
+                  <Heart className="w-20 h-20 text-rose-500 fill-rose-500 drop-shadow-2xl" />
+                </div>
+              )}
+
+              {post.fitCheck?.isFitCheck && (
+                <div className="pointer-events-none absolute top-3 left-3 right-3 flex items-center justify-between gap-2 z-20">
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }));
+                    }}
+                    title={expandedFcPostIds[post.id] ? 'Hide Outfit Breakout' : 'Show Outfit Breakout'}
+                    className={`pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-black shadow-lg transition-all cursor-pointer ${expandedFcPostIds[post.id]
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                      : 'bg-black/75 border-emerald-400/50 text-emerald-300 hover:bg-emerald-500 hover:text-slate-950'
+                      }`}
+                  >
+                    <Shirt className="w-3 h-3" />
+                    <span>FC • {post.fitCheck.vibe || 'Fit Check'}</span>
+                  </button>
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }));
+                      }}
+                      title={expandedFcPostIds[post.id] ? 'Hide Outfit Breakout' : 'Show Outfit Breakout'}
+                      className={`pointer-events-auto px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-extrabold shadow transition-all cursor-pointer ${expandedFcPostIds[post.id]
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : 'bg-black/75 border-amber-400/50 text-amber-300 hover:bg-amber-400 hover:text-slate-950'
+                        }`}
+                    >
+                      ★ {post.fitCheck.avgScore > 0 ? `${post.fitCheck.avgScore}/10` : 'Rate Fit'} {expandedFcPostIds[post.id] ? '▲' : '▼'}
+                    </button>
+                    {post.fitCheck.totalEarnedInr > 0 && (
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-black shadow-lg">
+                        ₹{post.fitCheck.totalEarnedInr} Earned
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* FC (Fit Check): Single-line Rating + Outfit Breakout strip */}
+        {post.fitCheck?.isFitCheck && (
+          <div className="mx-2.5 sm:mx-3 mt-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-gradient-to-br from-emerald-950/35 via-slate-950/70 to-cyan-950/30 border border-emerald-500/35 space-y-1.5">
+            <div className="flex items-center justify-between gap-1 sm:gap-1.5 flex-nowrap overflow-x-auto no-scrollbar">
+              <div className="flex items-center gap-1 min-w-0 shrink-0">
+                <Shirt className="w-3 h-3 text-emerald-400 shrink-0" />
+                <span className="text-[10px] sm:text-[11px] font-extrabold text-white truncate max-w-[56px] sm:max-w-[120px]">{post.fitCheck.outfitTitle}</span>
+                {post.fitCheck.ratingsCount > 0 && (
+                  <span className="text-[9px] sm:text-[10px] font-semibold text-amber-300 shrink-0">
+                    ★{post.fitCheck.avgScore}<span className="hidden sm:inline">/10</span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }))}
+                  className={`px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg border font-bold text-[9px] sm:text-[10px] transition-all inline-flex items-center gap-0.5 sm:gap-1 shrink-0 whitespace-nowrap ${expandedFcPostIds[post.id]
+                    ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow'
+                    : 'bg-slate-900/90 border-emerald-500/35 text-emerald-300 hover:border-cyan-400/60'
+                    }`}
+                >
+                  <ShoppingBag className="w-2.5 h-2.5 shrink-0" />
+                  <span>
+                    Breakout
+                    {Array.isArray(post.fitCheck.products) && post.fitCheck.products.length > 0
+                      ? `(${post.fitCheck.products.length})`
+                      : ''}
+                    {post.fitCheck.totalCostInr > 0
+                      ? `·₹${Number(post.fitCheck.totalCostInr).toLocaleString('en-IN')}`
+                      : ''}
+                  </span>
+                  <span>{expandedFcPostIds[post.id] ? '▲' : '▼'}</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-0.5 sm:gap-1 flex-nowrap shrink-0">
+                <span className="hidden sm:inline text-[9px] font-bold uppercase text-slate-400 mr-0.5">
+                  {post.fitCheck.myScore ? `${post.fitCheck.myScore}/10` : 'Rate:'}
+                </span>
+                {[6, 7, 8, 9, 10].map(sc => (
+                  <button
+                    key={sc}
+                    type="button"
+                    onClick={() => handleRateFitCheck(post.id, sc)}
+                    className={`px-1 sm:px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-extrabold transition-all border leading-none shrink-0 ${post.fitCheck.myScore === sc
+                      ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
+                      : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-amber-400/50'
+                      }`}
+                  >
+                    {sc === 10 ? '10🔥' : `${sc}★`}
+                  </button>
+                ))}
+
+                {post.profileKey !== myProfileKey ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isLoggedIn) {
+                        showToast('Please log in to send a Fit Check Super-Rate tip.', 'error');
+                        onOpenLogin?.();
+                        return;
+                      }
+                      setFcTipAmount(20);
+                      setFcTipRating(10);
+                      setFcTipMessage('');
+                      setFcTipTargetPost(post);
+                    }}
+                    className="ml-0.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-black text-[9px] sm:text-[10px] hover:brightness-110 inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap"
+                  >
+                    <IndianRupee className="w-2.5 h-2.5" /> Tip
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={openCreatorWallet}
+                    className="ml-0.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold text-[9px] sm:text-[10px] inline-flex items-center gap-0.5 sm:gap-1 shrink-0 whitespace-nowrap"
+                  >
+                    <Wallet className="w-2.5 h-2.5" /> ₹{post.fitCheck.totalEarnedInr || 0}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {expandedFcPostIds[post.id] && (
+              <div className="space-y-1 pt-1.5 border-t border-emerald-500/20 animate-in fade-in slide-in-from-top-1 duration-150">
+                {post.fitCheck.brands && (
+                  <p className="text-[10px] text-slate-300 truncate">
+                    Tags: <span className="text-cyan-300 font-medium">{post.fitCheck.brands}</span>
+                  </p>
+                )}
+                {Array.isArray(post.fitCheck.products) && post.fitCheck.products.length > 0 ? (
+                  <>
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="font-bold uppercase tracking-wider text-emerald-300 inline-flex items-center gap-1">
+                        <ShoppingBag className="w-2.5 h-2.5" /> Outfit Items ({post.fitCheck.products.length})
+                      </span>
+                      {post.fitCheck.totalCostInr > 0 && (
+                        <span className="font-mono font-extrabold text-cyan-300">
+                          Total: ₹{Number(post.fitCheck.totalCostInr).toLocaleString('en-IN')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      {post.fitCheck.products.map((prod: any, pidx: number) => (
+                        <div
+                          key={`fc_item_${post.id}_${pidx}`}
+                          className="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-800/80 flex items-center justify-between gap-2 text-[10px]"
+                        >
+                          <span className="font-bold text-white truncate">{prod.name}</span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {prod.price && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono font-extrabold text-[10px]">
+                                {prod.price}
+                              </span>
+                            )}
+                            {prod.url && /^https?:\/\//i.test(prod.url) && (
+                              <a
+                                href={prod.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={e => e.stopPropagation()}
+                                className="px-1.5 py-0.5 rounded bg-cyan-500 text-slate-950 font-black text-[10px] hover:brightness-110 inline-flex items-center gap-0.5"
+                              >
+                                <span>Shop</span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  !post.fitCheck.brands && (
+                    <p className="text-[10px] text-slate-400 italic">No itemized products added for this outfit.</p>
+                  )
+                )}
+              </div>
+            )}
+
+            {post.fitCheck.recentTips?.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {post.fitCheck.recentTips.slice(0, 2).map((tip: any, tidx: number) => (
+                  <span
+                    key={`fctip_${post.id}_${tidx}`}
+                    className="px-2 py-0.5 rounded-full bg-slate-900/90 border border-emerald-500/30 text-[10px] text-emerald-300 font-semibold inline-flex items-center gap-1"
+                  >
+                    <Flame className="w-2.5 h-2.5 text-amber-400" />
+                    {tip.tipperName} tipped ₹{tip.amountInr} ({tip.superRating}/10)
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Action Row */}
+        <div className="px-4 pt-3 pb-2 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => handleToggleLike(post)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold transition-transform active:scale-125"
+              >
+                <Heart
+                  className={`w-5 h-5 transition-colors ${post.likedByMe ? 'text-rose-500 fill-rose-500' : 'text-slate-200 hover:text-rose-400'
+                    }`}
+                />
+                <span className={post.likedByMe ? 'text-rose-400' : 'text-slate-200'}>
+                  {post.likes_count || 0}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setReplyTarget(null);
+                  setSheetCommentText('');
+                  setCommentSheetPostId(post.id);
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-cyan-400 transition-colors"
+              >
+                <MessageCircle className="w-5 h-5" />
+                <span>{post.comments_count || 0}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleToggleRepost(post)}
+                className={`inline-flex items-center gap-1 text-xs font-semibold transition-colors ${post.repostedByMe ? 'text-emerald-400' : 'text-slate-200 hover:text-emerald-400'
+                  }`}
+                title={post.repostedByMe ? 'Remove Repost' : 'Repost to Profile'}
+              >
+                <Repeat2 className="w-5 h-5" />
+                {(post.reposts_count || 0) > 0 && <span>{post.reposts_count}</span>}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSharePost(post)}
+                className="inline-flex items-center gap-1 text-slate-200 hover:text-cyan-400 transition-colors"
+                title="Copy Share Link"
+              >
+                <Share2 className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await downloadMediaFile(
+                      post.downloadUrl,
+                      post.original_filename || `Pixligram_${post.id}`,
+                      { expectedSize: post.size }
+                    );
+                  } catch (err: any) {
+                    showToast(err?.message || 'Failed to download original file.', 'error');
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-300 hover:text-cyan-300 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800"
+                title={`Download original quality (${formatFileSize(post.size)})`}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Original ({formatFileSize(post.size)})</span>
+                <span className="sm:hidden">{formatFileSize(post.size)}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleToggleSave(post)}
+                className={`p-1.5 rounded-lg border transition-all ${post.savedByMe
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-300'
+                  : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-amber-300 hover:border-slate-700'
+                  }`}
+                title={post.savedByMe ? 'Saved' : 'Save Post'}
+                aria-label={post.savedByMe ? 'Saved' : 'Save Post'}
+              >
+                <Bookmark className={`w-4 h-4 ${post.savedByMe ? 'fill-amber-300' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {/* Inline Edit Post Form */}
+          {editingPostId === post.id && (
+            <form onSubmit={e => handleEditPostSave(post.id, e)} className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
+              <input
+                type="text"
+                value={editPostLocation}
+                onChange={e => setEditPostLocation(e.target.value)}
+                placeholder="Location (e.g. Jaipur, India)"
+                className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
+              />
+              <textarea
+                rows={2}
+                value={editPostCaption}
+                onChange={e => setEditPostCaption(e.target.value)}
+                placeholder="Edit caption..."
+                className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
+              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={inlineFusionInput}
+                  onChange={e => setInlineFusionInput(e.target.value)}
+                  placeholder="Invite Fusion collaborator (@username)..."
+                  className="flex-1 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
+                />
+                <button
+                  type="button"
+                  disabled={!inlineFusionInput.trim() || savingInlineFusion}
+                  onClick={() => handleInviteFusionOnExistingPost(post.id, inlineFusionInput)}
+                  className="px-3 py-1.5 rounded-lg bg-fuchsia-500/20 border border-fuchsia-400/50 text-fuchsia-200 hover:bg-fuchsia-500/35 text-[11px] font-bold disabled:opacity-40"
+                >
+                  {savingInlineFusion ? '...' : 'Invite Fusion'}
+                </button>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingPostId(null)}
+                  className="px-3 py-1 text-xs text-slate-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPostEdit}
+                  className="px-3.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-bold text-xs"
+                >
+                  {savingPostEdit ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Caption with clickable hashtags */}
+          {post.caption && (
+            <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+              <span className="font-bold text-white mr-1.5">{post.author_name}</span>
+              {post.caption.split(/(\s+)/).map((part: string, idx: number) =>
+                part.startsWith('#') && part.length > 1 ? (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => setSearchQuery(part)}
+                    className="text-cyan-400 hover:underline font-medium"
+                  >
+                    {part}
+                  </button>
+                ) : (
+                  <React.Fragment key={idx}>{part}</React.Fragment>
+                )
+              )}
+            </p>
+          )}
+
+          {comments.length > 0 && (
+            <button
+              type="button"
+              onClick={() => { setReplyTarget(null); setSheetCommentText(''); setCommentSheetPostId(post.id); }}
+              className="text-xs text-slate-400 hover:text-slate-200 font-medium block"
+            >
+              {comments.length === 1 ? 'View 1 comment' : `View all ${comments.length} comments`}
+            </button>
+          )}
+
+          <form
+            onSubmit={e => handleAddComment(post.id, e)}
+            className="flex items-center gap-2 pt-2 border-t border-slate-800/80"
+          >
+            <input
+              ref={el => { commentInputRefs.current[post.id] = el; }}
+              type="text"
+              placeholder="Add a comment..."
+              value={commentInputs[post.id] || ''}
+              onChange={e => setCommentInputs(prev => ({ ...prev, [post.id]: e.target.value }))}
+              className="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none py-1"
+            />
+            <button
+              type="submit"
+              disabled={!(commentInputs[post.id] || '').trim() || Boolean(commentSubmitting[post.id])}
+              className="text-xs font-bold text-cyan-400 hover:text-cyan-300 disabled:opacity-40 inline-flex items-center gap-1 px-2 py-1"
+            >
+              <Send className="w-3.5 h-3.5" /> {commentSubmitting[post.id] ? '...' : 'Post'}
+            </button>
+          </form>
+        </div>
+      </article>
+    );
   };
 
   const isVybeView = !activeProfileKey && feedScope === 'clips';
@@ -5544,6 +6441,42 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
               ) : loadingProfile || !profileData ? (
                 <div className="p-12 text-center text-slate-400 text-sm flex items-center justify-center gap-2">
                   <RefreshCw className="w-4 h-4 animate-spin text-cyan-400" /> Loading profile...
+                </div>
+              ) : profileFeedAnchorId ? (
+                <div className="space-y-4">
+                  <div className="sticky top-16 md:top-20 z-30 px-3 py-2.5 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-800 shadow-lg flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setProfileFeedAnchorId(null)}
+                      className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold text-white hover:text-cyan-300 transition-colors"
+                    >
+                      <ArrowLeft className="w-4 h-4 text-cyan-400" />
+                      <span>{profileData.username || profileData.displayName} • Posts</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProfileFeedAnchorId(null)}
+                      className="px-2.5 py-1 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <Grid className="w-3.5 h-3.5 text-cyan-400" /> Grid
+                    </button>
+                  </div>
+                  <div className="max-w-xl mx-auto space-y-5">
+                    {(() => {
+                      const rawAll = profileData.posts || [];
+                      const list =
+                        profileMediaFilter === 'reposts'
+                          ? (profileData.repostedPosts || [])
+                          : profileMediaFilter === 'saved'
+                            ? (profileData.savedPosts || [])
+                            : rawAll.filter((item: any) =>
+                              profileMediaFilter === 'video' ? item.type === 'video' : true
+                            );
+                      return list.map((item: any) =>
+                        renderFeedPostCard(item, `profile_feed_post_${item.id}`)
+                      );
+                    })()}
+                  </div>
                 </div>
               ) : (() => {
                 const activeThemeId: ProfileThemeId =
@@ -6353,7 +7286,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                 >
                                   <button
                                     type="button"
-                                    onClick={() => (p.type === 'video' ? openPostInVybe(p.id) : setLightboxPost(p))}
+                                    onClick={() => (p.type === 'video' ? openPostInVybe(p.id) : setProfileFeedAnchorId(p.id))}
                                     className="w-full h-full block"
                                   >
                                     {mediaSrc ? (
@@ -6391,18 +7324,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
                                     <span className="inline-flex items-center gap-1"><Heart className="w-4 h-4 fill-white" /> {p.likes_count || 0}</span>
                                     <span className="inline-flex items-center gap-1"><MessageCircle className="w-4 h-4 fill-white" /> {p.comments_count || 0}</span>
                                   </div>
-                                  <button
-                                    type="button"
-                                    onClick={e => {
-                                      e.stopPropagation();
-                                      setProfileOptionPost(p);
-                                    }}
-                                    className="absolute bottom-1.5 right-1.5 z-10 p-1.5 rounded-full bg-black/60 hover:bg-black/85 text-white border border-white/20 backdrop-blur-sm opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-all shadow"
-                                    title="Post Options"
-                                    aria-label="Post Options"
-                                  >
-                                    <MoreHorizontal className="w-3.5 h-3.5" />
-                                  </button>
                                 </div>
                               );
                             })}
@@ -6603,893 +7524,7 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
           ) : (
             /* Scrollable Feed Cards (Windowed Lazy Rendering) */
             <div className="max-w-xl mx-auto space-y-5">
-              {filteredPosts.slice(0, visibleFeedCount).map(post => {
-                const isVid = post.type === 'video';
-                const comments = post.comments || [];
-
-                return (
-                  <article
-                    key={post.id}
-                    className="rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden"
-                  >
-                    {post.myFusionStatus === 'pending' && (
-                      <div className="px-4 py-2 bg-gradient-to-r from-cyan-950/80 via-fuchsia-950/60 to-slate-900 border-b border-fuchsia-500/30 flex items-center justify-between gap-2 text-xs">
-                        <span className="text-fuchsia-200 font-semibold inline-flex items-center gap-1.5">
-                          <FusionIcon className="w-3.5 h-3.5 text-cyan-300" />
-                          <span><strong>{post.author_name}</strong> invited you to a Fusion</span>
-                        </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            disabled={fusionRespondingId === post.id}
-                            onClick={() => handleRespondFusion(post.id, 'accept')}
-                            className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-[11px] hover:brightness-110"
-                          >
-                            Accept
-                          </button>
-                          <button
-                            type="button"
-                            disabled={fusionRespondingId === post.id}
-                            onClick={() => handleRespondFusion(post.id, 'decline')}
-                            className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-[11px] font-semibold"
-                          >
-                            Decline
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Post Header */}
-                    <div className="px-4 py-3 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {/* Single or Overlapping Dual Fusion Avatars (Colored Ring when Active 24h Moments Uploaded) */}
-                        {(() => {
-                          const authorMoment = getMomentStatusForProfile(post.profileKey);
-                          const authorRing = authorMoment.hasMoment
-                            ? 'p-[2px] pixligram-ring'
-                            : 'p-[1.5px] bg-slate-800 border border-slate-700';
-                          const partnerMoment = post.fusionPartners?.[0]
-                            ? getMomentStatusForProfile(post.fusionPartners[0].profileKey)
-                            : null;
-                          const partnerRing = partnerMoment?.hasMoment
-                            ? 'p-[2px] pixligram-ring'
-                            : 'p-[1.5px] bg-slate-800 border border-slate-700';
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (authorMoment.hasMoment) {
-                                  setMomentViewer({ groupIndex: authorMoment.groupIndex, itemIndex: 0 });
-                                } else {
-                                  openProfile(post.profileKey, 'posts');
-                                }
-                              }}
-                              title={authorMoment.hasMoment ? `View ${post.author_name}'s active Moment` : `Open ${post.author_name}'s profile`}
-                              className="flex items-center shrink-0 group"
-                            >
-                              <div className={`w-9 h-9 rounded-full ${authorRing} group-hover:scale-105 transition-transform z-10`}>
-                                <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 flex items-center justify-center text-xs font-black text-white uppercase">
-                                  {post.author_avatar ? (
-                                    <img src={post.author_avatar} alt={post.author_name} className="w-full h-full object-cover" />
-                                  ) : (
-                                    post.author_name.slice(0, 2)
-                                  )}
-                                </div>
-                              </div>
-                              {post.fusionPartners?.[0] && (
-                                <div className={`w-9 h-9 -ml-3 rounded-full ${partnerRing} group-hover:scale-105 transition-transform`}>
-                                  <div className="w-full h-full rounded-full overflow-hidden bg-slate-950 border border-slate-900 flex items-center justify-center text-xs font-black text-white uppercase">
-                                    {post.fusionPartners[0].avatarUrl ? (
-                                      <img src={post.fusionPartners[0].avatarUrl} alt={post.fusionPartners[0].displayName} className="w-full h-full object-cover" />
-                                    ) : (
-                                      String(post.fusionPartners[0].displayName || 'FX').slice(0, 2)
-                                    )}
-                                  </div>
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })()}
-
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => openProfile(post.profileKey, 'posts')}
-                              className="text-xs sm:text-sm font-bold text-white truncate hover:text-cyan-300 transition-colors"
-                            >
-                              {post.author_name}
-                            </button>
-                            {post.fusionPartners?.length > 0 && (
-                              <>
-                                <span className="text-xs text-fuchsia-400 font-black">×</span>
-                                {post.fusionPartners.map((fp: any, fpIdx: number) => (
-                                  <React.Fragment key={fp.profileKey}>
-                                    <button
-                                      type="button"
-                                      onClick={() => openProfile(fp.profileKey, 'posts')}
-                                      className="text-xs sm:text-sm font-bold text-cyan-300 hover:underline truncate"
-                                    >
-                                      {fp.displayName}
-                                    </button>
-                                    {fpIdx < post.fusionPartners.length - 1 && <span className="text-xs text-slate-500">&amp;</span>}
-                                  </React.Fragment>
-                                ))}
-                                <span className="px-1.5 py-0.5 rounded-full bg-gradient-to-r from-cyan-500/20 to-fuchsia-500/20 border border-fuchsia-500/35 text-fuchsia-200 text-[9px] font-extrabold inline-flex items-center gap-1">
-                                  <FusionIcon className="w-2.5 h-2.5 text-cyan-300" /> Fusion
-                                </span>
-                              </>
-                            )}
-                            {post.author_role === 'photographer' && (
-                              <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-bold uppercase">
-                                Studio
-                              </span>
-                            )}
-                            {post.event_tag && (
-                              <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-mono text-[9px] font-bold">
-                                {post.event_tag}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 truncate">
-                            {post.location && (
-                              <span className="inline-flex items-center gap-0.5 truncate">
-                                <MapPin className="w-3 h-3 text-rose-400 shrink-0" /> {post.location} •
-                              </span>
-                            )}
-                            <span>{formatTimeAgo(post.created_at)}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {post.profileKey && post.profileKey !== myProfileKey && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleFollow(post.profileKey, post.author_name)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${post.isFollowingAuthor
-                              ? 'bg-slate-800 border border-slate-700 text-emerald-300'
-                              : 'bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950'
-                              }`}
-                          >
-                            {post.isFollowingAuthor ? (
-                              <><UserCheck className="w-3 h-3" /> Following</>
-                            ) : (
-                              <><UserPlus className="w-3 h-3" /> Follow</>
-                            )}
-                          </button>
-                        )}
-                        <div className="relative">
-                          <button
-                            type="button"
-                            onClick={() => setOpenPostMenuId(prev => (prev === post.id ? null : post.id))}
-                            className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
-                            title="Post Options"
-                            aria-label="Post Options"
-                          >
-                            <MoreHorizontal className="w-5 h-5" />
-                          </button>
-
-                          {openPostMenuId === post.id && (
-                            <>
-                              <div
-                                className="fixed inset-0 z-30"
-                                onClick={() => setOpenPostMenuId(null)}
-                              />
-                              <div className="absolute right-0 top-10 z-40 w-48 rounded-2xl bg-slate-950/95 backdrop-blur-xl border border-slate-800 shadow-2xl p-1.5 space-y-0.5 text-xs">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenPostMenuId(null);
-                                    if (isVid) openPostInVybe(post.id);
-                                    else setLightboxPost(post);
-                                  }}
-                                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-white font-semibold flex items-center gap-2.5"
-                                >
-                                  <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
-                                  {isVid ? 'Watch in Vybe' : 'Fullscreen View'}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenPostMenuId(null);
-                                    handleToggleSave(post);
-                                  }}
-                                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-amber-300 font-semibold flex items-center gap-2.5"
-                                >
-                                  <Bookmark className={`w-3.5 h-3.5 text-amber-400 ${post.savedByMe ? 'fill-amber-400' : ''}`} />
-                                  {post.savedByMe ? 'Remove Saved' : 'Save Post'}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenPostMenuId(null);
-                                    openShareToFriendsSheet(post);
-                                  }}
-                                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-emerald-300 font-semibold flex items-center gap-2.5"
-                                >
-                                  <Send className="w-3.5 h-3.5 text-emerald-400" />
-                                  Send in Ping
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenPostMenuId(null);
-                                    handleSharePost(post);
-                                  }}
-                                  className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-white font-semibold flex items-center gap-2.5"
-                                >
-                                  <Share2 className="w-3.5 h-3.5 text-fuchsia-400" />
-                                  Copy Link
-                                </button>
-
-                                {post.downloadUrl && (
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      setOpenPostMenuId(null);
-                                      try {
-                                        await downloadMediaFile(post.downloadUrl, `${post.author_name || 'pixligram'}_${post.id}`);
-                                      } catch (err: any) {
-                                        showToast(err?.message || 'Download failed', 'error');
-                                      }
-                                    }}
-                                    className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
-                                  >
-                                    <Download className="w-3.5 h-3.5 text-cyan-400" />
-                                    Download Original
-                                  </button>
-                                )}
-
-                                {canDeletePost(post) && (
-                                  <>
-                                    <div className="my-1 border-t border-slate-800/80" />
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenPostMenuId(null);
-                                        if (editingPostId === post.id) {
-                                          setEditingPostId(null);
-                                        } else {
-                                          setEditingPostId(post.id);
-                                          setEditPostCaption(post.caption || '');
-                                          setEditPostLocation(post.location || '');
-                                        }
-                                      }}
-                                      className="w-full px-3 py-2 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 font-semibold flex items-center gap-2.5"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5 text-cyan-400" />
-                                      Edit Post
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenPostMenuId(null);
-                                        handleDeletePost(post);
-                                      }}
-                                      className="w-full px-3 py-2 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-2.5"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      Delete Post
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Media Stage (Multi-Photo Collage / Carousel OR Single Photo/Video) */}
-                    {(() => {
-                      const mediaList =
-                        Array.isArray(post.mediaItems) && post.mediaItems.length > 0
-                          ? post.mediaItems
-                          : [
-                            {
-                              id: post.id,
-                              index: 0,
-                              type: post.type,
-                              streamUrl: post.streamUrl,
-                              previewUrl: post.previewUrl,
-                              thumbnailUrl: post.thumbnailUrl,
-                              downloadUrl: post.downloadUrl
-                            }
-                          ];
-                      const isMulti = mediaList.length > 1;
-                      const activeFeedIdx = Math.min(mediaList.length - 1, feedSlideMap[post.id] || 0);
-                      const activeFeedItem = mediaList[activeFeedIdx] || mediaList[0];
-                      const postFilterCss = getStoryLookCss(post.visualMeta?.look);
-                      const isMusicPlaying = playingPostAudioId === post.id;
-
-                      return (
-                        <div
-                          className="relative bg-black flex items-center justify-center overflow-hidden select-none"
-                          onClick={() => {
-                            if (isMulti) {
-                              if (post.collageLayout === 'carousel') {
-                                handleMediaTap(post, true, activeFeedIdx);
-                              }
-                            } else if (isVid) {
-                              openPostInVybe(post.id);
-                            } else {
-                              handleMediaTap(post, true, 0);
-                            }
-                          }}
-                        >
-                          {isMulti && post.collageLayout !== 'carousel' ? (
-                            <div className="relative w-full">
-                              {renderCollageGrid(
-                                mediaList.map((mi: any, idx: number) => ({
-                                  src: mi.type === 'video' ? mi.streamUrl : (mi.previewUrl || mi.thumbnailUrl || mi.streamUrl),
-                                  isVideo: mi.type === 'video',
-                                  poster: mi.previewUrl || mi.thumbnailUrl || undefined,
-                                  alt: `${post.caption || post.author_name} (${idx + 1})`
-                                })),
-                                post.collageLayout || 'grid',
-                                {
-                                  filterCss: postFilterCss,
-                                  onTileClick: (idx, e) => {
-                                    e.stopPropagation();
-                                    handleMediaTap(post, true, idx);
-                                  }
-                                }
-                              )}
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  openPostModal(post, 0, true);
-                                }}
-                                className="absolute bottom-3 right-3 z-20 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/20 text-[10px] font-black text-white inline-flex items-center gap-1 hover:bg-black shadow-lg"
-                                title="View full collage & comments"
-                              >
-                                <LayoutGrid className="w-3 h-3 text-cyan-400" />
-                                <span>{mediaList.length} Photos</span>
-                              </button>
-                            </div>
-                          ) : isMulti && post.collageLayout === 'carousel' ? (
-                            <div className="relative w-full group">
-                              {activeFeedItem.type === 'video' ? (
-                                <ViewportFeedVideo
-                                  key={activeFeedItem.id}
-                                  src={activeFeedItem.streamUrl}
-                                  poster={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || undefined}
-                                  style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                                  className="w-full max-h-[540px] object-cover bg-black"
-                                />
-                              ) : (
-                                <img
-                                  key={activeFeedItem.id}
-                                  src={activeFeedItem.previewUrl || activeFeedItem.thumbnailUrl || activeFeedItem.streamUrl}
-                                  alt={post.caption || post.author_name}
-                                  loading="lazy"
-                                  decoding="async"
-                                  style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                                  className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
-                                />
-                              )}
-                              {activeFeedIdx > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    setFeedSlideMap(prev => ({ ...prev, [post.id]: activeFeedIdx - 1 }));
-                                  }}
-                                  className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 p-1.5 rounded-full bg-black/70 text-white border border-white/20 hover:bg-black"
-                                  aria-label="Previous photo"
-                                >
-                                  <ChevronLeft className="w-4 h-4" />
-                                </button>
-                              )}
-                              {activeFeedIdx < mediaList.length - 1 && (
-                                <button
-                                  type="button"
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    setFeedSlideMap(prev => ({ ...prev, [post.id]: activeFeedIdx + 1 }));
-                                  }}
-                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 p-1.5 rounded-full bg-black/70 text-white border border-white/20 hover:bg-black"
-                                  aria-label="Next photo"
-                                >
-                                  <ChevronRight className="w-4 h-4" />
-                                </button>
-                              )}
-                              <div className="absolute bottom-3 inset-x-0 z-20 flex items-center justify-center gap-1.5 pointer-events-none">
-                                {mediaList.map((_: any, dotIdx: number) => (
-                                  <span
-                                    key={`dot_${post.id}_${dotIdx}`}
-                                    className={`h-1.5 rounded-full transition-all ${dotIdx === activeFeedIdx ? 'w-4 bg-white' : 'w-1.5 bg-white/45'}`}
-                                  />
-                                ))}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  openPostModal(post, activeFeedIdx, true);
-                                }}
-                                className="absolute top-3 right-3 z-20 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/20 text-[10px] font-black text-white inline-flex items-center gap-1 hover:bg-black shadow"
-                                title="Open Collage View"
-                              >
-                                <Layers className="w-3 h-3 text-cyan-400" />
-                                <span>{activeFeedIdx + 1}/{mediaList.length}</span>
-                              </button>
-                            </div>
-                          ) : isVid ? (
-                            <div className="relative w-full group cursor-pointer">
-                              <ViewportFeedVideo
-                                src={post.streamUrl}
-                                poster={post.previewUrl || post.thumbnailUrl || undefined}
-                                style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                                className="w-full max-h-[540px] object-cover bg-black"
-                              />
-                              <div className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[11px] font-extrabold text-amber-300 shadow">
-                                <VybeIcon className="w-3.5 h-3.5" />
-                                <span>Vybe</span>
-                                {post.duration > 0 && (
-                                  <span className="text-[10px] font-mono text-white/80 ml-0.5">{formatDuration(post.duration)}</span>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  handleUseAudioFromPost(post);
-                                }}
-                                className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-black/75 hover:bg-amber-400 hover:text-slate-950 backdrop-blur-md border border-amber-400/45 text-[10px] font-bold text-amber-200 transition-all shadow"
-                                title="Use Audio from this video"
-                              >
-                                <Music className="w-3 h-3" />
-                                <span className="max-w-[120px] truncate">{post.audio?.title || 'Use Audio'}</span>
-                              </button>
-                              <div className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[11px] font-bold text-white group-hover:bg-amber-500 group-hover:text-slate-950 transition-all shadow">
-                                <Play className="w-3 h-3 fill-current" /> Watch in Vybe
-                              </div>
-                            </div>
-                          ) : (
-                            <img
-                              src={post.previewUrl || post.thumbnailUrl}
-                              alt={post.caption || post.author_name}
-                              loading="lazy"
-                              decoding="async"
-                              style={postFilterCss !== 'none' ? { filter: postFilterCss } : undefined}
-                              className="w-full max-h-[560px] object-cover object-[50%_20%] cursor-pointer"
-                            />
-                          )}
-
-                          <VisualEffectsAndStickersLayer
-                            effect={post.visualMeta?.effect}
-                            stickers={post.visualMeta?.stickers}
-                          />
-
-                          {!isVid && post.audio?.streamUrl && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                handleToggleFeedAudio(post);
-                              }}
-                              className={`absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-bold shadow-lg transition-all ${isMusicPlaying
-                                ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                : 'bg-black/75 border-amber-400/50 text-amber-200 hover:bg-amber-400 hover:text-slate-950'
-                                }`}
-                              title={isMusicPlaying ? 'Mute Music' : 'Play Attached Music'}
-                            >
-                              {isMusicPlaying ? <Volume2 className="w-3 h-3 animate-pulse" /> : <Music className="w-3 h-3" />}
-                              <span className="max-w-[130px] truncate">{post.audio.title}</span>
-                            </button>
-                          )}
-
-                          {doubleTapHeartId === post.id && (
-                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center animate-in zoom-in duration-150 z-30">
-                              <Heart className="w-20 h-20 text-rose-500 fill-rose-500 drop-shadow-2xl" />
-                            </div>
-                          )}
-
-                          {post.fitCheck?.isFitCheck && (
-                            <div className="pointer-events-none absolute top-3 left-3 right-3 flex items-center justify-between gap-2 z-20">
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }));
-                                }}
-                                title={expandedFcPostIds[post.id] ? 'Hide Outfit Breakout' : 'Show Outfit Breakout'}
-                                className={`pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-black shadow-lg transition-all cursor-pointer ${expandedFcPostIds[post.id]
-                                  ? 'bg-emerald-500 text-slate-950 border-emerald-300'
-                                  : 'bg-black/75 border-emerald-400/50 text-emerald-300 hover:bg-emerald-500 hover:text-slate-950'
-                                  }`}
-                              >
-                                <Shirt className="w-3 h-3" />
-                                <span>FC • {post.fitCheck.vibe || 'Fit Check'}</span>
-                              </button>
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }));
-                                  }}
-                                  title={expandedFcPostIds[post.id] ? 'Hide Outfit Breakout' : 'Show Outfit Breakout'}
-                                  className={`pointer-events-auto px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-extrabold shadow transition-all cursor-pointer ${expandedFcPostIds[post.id]
-                                    ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                    : 'bg-black/75 border-amber-400/50 text-amber-300 hover:bg-amber-400 hover:text-slate-950'
-                                    }`}
-                                >
-                                  ★ {post.fitCheck.avgScore > 0 ? `${post.fitCheck.avgScore}/10` : 'Rate Fit'} {expandedFcPostIds[post.id] ? '▲' : '▼'}
-                                </button>
-                                {post.fitCheck.totalEarnedInr > 0 && (
-                                  <span className="px-2.5 py-1 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-black shadow-lg">
-                                    ₹{post.fitCheck.totalEarnedInr} Earned
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-
-                    {/* FC (Fit Check): Single-line Rating + Outfit Breakout strip across mobile & desktop */}
-                    {post.fitCheck?.isFitCheck && (
-                      <div className="mx-2.5 sm:mx-3 mt-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-gradient-to-br from-emerald-950/35 via-slate-950/70 to-cyan-950/30 border border-emerald-500/35 space-y-1.5">
-                        <div className="flex items-center justify-between gap-1 sm:gap-1.5 flex-nowrap overflow-x-auto no-scrollbar">
-                          <div className="flex items-center gap-1 min-w-0 shrink-0">
-                            <Shirt className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span className="text-[10px] sm:text-[11px] font-extrabold text-white truncate max-w-[56px] sm:max-w-[120px]">{post.fitCheck.outfitTitle}</span>
-                            {post.fitCheck.ratingsCount > 0 && (
-                              <span className="text-[9px] sm:text-[10px] font-semibold text-amber-300 shrink-0">
-                                ★{post.fitCheck.avgScore}<span className="hidden sm:inline">/10</span>
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setExpandedFcPostIds(prev => ({ ...prev, [post.id]: !prev[post.id] }))}
-                              className={`px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg border font-bold text-[9px] sm:text-[10px] transition-all inline-flex items-center gap-0.5 sm:gap-1 shrink-0 whitespace-nowrap ${expandedFcPostIds[post.id]
-                                ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow'
-                                : 'bg-slate-900/90 border-emerald-500/35 text-emerald-300 hover:border-cyan-400/60'
-                                }`}
-                            >
-                              <ShoppingBag className="w-2.5 h-2.5 shrink-0" />
-                              <span>
-                                Breakout
-                                {Array.isArray(post.fitCheck.products) && post.fitCheck.products.length > 0
-                                  ? `(${post.fitCheck.products.length})`
-                                  : ''}
-                                {post.fitCheck.totalCostInr > 0
-                                  ? `·₹${Number(post.fitCheck.totalCostInr).toLocaleString('en-IN')}`
-                                  : ''}
-                              </span>
-                              <span>{expandedFcPostIds[post.id] ? '▲' : '▼'}</span>
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-0.5 sm:gap-1 flex-nowrap shrink-0">
-                            <span className="hidden sm:inline text-[9px] font-bold uppercase text-slate-400 mr-0.5">
-                              {post.fitCheck.myScore ? `${post.fitCheck.myScore}/10` : 'Rate:'}
-                            </span>
-                            {[6, 7, 8, 9, 10].map(sc => (
-                              <button
-                                key={sc}
-                                type="button"
-                                onClick={() => handleRateFitCheck(post.id, sc)}
-                                className={`px-1 sm:px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-extrabold transition-all border leading-none shrink-0 ${post.fitCheck.myScore === sc
-                                  ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
-                                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-amber-400/50'
-                                  }`}
-                              >
-                                {sc === 10 ? '10🔥' : `${sc}★`}
-                              </button>
-                            ))}
-
-                            {post.profileKey !== myProfileKey ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!isLoggedIn) {
-                                    showToast('Please log in to send a Fit Check Super-Rate tip.', 'error');
-                                    onOpenLogin?.();
-                                    return;
-                                  }
-                                  setFcTipAmount(20);
-                                  setFcTipRating(10);
-                                  setFcTipMessage('');
-                                  setFcTipTargetPost(post);
-                                }}
-                                className="ml-0.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-black text-[9px] sm:text-[10px] hover:brightness-110 inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap"
-                              >
-                                <IndianRupee className="w-2.5 h-2.5" /> Tip
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={openCreatorWallet}
-                                className="ml-0.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold text-[9px] sm:text-[10px] inline-flex items-center gap-0.5 sm:gap-1 shrink-0 whitespace-nowrap"
-                              >
-                                <Wallet className="w-2.5 h-2.5" /> ₹{post.fitCheck.totalEarnedInr || 0}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Expandable Outfit Breakout: Brands, Product Costs & Shop Links (Hidden until clicked) */}
-                        {expandedFcPostIds[post.id] && (
-                          <div className="space-y-1 pt-1.5 border-t border-emerald-500/20 animate-in fade-in slide-in-from-top-1 duration-150">
-                            {post.fitCheck.brands && (
-                              <p className="text-[10px] text-slate-300 truncate">
-                                Tags: <span className="text-cyan-300 font-medium">{post.fitCheck.brands}</span>
-                              </p>
-                            )}
-                            {Array.isArray(post.fitCheck.products) && post.fitCheck.products.length > 0 ? (
-                              <>
-                                <div className="flex items-center justify-between text-[10px]">
-                                  <span className="font-bold uppercase tracking-wider text-emerald-300 inline-flex items-center gap-1">
-                                    <ShoppingBag className="w-2.5 h-2.5" /> Outfit Items ({post.fitCheck.products.length})
-                                  </span>
-                                  {post.fitCheck.totalCostInr > 0 && (
-                                    <span className="font-mono font-extrabold text-cyan-300">
-                                      Total: ₹{Number(post.fitCheck.totalCostInr).toLocaleString('en-IN')}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="space-y-1">
-                                  {post.fitCheck.products.map((prod: any, pidx: number) => (
-                                    <div
-                                      key={`fc_item_${post.id}_${pidx}`}
-                                      className="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-800/80 flex items-center justify-between gap-2 text-[10px]"
-                                    >
-                                      <span className="font-bold text-white truncate">{prod.name}</span>
-                                      <div className="flex items-center gap-1.5 shrink-0">
-                                        {prod.price && (
-                                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono font-extrabold text-[10px]">
-                                            {prod.price}
-                                          </span>
-                                        )}
-                                        {prod.url && /^https?:\/\//i.test(prod.url) && (
-                                          <a
-                                            href={prod.url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            onClick={e => e.stopPropagation()}
-                                            className="px-1.5 py-0.5 rounded bg-cyan-500 text-slate-950 font-black text-[10px] hover:brightness-110 inline-flex items-center gap-0.5"
-                                          >
-                                            <span>Shop</span>
-                                            <ExternalLink className="w-2.5 h-2.5" />
-                                          </a>
-                                        )}
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
-                              </>
-                            ) : (
-                              !post.fitCheck.brands && (
-                                <p className="text-[10px] text-slate-400 italic">No itemized products added for this outfit.</p>
-                              )
-                            )}
-                          </div>
-                        )}
-
-                        {post.fitCheck.recentTips?.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5 pt-0.5">
-                            {post.fitCheck.recentTips.slice(0, 2).map((tip: any, tidx: number) => (
-                              <span
-                                key={`fctip_${post.id}_${tidx}`}
-                                className="px-2 py-0.5 rounded-full bg-slate-900/90 border border-emerald-500/30 text-[10px] text-emerald-300 font-semibold inline-flex items-center gap-1"
-                              >
-                                <Flame className="w-2.5 h-2.5 text-amber-400" />
-                                {tip.tipperName} tipped ₹{tip.amountInr} ({tip.superRating}/10)
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Action Row */}
-                    <div className="px-4 pt-3 pb-2 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-4">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleLike(post)}
-                            className="inline-flex items-center gap-1.5 text-xs font-bold transition-transform active:scale-125"
-                          >
-                            <Heart
-                              className={`w-5 h-5 transition-colors ${post.likedByMe ? 'text-rose-500 fill-rose-500' : 'text-slate-200 hover:text-rose-400'
-                                }`}
-                            />
-                            <span className={post.likedByMe ? 'text-rose-400' : 'text-slate-200'}>
-                              {post.likes_count || 0}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReplyTarget(null);
-                              setSheetCommentText('');
-                              setCommentSheetPostId(post.id);
-                            }}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-cyan-400 transition-colors"
-                          >
-                            <MessageCircle className="w-5 h-5" />
-                            <span>{post.comments_count || 0}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleToggleRepost(post)}
-                            className={`inline-flex items-center gap-1 text-xs font-semibold transition-colors ${post.repostedByMe ? 'text-emerald-400' : 'text-slate-200 hover:text-emerald-400'
-                              }`}
-                            title={post.repostedByMe ? 'Remove Repost' : 'Repost to Profile'}
-                          >
-                            <Repeat2 className="w-5 h-5" />
-                            {(post.reposts_count || 0) > 0 && <span>{post.reposts_count}</span>}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleSharePost(post)}
-                            className="inline-flex items-center gap-1 text-slate-200 hover:text-cyan-400 transition-colors"
-                            title="Copy Share Link"
-                          >
-                            <Share2 className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await downloadMediaFile(
-                                  post.downloadUrl,
-                                  post.original_filename || `Pixligram_${post.id}`,
-                                  { expectedSize: post.size }
-                                );
-                              } catch (err: any) {
-                                showToast(err?.message || 'Failed to download original file.', 'error');
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-300 hover:text-cyan-300 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800"
-                            title={`Download original quality (${formatFileSize(post.size)})`}
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Original ({formatFileSize(post.size)})</span>
-                            <span className="sm:hidden">{formatFileSize(post.size)}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleToggleSave(post)}
-                            className={`p-1.5 rounded-lg border transition-all ${post.savedByMe
-                              ? 'bg-amber-500/15 border-amber-400/50 text-amber-300'
-                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-amber-300 hover:border-slate-700'
-                              }`}
-                            title={post.savedByMe ? 'Saved' : 'Save Post'}
-                            aria-label={post.savedByMe ? 'Saved' : 'Save Post'}
-                          >
-                            <Bookmark className={`w-4 h-4 ${post.savedByMe ? 'fill-amber-300' : ''}`} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Inline Edit Post Form (Own Posts Only) */}
-                      {editingPostId === post.id && (
-                        <form onSubmit={e => handleEditPostSave(post.id, e)} className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
-                          <input
-                            type="text"
-                            value={editPostLocation}
-                            onChange={e => setEditPostLocation(e.target.value)}
-                            placeholder="Location (e.g. Jaipur, India)"
-                            className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
-                          />
-                          <textarea
-                            rows={2}
-                            value={editPostCaption}
-                            onChange={e => setEditPostCaption(e.target.value)}
-                            placeholder="Edit caption..."
-                            className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
-                          />
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={inlineFusionInput}
-                              onChange={e => setInlineFusionInput(e.target.value)}
-                              placeholder="Invite Fusion collaborator (@username)..."
-                              className="flex-1 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white"
-                            />
-                            <button
-                              type="button"
-                              disabled={!inlineFusionInput.trim() || savingInlineFusion}
-                              onClick={() => handleInviteFusionOnExistingPost(post.id, inlineFusionInput)}
-                              className="px-3 py-1.5 rounded-lg bg-fuchsia-500/20 border border-fuchsia-400/50 text-fuchsia-200 hover:bg-fuchsia-500/35 text-[11px] font-bold disabled:opacity-40"
-                            >
-                              {savingInlineFusion ? '...' : 'Invite Fusion'}
-                            </button>
-                          </div>
-                          <div className="flex justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setEditingPostId(null)}
-                              className="px-3 py-1 text-xs text-slate-400 hover:text-white"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="submit"
-                              disabled={savingPostEdit}
-                              className="px-3.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-bold text-xs"
-                            >
-                              {savingPostEdit ? 'Saving...' : 'Save'}
-                            </button>
-                          </div>
-                        </form>
-                      )}
-
-                      {/* Caption with clickable hashtags */}
-                      {post.caption && (
-                        <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                          <span className="font-bold text-white mr-1.5">{post.author_name}</span>
-                          {post.caption.split(/(\s+)/).map((part: string, idx: number) =>
-                            part.startsWith('#') && part.length > 1 ? (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() => setSearchQuery(part)}
-                                className="text-cyan-400 hover:underline font-medium"
-                              >
-                                {part}
-                              </button>
-                            ) : (
-                              <React.Fragment key={idx}>{part}</React.Fragment>
-                            )
-                          )}
-                        </p>
-                      )}
-
-                      {/* Comments Sheet Trigger (Hidden inline until user taps to view comments) */}
-                      {comments.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => { setReplyTarget(null); setSheetCommentText(''); setCommentSheetPostId(post.id); }}
-                          className="text-xs text-slate-400 hover:text-slate-200 font-medium block"
-                        >
-                          {comments.length === 1 ? 'View 1 comment' : `View all ${comments.length} comments`}
-                        </button>
-                      )}
-
-                      {/* Add Comment Bar */}
-                      <form
-                        onSubmit={e => handleAddComment(post.id, e)}
-                        className="flex items-center gap-2 pt-2 border-t border-slate-800/80"
-                      >
-                        <input
-                          ref={el => { commentInputRefs.current[post.id] = el; }}
-                          type="text"
-                          placeholder="Add a comment..."
-                          value={commentInputs[post.id] || ''}
-                          onChange={e => setCommentInputs(prev => ({ ...prev, [post.id]: e.target.value }))}
-                          className="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none py-1"
-                        />
-                        <button
-                          type="submit"
-                          disabled={!(commentInputs[post.id] || '').trim() || Boolean(commentSubmitting[post.id])}
-                          className="text-xs font-bold text-cyan-400 hover:text-cyan-300 disabled:opacity-40 inline-flex items-center gap-1 px-2 py-1"
-                        >
-                          <Send className="w-3.5 h-3.5" /> {commentSubmitting[post.id] ? '...' : 'Post'}
-                        </button>
-                      </form>
-                    </div>
-                  </article>
-                );
-              })}
+              {filteredPosts.slice(0, visibleFeedCount).map(post => renderFeedPostCard(post))}
               <LazyLoadSentinel
                 hasMore={filteredPosts.length > visibleFeedCount}
                 onLoadMore={() => setVisibleFeedCount(c => c + 10)}
@@ -9586,132 +9621,6 @@ export const SocialFeedPage: React.FC<SocialFeedPageProps> = ({
         onDownloadError={(msg) => showToast(msg, 'error')}
         renderCollageGrid={renderCollageGrid}
       />
-
-      {profileOptionPost && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
-          onClick={() => setProfileOptionPost(null)}
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            className="w-full sm:max-w-sm bg-slate-900 border border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden divide-y divide-slate-800/80 text-sm"
-          >
-            <div className="px-4 py-3 flex items-center justify-between bg-slate-950/60">
-              <span className="font-bold text-white text-xs truncate">
-                {profileOptionPost.type === 'video' ? 'Vybe Options' : 'Post Options'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setProfileOptionPost(null)}
-                className="p-1 rounded-full text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-1.5 space-y-0.5 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => {
-                  const p = profileOptionPost;
-                  setProfileOptionPost(null);
-                  if (p.type === 'video') openPostInVybe(p.id);
-                  else setLightboxPost(p);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
-              >
-                <Maximize2 className="w-4 h-4 text-cyan-400" />
-                {profileOptionPost.type === 'video' ? 'Watch in Vybe' : 'Open Full Post'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = profileOptionPost;
-                  setProfileOptionPost(null);
-                  handleToggleSave(p);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
-              >
-                <Bookmark className={`w-4 h-4 text-amber-400 ${profileOptionPost.savedByMe ? 'fill-amber-400' : ''}`} />
-                {profileOptionPost.savedByMe ? 'Remove from Saved' : 'Save Post'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = profileOptionPost;
-                  setProfileOptionPost(null);
-                  openShareToFriendsSheet(p);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
-              >
-                <Send className="w-4 h-4 text-emerald-400" />
-                Send in Ping
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = profileOptionPost;
-                  setProfileOptionPost(null);
-                  handleSharePost(p);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
-              >
-                <Share2 className="w-4 h-4 text-fuchsia-400" />
-                Copy Link
-              </button>
-              {profileOptionPost.downloadUrl && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const p = profileOptionPost;
-                    setProfileOptionPost(null);
-                    try {
-                      await downloadMediaFile(p.downloadUrl, `${p.author_name || 'pixligram'}_${p.id}`);
-                    } catch (err: any) {
-                      showToast(err?.message || 'Download failed', 'error');
-                    }
-                  }}
-                  className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-3"
-                >
-                  <Download className="w-4 h-4 text-cyan-400" />
-                  Download Original
-                </button>
-              )}
-              {canDeletePost(profileOptionPost) && (
-                <>
-                  <div className="my-1 border-t border-slate-800/80" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const p = profileOptionPost;
-                      setProfileOptionPost(null);
-                      setActiveProfileKey(null);
-                      setEditingPostId(p.id);
-                      setEditPostCaption(p.caption || '');
-                      setEditPostLocation(p.location || '');
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-left text-slate-200 hover:bg-slate-800/80 hover:text-cyan-300 flex items-center gap-3"
-                  >
-                    <Edit3 className="w-4 h-4 text-cyan-400" />
-                    Edit Post
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const p = profileOptionPost;
-                      setProfileOptionPost(null);
-                      handleDeletePost(p);
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-left text-rose-400 hover:bg-rose-950/60 font-bold flex items-center gap-3"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    {profileOptionPost.type === 'video' ? 'Delete Vybe Reel' : 'Delete Post'}
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
