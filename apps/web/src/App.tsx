@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
   Camera, Lock, QrCode, ShieldCheck, CheckCircle2, ArrowLeft, UploadCloud,
-  RefreshCw, LogOut, Sparkles, KeyRound, ScanLine, Heart, ChevronRight, Search,
+  RefreshCw, LogOut, Sparkles, KeyRound, ScanBarcode, Heart, ChevronRight, Search,
   Menu, X, Home as HomeIcon, Image as ImageIcon,
   User, PlusSquare, Sun, Moon, AlertCircle, Link2, CreditCard, FolderOpen
 } from 'lucide-react';
@@ -338,7 +338,7 @@ export default function App() {
                       </span>
                     ) : activeTab === 'guest' ? (
                       <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-emerald-300 font-semibold ml-2 px-2.5 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/50">
-                        {currentUser ? <ScanLine className="w-2.5 h-2.5" /> : <QrCode className="w-2.5 h-2.5" />}
+                        {currentUser ? <ScanBarcode className="w-2.5 h-2.5" /> : <QrCode className="w-2.5 h-2.5" />}
                         {currentUser ? 'Scanner' : 'Guest QR'}
                       </span>
                     ) : activeTab === 'uploader' ? (
@@ -374,11 +374,11 @@ export default function App() {
                   )}
                   <button
                     onClick={() => setActiveTab('guest')}
-                    title={currentUser ? 'Scanner' : 'Guest QR & Scanner'}
-                    aria-label={currentUser ? 'Scanner' : 'Guest QR & Scanner'}
+                    title={currentUser ? 'Barcode & QR Scanner' : 'Guest Barcode & QR Scanner'}
+                    aria-label={currentUser ? 'Barcode & QR Scanner' : 'Guest Barcode & QR Scanner'}
                     className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 text-emerald-300 hover:border-emerald-500/50 hover:bg-slate-800/70 transition-all inline-flex items-center justify-center"
                   >
-                    <ScanLine className="w-4 h-4" />
+                    <ScanBarcode className="w-4 h-4" />
                   </button>
                   {currentUser?.role === 'photographer' ? (
                     <button
@@ -450,28 +450,28 @@ export default function App() {
 
                       <button
                         onClick={() => setActiveTab('guest')}
-                        title="Guest QR & Scanner"
-                        aria-label="Guest QR & Scanner"
+                        title="Barcode & QR Scanner"
+                        aria-label="Barcode & QR Scanner"
                         className={`p-2 rounded-xl border transition-all inline-flex items-center justify-center ${activeTab === 'guest'
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 shadow-sm'
                           : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800/70'
                           }`}
                       >
-                        <ScanLine className="w-4 h-4" />
+                        <ScanBarcode className="w-4 h-4" />
                       </button>
                     </>
                   ) : (
                     <>
                       <button
                         onClick={() => setActiveTab('guest')}
-                        title="Scanner"
-                        aria-label="Scanner"
+                        title="Barcode & QR Scanner"
+                        aria-label="Barcode & QR Scanner"
                         className={`p-2 rounded-xl border transition-all inline-flex items-center justify-center ${activeTab === 'guest'
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 shadow-sm'
                           : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800/70'
                           }`}
                       >
-                        <ScanLine className="w-4 h-4" />
+                        <ScanBarcode className="w-4 h-4" />
                       </button>
                       {currentUser.role === 'photographer' ? (
                         <button
@@ -601,7 +601,7 @@ export default function App() {
                     aria-label="QR / Barcode Scanner"
                     className="p-2 rounded-xl bg-slate-900 border border-slate-800 text-emerald-300 hover:text-emerald-200 transition-colors"
                   >
-                    <ScanLine className="w-4 h-4" />
+                    <ScanBarcode className="w-4 h-4" />
                   </button>
                   {activeSocialProfileMeta && (
                     <button
@@ -685,14 +685,14 @@ export default function App() {
                       setActiveTab('guest');
                       setMobileMenuOpen(false);
                     }}
-                    title={currentUser ? 'QR & ID Scanner' : 'Guest QR Scanner'}
-                    aria-label={currentUser ? 'QR & ID Scanner' : 'Guest QR Scanner'}
+                    title={currentUser ? 'Barcode & QR Scanner' : 'Guest Barcode Scanner'}
+                    aria-label={currentUser ? 'Barcode & QR Scanner' : 'Guest Barcode Scanner'}
                     className={`p-2 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-all ${activeTab === 'guest'
                       ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-sm'
                       : 'bg-slate-900/90 border-slate-800 text-emerald-400 hover:border-emerald-500/50'
                       }`}
                   >
-                    <ScanLine className="w-4 h-4" />
+                    <ScanBarcode className="w-4 h-4" />
                   </button>
 
                   {!currentUser && (
@@ -956,7 +956,7 @@ export default function App() {
                         : 'bg-slate-950/70 border border-slate-800 text-slate-200 hover:bg-slate-800/60'
                         }`}
                     >
-                      <span className="flex items-center gap-3"><ScanLine className="w-4 h-4 text-emerald-400" /> Scanner</span>
+                      <span className="flex items-center gap-3"><ScanBarcode className="w-4 h-4 text-emerald-400" /> Scanner</span>
                       <ChevronRight className="w-4 h-4 text-slate-500" />
                     </button>
 
@@ -1255,7 +1255,7 @@ export default function App() {
               className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-all ${activeTab === 'guest' ? 'text-emerald-400 font-bold' : 'text-slate-400 hover:text-slate-200'
                 }`}
             >
-              <ScanLine className="w-5 h-5 text-emerald-400" />
+              <ScanBarcode className="w-5 h-5 text-emerald-400" />
               <span className="text-[10px] font-medium mt-0.5">Scanner</span>
             </button>
           )}

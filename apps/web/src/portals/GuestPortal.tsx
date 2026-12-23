@@ -5,7 +5,7 @@ import {
   Layers, CreditCard, RefreshCw, LogOut, Users, Sparkles, Heart, KeyRound, Building2,
   Menu, X, Home as HomeIcon, ChevronRight, Edit3, Trash2, Image as ImageIcon,
   Folder, FolderPlus, ArrowLeft, CheckSquare, Square, Maximize2, FolderOpen,
-  Film, Play, Copy, Link2, UserMinus, StopCircle, User, PlusSquare, Search, ScanLine,
+  Film, Play, Copy, Link2, UserMinus, StopCircle, User, PlusSquare, Search, ScanBarcode,
   Sun, Moon
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -372,6 +372,26 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     }
   };
 
+  const decodeCodeFromCanvas = async (canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, attemptBoth = false): Promise<string | null> => {
+    const NativeBarcodeDetector = (window as any).BarcodeDetector;
+    if (typeof NativeBarcodeDetector === 'function') {
+      try {
+        const detector = new NativeBarcodeDetector({
+          formats: ['qr_code', 'code_128', 'code_39', 'code_93', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'itf', 'codabar', 'data_matrix']
+        });
+        const detected = await detector.detect(canvas);
+        if (Array.isArray(detected) && detected[0]?.rawValue) {
+          return String(detected[0].rawValue).trim();
+        }
+      } catch { }
+    }
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+      inversionAttempts: attemptBoth ? 'attemptBoth' : 'dontInvert'
+    });
+    return decoded?.data ? String(decoded.data).trim() : null;
+  };
+
   useEffect(() => {
     if (!scannerOpen) return;
     const videoEl = qrVideoRef.current;
@@ -381,22 +401,28 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     videoEl.srcObject = stream;
     videoEl.play().catch(() => { });
 
-    const interval = setInterval(() => {
+    let scanningFrame = false;
+    const interval = setInterval(async () => {
+      if (scanningFrame) return;
       const v = qrVideoRef.current;
       const canvas = qrCanvasRef.current;
       if (!v || !canvas || v.readyState < 2 || v.videoWidth === 0) return;
 
-      canvas.width = v.videoWidth;
-      canvas.height = v.videoHeight;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
-      if (decoded?.data) {
-        stopCameraScanner();
-        setTokenInput(decoded.data);
-        handleValidateToken(decoded.data);
+      scanningFrame = true;
+      try {
+        canvas.width = v.videoWidth;
+        canvas.height = v.videoHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+        const codeValue = await decodeCodeFromCanvas(canvas, ctx, false);
+        if (codeValue) {
+          stopCameraScanner();
+          setTokenInput(codeValue);
+          handleValidateToken(codeValue);
+        }
+      } finally {
+        scanningFrame = false;
       }
     }, 180);
 
@@ -408,7 +434,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
     setScannerError('');
     const img = new Image();
     const objUrl = URL.createObjectURL(file);
-    img.onload = () => {
+    img.onload = async () => {
       try {
         const canvas = document.createElement('canvas');
         canvas.width = img.width;
@@ -416,17 +442,16 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('Canvas unavailable');
         ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
-        if (!decoded?.data) {
-          setScannerError('No valid QR code detected in that image. Try cropping closer or enter the ID manually.');
-          showToast('Could not detect a QR code in image', 'error');
+        const codeValue = await decodeCodeFromCanvas(canvas, ctx, true);
+        if (!codeValue) {
+          setScannerError('No valid Barcode or QR code detected in that image. Try cropping closer or enter the ID manually.');
+          showToast('Could not detect a Barcode or QR code in image', 'error');
         } else {
-          setTokenInput(decoded.data);
-          handleValidateToken(decoded.data);
+          setTokenInput(codeValue);
+          handleValidateToken(codeValue);
         }
       } catch (e: any) {
-        setScannerError(e?.message || 'Failed to read QR image');
+        setScannerError(e?.message || 'Failed to read Barcode / QR image');
       } finally {
         URL.revokeObjectURL(objUrl);
       }
@@ -908,16 +933,16 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500/20 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
-                {isLoggedInUser ? <ScanLine className="w-6 h-6" /> : <QrCode className="w-6 h-6" />}
+                <ScanBarcode className="w-6 h-6" />
               </div>
               <div>
                 <h2 className="text-xl sm:text-2xl font-bold text-white">
-                  {isLoggedInUser ? 'QR & ID Scanner' : 'Guest QR & Token'}
+                  {isLoggedInUser ? 'Barcode & QR Scanner' : 'Barcode & QR Access'}
                 </h2>
                 <p className="text-slate-400 text-xs mt-0.5">
                   {isLoggedInUser
-                    ? 'Scan QR code or enter User ID, Event ID, or Guest Token'
-                    : 'Scan a QR code or enter your Guest Token'}
+                    ? 'Scan Barcode/QR or enter User ID, Event ID, or Guest Token'
+                    : 'Scan a Barcode/QR code or enter your Guest Token'}
                 </p>
               </div>
             </div>
@@ -932,7 +957,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
                   onClick={startCameraScanner}
                   className="flex-1 py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-2 hover:brightness-110 shadow-md shadow-emerald-500/20"
                 >
-                  <Camera className="w-4 h-4" /> Scan QR with Camera
+                  <Camera className="w-4 h-4" /> Scan Barcode / QR with Camera
                 </button>
               ) : (
                 <button
@@ -946,7 +971,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
 
               <label className="py-2.5 px-3.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-cyan-500/50 text-slate-200 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors">
                 <UploadCloud className="w-4 h-4 text-cyan-400" />
-                <span>QR Image</span>
+                <span>Barcode / QR Image</span>
                 <input
                   type="file"
                   accept="image/*"
@@ -1067,7 +1092,7 @@ export function GuestPortal({ initialToken = '', showToast, token: authToken, cu
             {selfiePreviewUrl && hasFaceVerification ? (
               <img src={selfiePreviewUrl} alt="Me" className="w-5 h-5 rounded-full object-cover border border-emerald-400" />
             ) : (
-              <ScanLine className="w-4 h-4" />
+              <ScanBarcode className="w-4 h-4" />
             )}
             <span>{hasFaceVerification ? `My Photos (${myPhotosCount}) • Rescan` : '✨ Find My Photos (Face AI)'}</span>
           </button>
