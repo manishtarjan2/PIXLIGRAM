@@ -631,7 +631,6 @@ export async function initDatabase() {
       deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (kind, target_id)
     );
-    );
 
     -- High-Performance Indices for sub-millisecond query responses
     CREATE INDEX IF NOT EXISTS idx_media_event_id ON media_assets (event_id);
