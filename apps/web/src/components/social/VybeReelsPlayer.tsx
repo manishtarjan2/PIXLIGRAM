@@ -845,9 +845,6 @@ export const VybeReelsPlayer: React.FC<VybeReelsPlayerProps> = ({
           >
             <ChevronUp className="w-5 h-5" />
           </button>
-          <div className="text-[10px] text-center font-mono text-slate-400">
-            {safeActiveIndex + 1}/{reels.length}
-          </div>
           <button
             type="button"
             disabled={safeActiveIndex >= reels.length - 1}
