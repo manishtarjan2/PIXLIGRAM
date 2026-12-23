@@ -1,7 +1,7 @@
 import React from 'react';
-import { ArrowLeft, Check, Heart, Phone, RefreshCw, Video } from 'lucide-react';
+import { ArrowLeft, Check, Heart, RefreshCw } from 'lucide-react';
 import { formatTimeAgo } from './socialConstants';
-import { FusionIcon, PingIcon } from './SocialIcons';
+import { FusionIcon } from './SocialIcons';
 
 interface NotificationsViewProps {
   notifications: any[];
@@ -55,6 +55,9 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     }
     if (n.actorKey) onOpenProfile(n.actorKey, 'posts');
   };
+  const visibleNotifications = notifications.filter(
+    n => n.type !== 'missed_call' && n.type !== 'ping' && n.type !== 'dm' && n.type !== 'message'
+  );
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-slate-900 border border-slate-800">
@@ -85,11 +88,11 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         </button>
       </div>
 
-      {loadingNotifs && notifications.length === 0 ? (
+      {loadingNotifs && visibleNotifications.length === 0 ? (
         <div className="p-12 text-center text-slate-400 text-sm flex items-center justify-center gap-2">
           <RefreshCw className="w-4 h-4 animate-spin text-rose-400" /> Loading notifications...
         </div>
-      ) : notifications.length === 0 ? (
+      ) : visibleNotifications.length === 0 ? (
         <div className="p-12 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-3">
           <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-rose-500/20 to-fuchsia-500/20 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
             <Heart className="w-7 h-7" />
@@ -101,7 +104,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         </div>
       ) : (
         <div className="rounded-3xl bg-slate-900/95 border border-slate-800 divide-y divide-slate-800/80 overflow-hidden">
-          {notifications.map(n => (
+          {visibleNotifications.map(n => (
             <div
               key={n.id}
               className={`p-3.5 sm:p-4 flex items-center justify-between gap-3 transition-colors ${n.unread ? 'bg-rose-950/20' : 'hover:bg-slate-800/40'
@@ -187,36 +190,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                       Decline
                     </button>
                   </div>
-                ) : n.type === 'missed_call' && n.actorKey ? (
-                  <div className="flex items-center gap-1.5">
-                    {onStartCall && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onStartCall(
-                            {
-                              profileKey: n.actorKey,
-                              displayName: n.actorName,
-                              username: n.actorUsername,
-                              avatarUrl: n.actorAvatar
-                            },
-                            n.callType === 'video' ? 'video' : 'audio'
-                          )
-                        }
-                        className="px-2.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-extrabold text-[11px] inline-flex items-center gap-1 hover:brightness-110"
-                      >
-                        {n.callType === 'video' ? <Video className="w-3.5 h-3.5" /> : <Phone className="w-3.5 h-3.5" />}
-                        Call Back
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onOpenChatWith(n.actorKey)}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-slate-700"
-                    >
-                      <PingIcon className="w-3 h-3 text-emerald-400" /> Message
-                    </button>
-                  </div>
                 ) : n.type === 'follow' && n.actorKey ? (
                   <button
                     type="button"
@@ -230,14 +203,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                       }`}
                   >
                     {n.isFollowingActor ? 'Following' : 'Follow Back'}
-                  </button>
-                ) : n.type === 'ping' && n.actorKey ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenChatWith(n.actorKey)}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold inline-flex items-center gap-1 hover:bg-emerald-500/25"
-                  >
-                    <PingIcon className="w-3.5 h-3.5" /> Reply
                   </button>
                 ) : n.mediaThumb ? (
                   <button

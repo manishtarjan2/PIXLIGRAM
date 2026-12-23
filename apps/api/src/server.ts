@@ -9015,6 +9015,7 @@ app.post('/api/v1/social/calls/:callId/end', authMiddleware, async (req: Request
     const calleeSummary = resolveSocialProfileSummary(row.callee_key);
     try {
       const msgId = `msg_${uuidv4().slice(0, 10)}`;
+      const callMsgReadAt = nextStatus === 'missed' ? null : nowIso;
       db.prepare(`
         INSERT INTO social_messages(id, sender_key, recipient_key, sender_name, recipient_name, body, read_at, created_at)
         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -9025,7 +9026,7 @@ app.post('/api/v1/social/calls/:callId/end', authMiddleware, async (req: Request
         callerSummary.displayName,
         calleeSummary.displayName,
         summaryText,
-        nowIso,
+        callMsgReadAt,
         nowIso
       );
       await upsertSocialMessageToMongo({
@@ -9035,7 +9036,7 @@ app.post('/api/v1/social/calls/:callId/end', authMiddleware, async (req: Request
         sender_name: callerSummary.displayName,
         recipient_name: calleeSummary.displayName,
         body: summaryText,
-        read_at: nowIso,
+        read_at: callMsgReadAt,
         created_at: nowIso
       });
     } catch { }
@@ -10542,7 +10543,7 @@ app.delete('/api/v1/social/posts/:id/fusion/:collaboratorKey', async (req: Reque
   res.json({ success: true, post: formatSocialPost(post, actorKey, actorKey) });
 });
 
-// Get Live Social Notifications (Follows, Post Likes, Comments, Comment Likes, Reposts, Moment Views, Fusion Invites & Responses, Event Invites & Responses, Missed Calls, Tips)
+// Get Live Social Notifications (Follows, Post Likes, Comments, Comment Likes, Reposts, Moment Views, Fusion Invites & Responses, Event Invites & Responses, Tips — Calling & Text notifications live exclusively in Ping)
 app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
   await ensureAppReady();
   res.setHeader('Content-Type', 'application/json');
@@ -10554,7 +10555,7 @@ app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
   }
 
   const socVer = await getNamespaceVersion('social');
-  const redisKey = `pix:notif:v${socVer}:${viewerKey}`;
+  const redisKey = `pix:notif2:v${socVer}:${viewerKey}`;
   const cachedNotifs = await cacheGetString(redisKey);
   if (cachedNotifs) {
     res.setHeader('X-Pixlix-Cache', cachedNotifs.source === 'l1' ? 'L1-HIT' : 'REDIS-HIT');
@@ -10882,34 +10883,7 @@ app.get('/api/v1/social/notifications', async (req: Request, res: Response) => {
     });
   }
 
-  // 8. Missed Ping Audio/Video Calls
-  const mongoMissedCalls = await fetchRecentMissedPingCallsFromMongo(viewerKey);
-  const localMissedCalls = db.prepare(`
-                      SELECT * FROM ping_calls
-    WHERE callee_key = ? AND status = 'missed'
-    ORDER BY updated_at DESC LIMIT 15
-  `).all(viewerKey) as any[];
-  const missedCallMap = new Map<string, any>();
-  for (const r of [...mongoMissedCalls, ...localMissedCalls]) {
-    if (r?.id && !missedCallMap.has(r.id)) missedCallMap.set(r.id, r);
-  }
-  for (const r of missedCallMap.values()) {
-    const actor = getActor(r.caller_key, r.caller_name);
-    const ts = r.ended_at || r.updated_at || r.started_at;
-    items.push({
-      id: `notif_missed_call_${r.id}`,
-      type: 'missed_call',
-      callId: r.id,
-      callType: r.call_type === 'video' ? 'video' : 'audio',
-      actorKey: r.caller_key,
-      actorName: actor.displayName || r.caller_name || 'Pixligram Member',
-      actorAvatar: actor.avatarUrl,
-      actorUsername: actor.username,
-      text: r.call_type === 'video' ? 'missed your Ping Video Call' : 'missed your Ping Voice Call',
-      createdAt: ts,
-      unread: toMs(ts) > lastSeenMs
-    });
-  }
+  // Missed Audio/Video Calls & Direct Messages belong in Ping (not Social Notifications)
 
   // 9. Fit Check Super-Rating Earnings & Tips
   const fcTipRows = db.prepare(`
