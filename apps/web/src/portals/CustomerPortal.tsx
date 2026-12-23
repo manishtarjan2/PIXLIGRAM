@@ -607,229 +607,233 @@ export function CustomerPortal({ token, currentUser, onLoginSuccess, onLogout, i
   if (!session) {
     if (isCustomerAccount) {
       return (
-        <div className="max-w-5xl mx-auto px-4 py-8 sm:py-12 space-y-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
           {/* Customer Account Header */}
-          <div className="p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-cyan-950/60 border border-cyan-800/40 shadow-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1.5">
+          <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-cyan-950/60 border border-cyan-800/40 shadow-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold">
                 <CheckCircle2 className="w-3.5 h-3.5" /> Signed In as Customer
               </div>
-              <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+              <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight truncate">
                 Welcome, {currentUser.name}
               </h2>
               <p className="text-xs sm:text-sm text-slate-400">
-                {currentUser.email} • Link your wedding or event photo galleries below to access and download anytime.
+                {currentUser.email} • Link your wedding or event photo galleries below to browse, find your faces, and download anytime.
               </p>
             </div>
             <button
               type="button"
               onClick={() => loadLinkedEvents(activeAuthToken, true)}
-              className="self-start sm:self-center px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-600 text-xs font-semibold flex items-center gap-2"
+              className="self-start sm:self-center px-4 py-2.5 rounded-xl bg-slate-950/90 border border-slate-700 text-slate-200 hover:text-white hover:border-cyan-500/50 text-xs font-bold flex items-center gap-2 shrink-0 transition-all"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingLinkedEvents ? 'animate-spin' : ''}`} />
               Refresh Galleries
             </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Step 2: Link Photo Gallery Form */}
-            <div className="lg:col-span-5 p-6 bg-slate-900 border border-slate-800 rounded-3xl shadow-xl space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
-                  <Link2 className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-white">Link Photo Gallery</h3>
-                  <p className="text-xs text-slate-400">Connect an event code & master password to your account</p>
-                </div>
+          {/* Horizontal Compact Link Photo Gallery Bar */}
+          <div className="p-4 sm:p-5 bg-slate-900/95 border border-slate-800 rounded-3xl shadow-xl space-y-3.5">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+                <Link2 className="w-4 h-4" />
               </div>
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-white">Link New Photo Gallery</h3>
+                <p className="text-[11px] sm:text-xs text-slate-400">Enter your studio&apos;s Event Code and Master Password to connect another event</p>
+              </div>
+            </div>
 
-              <form onSubmit={handleLinkEventToAccount} autoComplete="off" className="space-y-4 pt-1">
-                <div>
-                  <label className="text-xs text-slate-300 font-medium">Event Code</label>
-                  <input
-                    ref={linkEventInputRef}
-                    type="text"
-                    name="pixlix_event_code"
-                    autoComplete="off"
-                    data-lpignore="true"
-                    placeholder="e.g. PX-123456"
-                    value={eventCode}
-                    onChange={e => setEventCode(e.target.value)}
-                    className="w-full mt-1 px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white uppercase font-mono tracking-wider focus:outline-none focus:border-cyan-500"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-slate-300 font-medium">Master Event Password</label>
-                  <PasswordInput
-                    name="pixlix_event_master_pin"
-                    autoComplete="new-password"
-                    data-lpignore="true"
-                    placeholder="Enter event master password"
-                    value={password}
-                    onChange={e => setPassword(e.target.value)}
-                    className="mt-1"
-                    inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
-                    required
-                  />
-                </div>
+            <form onSubmit={handleLinkEventToAccount} autoComplete="off" className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-4">
+                <label className="text-xs text-slate-300 font-semibold block mb-1">Event Code</label>
+                <input
+                  ref={linkEventInputRef}
+                  type="text"
+                  name="pixlix_event_code"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  placeholder="e.g. PX-123456"
+                  value={eventCode}
+                  onChange={e => setEventCode(e.target.value)}
+                  className="w-full px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white uppercase font-mono tracking-wider focus:outline-none focus:border-cyan-500"
+                  required
+                />
+              </div>
+              <div className="md:col-span-5">
+                <label className="text-xs text-slate-300 font-semibold block mb-1">Master Event Password</label>
+                <PasswordInput
+                  name="pixlix_event_master_pin"
+                  autoComplete="new-password"
+                  data-lpignore="true"
+                  placeholder="Enter event master password"
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  inputClassName="w-full py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white focus:outline-none focus:border-cyan-500"
+                  required
+                />
+              </div>
+              <div className="md:col-span-3">
                 <button
                   type="submit"
                   disabled={linkingEvent}
-                  className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold hover:brightness-110 disabled:opacity-60 flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 text-sm transition-all"
+                  className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold hover:brightness-110 disabled:opacity-60 flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 text-sm transition-all"
                 >
-                  <Link2 className="w-4 h-4" />
-                  {linkingEvent ? 'Linking Gallery...' : 'Link Photos to My Account'}
+                  <Link2 className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{linkingEvent ? 'Linking...' : 'Link Gallery'}</span>
                 </button>
-              </form>
-            </div>
+              </div>
+            </form>
+          </div>
 
-            {/* Linked Galleries List + Pending Studio @username Invitations */}
-            <div className="lg:col-span-7 space-y-4">
-              {pendingInvites.length > 0 && (
-                <div className="p-4 rounded-3xl bg-gradient-to-br from-fuchsia-950/35 via-slate-900 to-cyan-950/35 border border-fuchsia-500/40 shadow-xl space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-fuchsia-400" />
-                      Pending Studio Gallery Invitations ({pendingInvites.length})
-                    </h3>
-                  </div>
-                  <div className="space-y-2.5">
-                    {pendingInvites.map((inv: any) => (
-                      <div key={inv.id} className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-white truncate">{inv.title}</div>
-                          <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
-                            <span className="text-cyan-300 font-semibold">{inv.studioName}</span>
-                            <span>•</span>
-                            <span className="font-mono text-fuchsia-300">{inv.publicCode}</span>
-                            <span>•</span>
-                            <span>{inv.photo_count ?? 0} Photos, {inv.video_count ?? 0} Videos</span>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            disabled={respondingInviteId === inv.eventId}
-                            onClick={() => handleRespondEventInvite(inv.eventId, 'accept')}
-                            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-fuchsia-500 text-white font-bold text-xs hover:brightness-110 disabled:opacity-50"
-                          >
-                            Accept &amp; Link
-                          </button>
-                          <button
-                            type="button"
-                            disabled={respondingInviteId === inv.eventId}
-                            onClick={() => handleRespondEventInvite(inv.eventId, 'decline')}
-                            className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold disabled:opacity-50"
-                          >
-                            Decline
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex items-center justify-between px-1">
-                <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                  <ImageIcon className="w-5 h-5 text-cyan-400" />
-                  Your Linked Photo Galleries ({linkedEvents.length})
+          {/* Pending Studio @username Invitations */}
+          {pendingInvites.length > 0 && (
+            <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-fuchsia-950/35 via-slate-900 to-cyan-950/35 border border-fuchsia-500/40 shadow-xl space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-fuchsia-400" />
+                  Pending Studio Gallery Invitations ({pendingInvites.length})
                 </h3>
               </div>
-
-              {loadingLinkedEvents && linkedEvents.length === 0 ? (
-                <EventCardsSkeleton count={2} />
-              ) : linkedEvents.length === 0 ? (
-                <div className="p-8 rounded-3xl bg-slate-900/60 border border-dashed border-slate-700 text-center space-y-3">
-                  <div className="w-12 h-12 rounded-2xl bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
-                    <Camera className="w-6 h-6" />
-                  </div>
-                  <div className="text-white font-bold text-base">No photo galleries linked yet</div>
-                  <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
-                    Use the <strong className="text-cyan-400">Link Photo Gallery</strong> form to connect your studio's Event Code and Master Password to your account.
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {linkedEvents.map((evt: any) => (
-                    <div
-                      key={evt.id}
-                      className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden hover:border-cyan-500/40 transition-all shadow-lg flex flex-col"
-                    >
-                      <div className="relative h-40 bg-slate-950 overflow-hidden">
-                        {evt.coverUrl ? (
-                          <img
-                            src={evt.coverUrl}
-                            alt={evt.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-900 to-cyan-950/40 text-slate-600">
-                            <Camera className="w-10 h-10" />
-                          </div>
-                        )}
-                        <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/20 to-transparent" />
-                        <div className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-slate-950/80 backdrop-blur-md border border-cyan-500/30 text-cyan-300 font-mono text-[11px] font-bold">
-                          {evt.publicCode}
-                        </div>
-                        <div className="absolute bottom-3 left-3 right-3">
-                          <h4 className="text-base font-bold text-white truncate">{evt.title}</h4>
-                          <p className="text-[11px] text-slate-300 truncate">
-                            {evt.venue || 'Venue'} • {evt.eventDate || 'Event'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-4 flex flex-col gap-3 flex-1 justify-between">
-                        <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-                          <div className="flex items-center gap-3">
-                            <span className="inline-flex items-center gap-1">
-                              <ImageIcon className="w-3.5 h-3.5 text-cyan-400" /> {evt.photo_count ?? 0} Photos
-                            </span>
-                            <span className="inline-flex items-center gap-1">
-                              <Film className="w-3.5 h-3.5 text-purple-400" /> {evt.video_count ?? 0} Videos
-                            </span>
-                          </div>
-                          {evt.remainingDays !== undefined && (
-                            <span className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold border ${
-                              evt.remainingDays === 0
-                                ? 'bg-rose-950/70 text-rose-300 border-rose-800'
-                                : evt.remainingDays <= 3
-                                  ? 'bg-amber-950/70 text-amber-300 border-amber-800'
-                                  : 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
-                            }`}>
-                              {evt.remainingDays === 0 ? 'Expired' : `Valid ${evt.remainingDays} ${evt.remainingDays === 1 ? 'day' : 'days'}`}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openLinkedEvent(evt)}
-                            className="flex-1 py-2.5 px-3 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs hover:brightness-110 flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
-                          >
-                            Open Gallery <ArrowRight className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleUnlinkEvent(evt)}
-                            title="Unlink gallery from account"
-                            className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 hover:text-rose-400 hover:border-rose-500/40 transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {pendingInvites.map((inv: any) => (
+                  <div key={inv.id} className="p-3.5 rounded-2xl bg-slate-950/85 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">{inv.title}</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-cyan-300 font-semibold">{inv.studioName}</span>
+                        <span>•</span>
+                        <span className="font-mono text-fuchsia-300">{inv.publicCode}</span>
+                        <span>•</span>
+                        <span>{inv.photo_count ?? 0} Photos, {inv.video_count ?? 0} Videos</span>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={respondingInviteId === inv.eventId}
+                        onClick={() => handleRespondEventInvite(inv.eventId, 'accept')}
+                        className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-fuchsia-500 text-white font-bold text-xs hover:brightness-110 disabled:opacity-50"
+                      >
+                        Accept &amp; Link
+                      </button>
+                      <button
+                        type="button"
+                        disabled={respondingInviteId === inv.eventId}
+                        onClick={() => handleRespondEventInvite(inv.eventId, 'decline')}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
+          )}
+
+          {/* Full-Width Linked Photo Galleries Grid */}
+          <div className="space-y-4">
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-lg sm:text-xl font-extrabold text-white flex items-center gap-2.5">
+                <ImageIcon className="w-5 h-5 text-cyan-400" />
+                Your Linked Photo Galleries ({linkedEvents.length})
+              </h3>
+            </div>
+
+            {loadingLinkedEvents && linkedEvents.length === 0 ? (
+              <EventCardsSkeleton count={3} />
+            ) : linkedEvents.length === 0 ? (
+              <div className="p-10 rounded-3xl bg-slate-900/60 border border-dashed border-slate-700 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
+                  <Camera className="w-6 h-6" />
+                </div>
+                <div className="text-white font-bold text-base">No photo galleries linked yet</div>
+                <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
+                  Use the <strong className="text-cyan-400">Link New Photo Gallery</strong> bar above to connect your studio&apos;s Event Code and Master Password to your account.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {linkedEvents.map((evt: any) => (
+                  <div
+                    key={evt.id}
+                    className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden hover:border-cyan-500/50 transition-all shadow-xl flex flex-col group"
+                  >
+                    <div
+                      onClick={() => openLinkedEvent(evt)}
+                      className="relative aspect-[16/10] bg-slate-950 overflow-hidden cursor-pointer"
+                    >
+                      {evt.coverUrl ? (
+                        <img
+                          src={evt.coverUrl}
+                          alt={evt.title}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover object-[50%_22%] group-hover:scale-105 transition-transform duration-300"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-slate-900 via-slate-900 to-cyan-950/30 text-slate-500">
+                          <Camera className="w-9 h-9 text-slate-600" />
+                          <span className="text-[11px] font-medium">Awaiting media upload</span>
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/25 to-transparent" />
+                      <div className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-slate-950/85 backdrop-blur-md border border-cyan-500/35 text-cyan-300 font-mono text-[11px] font-bold">
+                        {evt.publicCode}
+                      </div>
+                      {evt.remainingDays !== undefined && (
+                        <span className={`absolute top-3 right-3 px-2.5 py-1 rounded-lg backdrop-blur-md font-mono text-[10px] font-bold border whitespace-nowrap ${
+                          evt.remainingDays === 0
+                            ? 'bg-rose-950/85 text-rose-300 border-rose-700/70'
+                            : evt.remainingDays <= 3
+                              ? 'bg-amber-950/85 text-amber-300 border-amber-700/70'
+                              : 'bg-emerald-950/85 text-emerald-300 border-emerald-700/70'
+                        }`}>
+                          {evt.remainingDays === 0 ? 'Expired' : `Valid ${evt.remainingDays}d`}
+                        </span>
+                      )}
+                      <div className="absolute bottom-3 left-3.5 right-3.5">
+                        <h4 className="text-base font-bold text-white truncate">{evt.title}</h4>
+                        <p className="text-[11px] text-slate-300 truncate">
+                          {evt.venue || 'Venue'} • {evt.eventDate || 'Event'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-4 flex flex-col gap-3 flex-1 justify-between">
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 whitespace-nowrap font-semibold">
+                            <ImageIcon className="w-3.5 h-3.5 text-cyan-400 shrink-0" /> {evt.photo_count ?? 0} Photos
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 whitespace-nowrap font-semibold">
+                            <Film className="w-3.5 h-3.5 text-purple-400 shrink-0" /> {evt.video_count ?? 0} Videos
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openLinkedEvent(evt)}
+                          className="flex-1 py-2.5 px-3 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs hover:brightness-110 flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/20"
+                        >
+                          Open Gallery <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUnlinkEvent(evt)}
+                          title="Unlink gallery from account"
+                          className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 hover:text-rose-400 hover:border-rose-500/40 transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       );
